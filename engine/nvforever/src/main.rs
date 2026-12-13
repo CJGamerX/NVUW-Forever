@@ -3161,7 +3161,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
     room_beam_census::install(&mut app);
     if play.is_some() {
-        app.add_systems(Update, (script_weather, worldspace::script_sky, sky::fade_cadence, sky_follows_game, sky::sync_weather_fog, sky::sync_weather_visuals).chain().before(codemod_weather::sync_and_fold).before(sky::update_sky));
+        // The overrides are synced before the clock is read, so a fade's first step (sky.rs
+        // `advance_fade`) has a SetWeatherTransitionTimeOverride of the same frame (#5492).
+        app.add_systems(Update, (script_weather, worldspace::script_sky, sky::sync_weather_fog, sky::sync_weather_visuals, sky::fade_cadence, sky_follows_game).chain().before(codemod_weather::sync_and_fold).before(sky::update_sky));
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         if let Some(target) = &args.preview_weather {
             weather_preview::install(&mut app, target);
@@ -3169,6 +3171,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_systems(Update, settings::script_fov.before(nvf_play::PlaySet::Scripts));
         // The weather's sounds, precipitation and lightning (weather_fx.rs).
         app.add_plugins(weather_fx::WeatherFxPlugin);
+    }
+    if play.is_none() {
+        // The fade's length follows the drawn volume outside play too (the time-lapse, #5492).
+        app.add_systems(Update, sky::fade_cadence.before(sky::update_sky));
     }
     if play.is_some() || residents.is_some() {
         // Idle animations (idles.rs): after the game asked for them (scripts, packages,
@@ -4018,7 +4024,9 @@ fn report_script_weather(g: &mut fnv_game::Game<'_>, sky: &sky::SkyState) {
         g.weather.outgoing = Some(fnv_sim::FormId(prev.form_id));
     }
     // Progress changes even while the shown form and stable-rain flag do not.
-    g.set_shown_weather_sample(sky.fade, sky.weather.classification, sky.prev.is_none());
+    // "Settled" for IsSnowing: the precipitation has begun, which is the fade's end unless the
+    // fade is stretched (sky.rs `precipitation_begun`, #5492).
+    g.set_shown_weather_sample(sky.fade, sky.weather.classification, sky.precipitation_begun());
 }
 
 pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sky::SkyState>, args: Res<Args>, mut shown: Local<Option<f32>>, hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>) {
@@ -4032,6 +4040,12 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
         if let Ok(v) = sim.world.global(fnv_sim::FormId(id)) {
             sky.set_live_global(id, v);
         }
+    }
+    // The game's TimeScale, which a stretched fade's 90 real seconds are turned into game hours
+    // by (sky.rs `fade_length_hours`, #5492).
+    let scale = sim.world.time_scale().map(|t| t as f32).filter(|t| t.is_finite());
+    if sky.game_time_scale != scale {
+        sky.game_time_scale = scale;
     }
     if sky.time_scale > 0.0 || args.still_sky || sky.is_previewing_hour() {
         return;
