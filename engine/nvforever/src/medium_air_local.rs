@@ -151,6 +151,26 @@ pub(crate) fn compute_ground_haze_densities(
     (dust_sigma, mist_sigma, local_boost)
 }
 
+/// [`compute_ground_haze_densities`] of the sky's weathers, blended across a weather fade by its
+/// fraction as the sky's colours are, and the wind speed (WTHR byte) blended the same way: the
+/// dust and the mist come and go with the fade instead of switching at its start, which under
+/// the volumetric clouds' 91 to 120 s fade would have dropped the dust a minute and a half before
+/// the rain sky had gathered [design, #5492]. Outside a fade exactly the shown weather's values.
+fn blended_ground_haze(sky: &crate::sky::SkyState, strength: f32, sun_elev: f32) -> ((f32, f32, f32), f32) {
+    let haze = |w: &fnv_world::sky::Weather| compute_ground_haze_densities(true, strength, w.wind_speed, w.rainy, w.classification, sun_elev);
+    let now = haze(&sky.weather);
+    let wind_now = f32::from(sky.weather.wind_speed);
+    let fade = if sky.fade.is_finite() { sky.fade.clamp(0.0, 1.0) } else { 1.0 };
+    match sky.prev.as_ref().filter(|_| fade < 1.0) {
+        Some(p) => {
+            let old = haze(p);
+            let mix = |a: f32, b: f32| a + (b - a) * fade;
+            ((mix(old.0, now.0), mix(old.1, now.1), mix(old.2, now.2)), mix(f32::from(p.wind_speed), wind_now))
+        }
+        None => (now, wind_now),
+    }
+}
+
 /// Main-world collected local lights for the current frame.
 #[derive(Resource, Clone, Debug, Default)]
 pub struct AirLocalLights {
@@ -361,14 +381,13 @@ pub(crate) fn collect_air_local_lights(
     // Ground-hugging Mojave dust & valley/water mist parameters derived from WTHR + sky + worldspace.
     let outdoors = air_cam.is_some_and(|c| c.outdoors);
     let (haze_params, haze_wind, haze_sun, haze_ambient) = if let Some(sky) = sky.as_deref().filter(|_| outdoors) {
-        let w = &sky.weather;
         let sun_elev = sky.sun_elevation();
-        let (dust_sigma, mist_sigma, local_boost) = compute_ground_haze_densities(true, k, w.wind_speed, w.rainy, w.classification, sun_elev);
+        let ((dust_sigma, mist_sigma, local_boost), wind_speed) = blended_ground_haze(sky, k, sun_elev);
         let dt = time.as_deref().map_or(0.0, Time::delta_secs).clamp(0.0, 0.25);
         // Prevailing Mojave SW wind (235 deg from north) unless overridden by script wind.
         let wind_deg = sky.script_wind.unwrap_or(235.0);
         let (ws, wc) = wind_deg.to_radians().sin_cos();
-        let speed_units = 22.0 + 1.15 * f32::from(w.wind_speed);
+        let speed_units = 22.0 + 1.15 * wind_speed;
         *wind_drift = (*wind_drift + Vec2::new(ws, -wc) * (speed_units * dt)).rem_euclid(Vec2::splat(65_536.0));
         let water_y = world
             .as_deref()
@@ -747,5 +766,29 @@ mod tests {
         let (_, dawn_mist, _) = compute_ground_haze_densities(true, 1.0, 50, false, 1, 4.0);
         let (_, noon_mist, _) = compute_ground_haze_densities(true, 1.0, 50, false, 1, 55.0);
         assert!(dawn_mist > noon_mist * 2.5, "dawn={dawn_mist} noon={noon_mist}");
+    }
+
+    /// #5492: the ground dust and mist follow a weather fade by its fraction, the wind with them;
+    /// outside a fade they are the shown weather's exactly.
+    #[test]
+    fn ground_haze_follows_the_weather_fade() {
+        use fnv_world::sky::Weather;
+        let dry = Weather { form_id: 1, wind_speed: 120, classification: 1, ..Default::default() };
+        let rain = Weather { form_id: 2, wind_speed: 40, rainy: true, classification: 4, ..Default::default() };
+        let haze = |w: &Weather| compute_ground_haze_densities(true, 1.0, w.wind_speed, w.rainy, w.classification, 20.0);
+        let mut sky = crate::sky::SkyState::default();
+        sky.weather = rain.clone();
+        assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&rain), 40.0), "no fade: the weather's own");
+        sky.prev = Some(dry.clone());
+        sky.fade = 0.0;
+        assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&dry), 120.0), "the fade's start: the weather fading out");
+        sky.fade = 0.25;
+        let ((dust, mist, boost), wind) = blended_ground_haze(&sky, 1.0, 20.0);
+        let (d, r) = (haze(&dry), haze(&rain));
+        assert!((dust - (d.0 + (r.0 - d.0) * 0.25)).abs() < 1e-9 && (mist - (d.1 + (r.1 - d.1) * 0.25)).abs() < 1e-9 && (boost - (d.2 + (r.2 - d.2) * 0.25)).abs() < 1e-6);
+        assert_eq!(wind, 100.0);
+        assert!(dust < d.0 && dust > r.0, "the dust settles with the fade");
+        sky.fade = 1.0;
+        assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&rain), 40.0), "done: the weather's own");
     }
 }
