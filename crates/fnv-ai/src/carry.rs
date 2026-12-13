@@ -860,6 +860,8 @@ pub struct Ai {
     /// The world's epoch and presence serial last brought into the graph's load doors
     /// ([`Ai::apply_door_presence`]).
     applied_presence: Option<(u64, u64)>,
+    /// The game's `minimal_use_serial` last brought into the graph ([`Ai::apply_minimal_use`]).
+    applied_minimal_use: Option<u64>,
     /// Lazily-built reverse index of doors and obstacles by FormID and enable-parent
     /// ancestors so presence ticks stay O(changed) instead of scanning every door/obstacle
     /// in the world on dynamic or unrelated presence changes [design].
@@ -1062,7 +1064,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1280,6 +1282,19 @@ impl Ai {
             }
         }
         Some(again)
+    }
+
+    /// Bring the graph's Minimal Use doors in line with the game's: the authored flag with
+    /// a script's SetMinimalUse over it (`fnv_nav::NavGraph::sync_minimal_use`), when the
+    /// game's `minimal_use_serial` moved since the last call. Paths planned from then on
+    /// leave such a door out while another way leads there; a walk under way goes on
+    /// [design]. Returns whether any door changed.
+    pub fn apply_minimal_use(&mut self, game: &Game, nav: &mut NavGraph) -> bool {
+        if self.applied_minimal_use == Some(game.minimal_use_serial) {
+            return false;
+        }
+        self.applied_minimal_use = Some(game.minimal_use_serial);
+        nav.sync_minimal_use(game.minimal_use_overrides())
     }
 
     /// Bring the graph's load doors in line with whether the game has them in the world
@@ -1647,6 +1662,16 @@ impl Ai {
         self.release(actor);
     }
 
+    /// Undo [`Ai::root`] and [`Ai::fix_heading`]: `actor` may walk and turn again, its
+    /// packages choosing anew (the engine decides who: a creature whose Immobile flag
+    /// was cleared at runtime, #7419).
+    pub fn unroot(&mut self, actor: FormId) {
+        if let Some(a) = self.agents.get_mut(&actor) {
+            a.rooted = false;
+            a.fixed = false;
+        }
+    }
+
     /// A rooted actor that never turns either: no conversation, spoken line, script Look
     /// or combat target changes its heading from now on ([`Ai::face`], the Look turn of
     /// `crate::social`). The engine decides who: an Immobile creature whose Turning Speed
@@ -1976,13 +2001,16 @@ impl Ai {
     /// Tell the game what `actor` does within its package (`fnv_game::ai::AiPhase`), for
     /// GetCurrentAIProcedure: nothing for an actor out of the high process (the original
     /// reads its package's main procedure there, 45 for a Sandbox; docs/spec-notes/packages.md
-    /// §4, procedure codes), its sandbox's doing in a sandbox, else on its way or there.
+    /// §4, procedure codes), its sandbox's doing in a sandbox, fleeing while a Flee Not
+    /// Combat package has a threat, else on its way or there.
     pub(crate) fn publish_phase(&self, game: &mut Game, actor: FormId) {
         let Some(a) = self.agents.get(&actor) else { return };
         let phase = if self.low.contains_key(&actor) || a.package.is_none() {
             None
         } else if let Some(sb) = &a.sandbox {
             Some(AiPhase::Sandbox(sb.phase()))
+        } else if matches!(a.errand, Some(crate::errand::Errand::Flee { from: Some(_), .. })) {
+            Some(AiPhase::Fleeing)
         } else if a.activity == Activity::Travelling {
             Some(AiPhase::Travelling)
         } else {
