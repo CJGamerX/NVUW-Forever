@@ -234,7 +234,7 @@ fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, P
                 out.extend(answer);
             }
             // The host's own messages: a guest's are dropped before they get here.
-            Loot::Stock { .. } | Loot::Result { .. } | Loot::Delta { .. } => {}
+            Loot::Stock { .. } | Loot::Result { .. } | Loot::Delta { .. } | Loot::Refused { .. } => {}
         }
     }
     for reference in changed {
@@ -273,6 +273,48 @@ fn note_moves(st: &mut State, sim: &nvf_play::sim::SimState, id: u8, reference: 
     }
 }
 
+/// Apply guest-side container/player fixes to `sim.world` and refresh an open container menu.
+fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, fixes: &[Fix]) {
+    if fixes.is_empty() {
+        return;
+    }
+    let mut touched: Vec<u32> = Vec::new();
+    for f in fixes {
+        match *f {
+            Fix::Container { reference, base, to } => {
+                let (rf, b) = (FormId(reference), FormId(base));
+                let have = sim.world.item_count(rf, b).unwrap_or(0);
+                if to > have {
+                    let _ = sim.world.add_item(rf, b, to - have);
+                } else if to < have {
+                    let _ = sim.world.remove_item(rf, b, have - to);
+                }
+                if !touched.contains(&reference) {
+                    touched.push(reference);
+                }
+            }
+            Fix::Player { base, delta } => {
+                let b = FormId(base);
+                if delta > 0 {
+                    let _ = sim.world.add_item(FormId::PLAYER_REF, b, delta);
+                } else if delta < 0 {
+                    let back = sim.world.remove_item(FormId::PLAYER_REF, b, -delta).unwrap_or(0);
+                    info!("replication: the host refused a take of {} x{}: {back} given back", sim.name(b).as_deref().unwrap_or("?"), -delta);
+                }
+            }
+        }
+    }
+    for reference in touched {
+        let local = local_items(&mut sim.world, reference);
+        st.guest.wrote(reference, &local);
+        if let Some(m) = active.as_deref_mut().and_then(|a| a.0.as_mut()).filter(|m| m.mode == Mode::Container(FormId(reference))) {
+            if let Err(e) = m.refresh(&mut sim.world) {
+                warn!("replication: the open container {reference:#010X} cannot be listed again: {e}");
+            }
+        }
+    }
+}
+
 /// A guest: the host's switch and words, what its player did at the containers it has open.
 fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, on: bool, inbox: Vec<(u8, Loot)>) {
     let words: Vec<Loot> = inbox.into_iter().map(|(_, l)| l).collect();
@@ -284,44 +326,13 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
     // read are read after.
     for l in &words {
         let fixes = st.guest.hear(l);
-        if fixes.is_empty() {
-            continue;
-        }
-        let mut touched: Vec<u32> = Vec::new();
-        for f in &fixes {
-            match *f {
-                Fix::Container { reference, base, to } => {
-                    let (rf, b) = (FormId(reference), FormId(base));
-                    let have = sim.world.item_count(rf, b).unwrap_or(0);
-                    if to > have {
-                        let _ = sim.world.add_item(rf, b, to - have);
-                    } else if to < have {
-                        let _ = sim.world.remove_item(rf, b, have - to);
-                    }
-                    if !touched.contains(&reference) {
-                        touched.push(reference);
-                    }
-                }
-                Fix::Player { base, delta } => {
-                    let b = FormId(base);
-                    if delta > 0 {
-                        let _ = sim.world.add_item(FormId::PLAYER_REF, b, delta);
-                    } else if delta < 0 {
-                        let back = sim.world.remove_item(FormId::PLAYER_REF, b, -delta).unwrap_or(0);
-                        info!("replication: the host refused a take of {} x{}: {back} given back", sim.name(b).as_deref().unwrap_or("?"), -delta);
-                    }
-                }
-            }
-        }
-        for reference in touched {
-            let local = local_items(&mut sim.world, reference);
-            st.guest.wrote(reference, &local);
-            if let Some(m) = active.as_deref_mut().and_then(|a| a.0.as_mut()).filter(|m| m.mode == Mode::Container(FormId(reference))) {
-                if let Err(e) = m.refresh(&mut sim.world) {
-                    warn!("replication: the open container {reference:#010X} cannot be listed again: {e}");
-                }
-            }
-        }
+        apply_fixes(st, sim, active.as_deref_mut(), &fixes);
+    }
+    // Any refused open stays intact and read-only: revert local edits before reading/closing.
+    for reference in st.guest.open_ones().collect::<Vec<_>>() {
+        let local = local_items(&mut sim.world, reference);
+        let revert = st.guest.revert_refused(reference, &local);
+        apply_fixes(st, sim, active.as_deref_mut(), &revert);
     }
     // Which container's menu is open.
     let current = active.as_deref().and_then(|a| a.0.as_ref()).and_then(|m| match m.mode {
@@ -648,5 +659,53 @@ mod tests {
         st.reset();
         assert!(!st.watching(0x10), "a stream that starts again forgets the views");
         assert_eq!(counts(&st), (0, 0));
+    }
+
+    /// A refused open (out of reach or living NPC) sends `Loot::Refused`, leaving the guest's
+    /// local container intact and read-only rather than wiping it.
+    #[test]
+    fn a_refused_open_keeps_the_guests_world_container_intact_and_read_only() {
+        let (mut host, mut guest) = (host_world(), host_world());
+        let (mut host_st, mut guest_st) = (State::default(), State::default());
+        let opened = guest_reads(&mut guest_st, &mut guest, Some(CAN));
+        assert_eq!(opened, vec![Loot::Open { reference: CAN }]);
+        let place = Place::Interior(CELL);
+        let far = [(0u8, place, [5000.0, 0.0, 0.0])];
+        let mut checks = checks::HostChecks::default();
+        let dead = |_: FormId| true;
+        let out = host_decide(&mut host_st, &mut checks, &far, &mut host, None, &dead, true, opened.into_iter().map(|l| (0, l)).collect(), 0.0);
+        assert_eq!(out, vec![(0, Loot::Refused { reference: CAN })]);
+        for (_, l) in &out {
+            let fixes = guest_st.guest.hear(l);
+            assert!(fixes.is_empty(), "refused open emits no wipe fixes");
+            apply_fixes(&mut guest_st, &mut guest, None, &fixes);
+        }
+        assert_eq!(held(&mut guest, CAN), BTreeMap::from([(CAPS, 100), (STIMPAK, 2)]), "local copy stays intact");
+        // Attempting a local take while refused sends nothing and reverts cleanly.
+        guest.world.remove_item(FormId(CAN), FormId(CAPS), 40).unwrap();
+        let local = local_items(&mut guest.world, CAN);
+        let revert = guest_st.guest.revert_refused(CAN, &local);
+        assert_eq!(revert, vec![Fix::Player { base: CAPS, delta: -40 }, Fix::Container { reference: CAN, base: CAPS, to: 100 }]);
+        apply_fixes(&mut guest_st, &mut guest, None, &revert);
+        assert_eq!(held(&mut guest, CAN), BTreeMap::from([(CAPS, 100), (STIMPAK, 2)]), "reverted to read-only local copy");
+        assert!(guest_reads(&mut guest_st, &mut guest, Some(CAN)).is_empty(), "no request sent while refused");
+    }
+
+    /// Host caps guest puts per request to `PUT_MAX` while accepting puts within bounds.
+    #[test]
+    fn the_host_caps_guest_puts_per_request_in_the_world() {
+        let mut sim = host_world();
+        let mut st = State::default();
+        decide(&mut st, &mut sim, true, vec![(0, Loot::Open { reference: CAN })]);
+        // Put within bound is accepted in full.
+        let out = decide(&mut st, &mut sim, true, vec![(0, Loot::Request { reference: CAN, moves: vec![(CAPS, 250)] })]);
+        assert_eq!(results_to(&out, 0), vec![(CAPS, 250, 250)]);
+        assert_eq!(held(&mut sim, CAN).get(&CAPS), Some(&350));
+        // Put above PUT_MAX is capped to PUT_MAX and reports exact asked/applied so the guest
+        // returns the excess to its pockets.
+        let ask = wire::PUT_MAX + 500;
+        let out = decide(&mut st, &mut sim, true, vec![(0, Loot::Request { reference: CAN, moves: vec![(CAPS, ask)] })]);
+        assert_eq!(results_to(&out, 0), vec![(CAPS, ask, wire::PUT_MAX)]);
+        assert_eq!(held(&mut sim, CAN).get(&CAPS), Some(&(350 + wire::PUT_MAX)));
     }
 }

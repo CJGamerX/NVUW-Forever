@@ -215,7 +215,7 @@ pub fn check_loot(ctx: &Ctx, l: &Loot) -> Verdict {
             }
             Verdict::Accept
         }
-        Loot::Stock { .. } | Loot::Result { .. } | Loot::Delta { .. } => Verdict::Drop(Reason::HostOnly),
+        Loot::Stock { .. } | Loot::Result { .. } | Loot::Delta { .. } | Loot::Refused { .. } => Verdict::Drop(Reason::HostOnly),
     }
 }
 
@@ -568,6 +568,7 @@ mod tests {
             Loot::Stock { reference: 1, last: true, items: vec![(0xF, 100)] },
             Loot::Result { reference: 1, moves: vec![(0xF, -1, -1)] },
             Loot::Delta { reference: 1, moves: vec![(0xF, 1)] },
+            Loot::Refused { reference: 1 },
         ] {
             assert_eq!(check_loot(&c, &host_only), Verdict::Drop(Reason::HostOnly), "{host_only:?}");
         }

@@ -1290,7 +1290,10 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
             let was = (st.enabled(), st.deleted());
             let _ = w.set_enabled(rf, *enabled);
             // A loose item this player took stays taken here (per-player loot); a player's
-            // dropped item is the host's world's, and so is every item while shared loot is on.
+            // dropped item is the host's world's, and so is every item while shared loot is on
+            // (bidirectional host authority restores a refused guest pickup's world copy and
+            // keeps digests convergent; mid-session toggle duplication is documented in
+            // docs/design/coop-social.md).
             if !item || shared || shared_items {
                 let _ = w.set_deleted(rf, *deleted);
             }
@@ -2200,6 +2203,26 @@ mod tests {
             host.world.set_deleted(FormId(CRATE_REF), true).unwrap();
             assert!(taken_there(&mut host, &mut guest, CRATE_REF, shared), "a thing that is no item: the host's word as before");
         }
+    }
+
+    /// With shared loot on, the host's `deleted` flag is authoritative in both directions:
+    /// when a guest's pickup is refused (e.g. out of reach) after the guest locally deleted the
+    /// world item, the host's `deleted: false` restores the guest's world copy so the item is
+    /// not lost; with shared loot off, a guest's local deletion stays its own.
+    #[test]
+    fn a_refused_world_pickup_restores_the_hosts_authoritative_world_item() {
+        let (mut host, mut guest) = (shared_world(), shared_world());
+        // Guest picks up PLATE locally (deleting its world copy), but is out of reach on the host.
+        guest.world.set_deleted(FormId(PLATE), true).unwrap();
+        let far = checks::Guest { feet: [4000.0, 0.0, 0.0], ..near() };
+        assert_eq!(decide_took(&mut host, true, Some(&far), None, PLATE), Took::Refused { base: 0x30, count: 1, why: Some(checks::why::TAKE_REACH) });
+        assert!(!host.world.peek(FormId(PLATE)).is_some_and(|s| s.deleted()), "host kept the world item");
+        // Host's authoritative world state restores the guest's world copy (complementing
+        // Loose::Refused removing the item from the guest's pockets).
+        assert!(!taken_there(&mut host, &mut guest, PLATE, true), "refused pickup restores the world item on the guest");
+        // Control: with shared loot off, per-player loot keeps the guest's local deletion.
+        guest.world.set_deleted(FormId(PLATE), true).unwrap();
+        assert!(taken_there(&mut host, &mut guest, PLATE, false), "shared loot off keeps per-player deletion");
     }
 
     fn near() -> checks::Guest {

@@ -29,13 +29,16 @@
 //! ([`Shared::request`]'s `is_item`, and the guard's own check on the wire), a count is
 //! between 1 and [`COUNT_MAX`], a request has at most [`MOVES_MAX`] moves, and a guest
 //! requests only what it has opened ([`Loot::Open`], which the game side checks for reach and
-//! kind first). What a guest *puts* is the one thing the host cannot check against the
-//! guest's pockets (the guest's inventory is its own game's); it is bounded and rate-limited,
-//! and the put takes the items out of the guest's own copy at once.
+//! kind first; a refused open answers [`Loot::Refused`] so the guest's own copy stays intact
+//! and read-only). What a guest *puts* is the one thing the host cannot check against the
+//! guest's pockets (the guest's inventory is its own game's); each request may put at most
+//! [`PUT_MAX`] items in total (any excess of a larger legitimate stack is returned to the
+//! guest's pockets via [`Loot::Result`], so nothing is silently lost) and LOOT messages are
+//! rate-limited.
 //!
 //! Wire: a [`crate::repl::kind::LOOT`] item, a tag byte, then little-endian words; every list
 //! is bounded and a count is never 0. Items only the host sends (`Stock`,
-//! `Result`, `Delta`) are dropped from a guest (`crate::world`).
+//! `Result`, `Delta`, `Refused`) are dropped from a guest (`crate::world`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,6 +46,10 @@ use crate::repl::{kind, Reader};
 
 /// The most of one item a single move may name [design: as a drop's stack].
 pub const COUNT_MAX: i32 = 65_535;
+/// The most items a guest's single request may put in total [design: bounds unverified guest
+/// puts per operation; any excess of a legitimate larger stack is returned to the guest's
+/// pockets via [`Loot::Result`] with no silent loss].
+pub const PUT_MAX: i32 = 1_000;
 /// The most moves in one request, result or delta [design: a "take all" of a large
 /// container, in several items when it needs; 12 bytes a move in the reliable item's budget].
 pub const MOVES_MAX: usize = 64;
@@ -63,7 +70,7 @@ pub enum Loot {
     Close { reference: u32 },
     /// Host to guest: what the host's container holds, whole: in items of at most
     /// [`STOCK_MAX`] stacks, the guest taking it up when `last` arrives. An empty list with
-    /// `last` is a container the host holds nothing of (or refused to share).
+    /// `last` is a container the host holds nothing of.
     Stock { reference: u32, last: bool, items: Vec<Move> },
     /// Guest to host: the guest's takes and puts, the guest's own copy already moved.
     Request { reference: u32, moves: Vec<Move> },
@@ -73,6 +80,9 @@ pub enum Loot {
     Result { reference: u32, moves: Vec<(u32, i32, i32)> },
     /// Host to the other guests looking at it: what changed in the container.
     Delta { reference: u32, moves: Vec<Move> },
+    /// Host to guest: the guest's open was refused (locked, alive, out of reach); the guest
+    /// keeps its own local copy intact and read-only.
+    Refused { reference: u32 },
 }
 
 fn write_moves(b: &mut Vec<u8>, moves: &[Move]) {
@@ -130,6 +140,7 @@ pub fn pack_loot(l: &Loot) -> Vec<u8> {
             tag(&mut b, 6, *reference);
             write_moves(&mut b, moves);
         }
+        Loot::Refused { reference } => tag(&mut b, 7, *reference),
     }
     b
 }
@@ -173,6 +184,7 @@ pub fn unpack_loot(item: &[u8]) -> Option<Loot> {
             Loot::Result { reference, moves }
         }
         6 => Loot::Delta { reference: r.u32()?, moves: read_moves(&mut r, MOVES_MAX, true)? },
+        7 => Loot::Refused { reference: r.u32()? },
         _ => return None,
     };
     r.0.is_empty().then_some(l)
@@ -272,7 +284,8 @@ impl Shared {
         out
     }
 
-    /// The game side refused `guest`'s open: it is told the container holds nothing.
+    /// The game side refused `guest`'s open: it is told the open was refused so its own copy
+    /// stays intact and read-only instead of being wiped.
     pub fn refuse_open(&mut self, guest: u8, reference: u32) -> Vec<Out> {
         // Not watching: its later requests are refused, and nothing reaches it.
         if let Some(w) = self.watches.get_mut(&reference) {
@@ -281,7 +294,7 @@ impl Shared {
                 self.watches.remove(&reference);
             }
         }
-        stock(reference, &BTreeMap::new()).into_iter().map(|l| (guest, l)).collect()
+        vec![(guest, Loot::Refused { reference })]
     }
 
     /// The game side refused `guest`'s request (not within reach, say): every move is
@@ -326,6 +339,7 @@ impl Shared {
         }
         let mut result = Vec::with_capacity(moves.len());
         let mut applied_all: Vec<Move> = Vec::new();
+        let mut put_budget = PUT_MAX;
         for &(base, delta) in moves.iter().take(MOVES_MAX) {
             // A count no guest's item carries (the wire refuses it first): not answered.
             if delta == 0 || delta.unsigned_abs() > COUNT_MAX as u32 {
@@ -338,7 +352,14 @@ impl Shared {
             } else if delta < 0 {
                 -h.take(reference, base, n).clamp(0, n)
             } else {
-                h.put(reference, base, n).clamp(0, n)
+                let cap = n.min(put_budget);
+                if cap > 0 {
+                    let added = h.put(reference, base, cap).clamp(0, cap);
+                    put_budget -= added;
+                    added
+                } else {
+                    0
+                }
             };
             result.push((base, delta, applied));
             if applied != 0 {
@@ -418,6 +439,8 @@ struct Seen {
     copy: BTreeMap<u32, i32>,
     /// The menu is closed: kept until every ask is answered.
     closed: bool,
+    /// The host refused this open: keep the guest's local copy intact and read-only.
+    refused: bool,
 }
 
 /// A guest's side (module notes): what the host confirmed, what was asked since, and what
@@ -476,14 +499,15 @@ impl Guest {
     }
 
     /// The menu of `reference` closed: the message to send. What it asked and the host has
-    /// not answered is still answered for.
+    /// not answered is still answered for. A refused open needs no close on the wire.
     pub fn close(&mut self, reference: u32) -> Option<Loot> {
         let s = self.seen.get_mut(&reference).filter(|s| !s.closed)?;
         s.closed = true;
+        let refused = s.refused;
         if s.pending.is_empty() {
             self.seen.remove(&reference);
         }
-        Some(Loot::Close { reference })
+        (!refused).then_some(Loot::Close { reference })
     }
 
     /// Everything forgotten (the session ended, or the host's stream started again).
@@ -493,10 +517,18 @@ impl Guest {
 
     /// The copy of `reference` now holds `copy`: what the guest did with it since the last
     /// look goes to the host as a request (its takes and puts), in requests of at most
-    /// [`MOVES_MAX`] moves each.
+    /// [`MOVES_MAX`] moves each. Moves larger than [`COUNT_MAX`] are split into wire-valid
+    /// steps so large stacks are never dropped silently.
     pub fn frame(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) -> Vec<Loot> {
-        let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed) else { return Vec::new() };
-        let moves = changes(&s.copy, copy);
+        let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
+        let mut moves = Vec::new();
+        for (base, mut d) in changes(&s.copy, copy) {
+            while d != 0 {
+                let step = d.clamp(-COUNT_MAX, COUNT_MAX);
+                moves.push((base, step));
+                d -= step;
+            }
+        }
         s.copy = copy.clone();
         for &(base, d) in &moves {
             let p = s.pending.entry(base).or_insert(0);
@@ -508,10 +540,31 @@ impl Guest {
         moves.chunks(MOVES_MAX).map(|c| Loot::Request { reference, moves: c.to_vec() }).collect()
     }
 
+    /// If `reference` is open in refused (read-only) mode and the local copy changed since
+    /// the last read, return the fixes that restore the local container and undo the player's
+    /// move so the refused container stays intact and read-only.
+    pub fn revert_refused(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) -> Vec<Fix> {
+        let Some(s) = self.seen.get(&reference).filter(|s| !s.closed && s.refused) else { return Vec::new() };
+        let moves = changes(&s.copy, copy);
+        if moves.is_empty() {
+            return Vec::new();
+        }
+        let mut fixes = Vec::new();
+        for (base, delta) in moves {
+            fixes.push(Fix::Player { base, delta });
+            let to = s.copy.get(&base).copied().unwrap_or(0);
+            fixes.push(Fix::Container { reference, base, to });
+        }
+        fixes
+    }
+
     /// The guest's copy of `reference` was written as asked ([`Fix`]) and now holds `copy`.
     pub fn wrote(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) {
         if let Some(s) = self.seen.get_mut(&reference) {
             s.copy = copy.clone();
+            if s.refused && s.pending.is_empty() {
+                s.host = Some(copy.clone());
+            }
         }
     }
 
@@ -520,7 +573,7 @@ impl Guest {
         match l {
             Loot::Open { .. } | Loot::Close { .. } | Loot::Request { .. } => Vec::new(),
             Loot::Stock { reference, last, items } => {
-                let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed) else { return Vec::new() };
+                let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
                 for &(base, n) in items {
                     *s.building.entry(base).or_insert(0) += n.max(0);
                 }
@@ -531,7 +584,7 @@ impl Guest {
                 s.settle(*reference)
             }
             Loot::Delta { reference, moves } => {
-                let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed) else { return Vec::new() };
+                let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
                 let Some(host) = s.host.as_mut() else { return Vec::new() };
                 for &(base, d) in moves {
                     let n = host.entry(base).or_insert(0);
@@ -541,6 +594,24 @@ impl Guest {
                     }
                 }
                 s.settle(*reference)
+            }
+            Loot::Refused { reference } => {
+                let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed) else { return Vec::new() };
+                s.refused = true;
+                s.building.clear();
+                // Keep the guest's intact pre-open local inventory (copy - pending) as the
+                // read-only baseline so any in-flight request the host refuses settles back
+                // to it without wiping the container.
+                let mut intact = BTreeMap::new();
+                let bases: BTreeSet<u32> = s.copy.keys().chain(s.pending.keys()).copied().collect();
+                for base in bases {
+                    let orig = (s.copy.get(&base).copied().unwrap_or(0) - s.pending.get(&base).copied().unwrap_or(0)).max(0);
+                    if orig > 0 {
+                        intact.insert(base, orig);
+                    }
+                }
+                s.host = Some(intact);
+                Vec::new()
             }
             Loot::Result { reference, moves } => {
                 let Some(s) = self.seen.get_mut(reference) else { return Vec::new() };
@@ -658,6 +729,7 @@ mod tests {
             Loot::Request { reference: SAFE, moves: vec![(CAPS, -50), (STIMPAK, 2)] },
             Loot::Result { reference: SAFE, moves: vec![(CAPS, -50, -20), (STIMPAK, 2, 2), (PISTOL, -1, 0)] },
             Loot::Delta { reference: SAFE, moves: vec![(CAPS, -30), (PISTOL, 1)] },
+            Loot::Refused { reference: SAFE },
         ];
         for l in all {
             let b = pack_loot(&l);
@@ -802,9 +874,9 @@ mod tests {
         let out = s.request(&mut w, 1, SAFE, &[(CAPS, -1)], items);
         assert_eq!(result_of(&out, 1), vec![(CAPS, -1, 0)]);
         assert_eq!(w.count(SAFE, CAPS), 5);
-        // A refused open leaves the guest watching nothing, told it is empty.
+        // A refused open leaves the guest watching nothing, told the open was refused.
         let out = s.refuse_open(2, SAFE);
-        assert_eq!(out, vec![(2, Loot::Stock { reference: SAFE, last: true, items: vec![] })]);
+        assert_eq!(out, vec![(2, Loot::Refused { reference: SAFE })]);
         assert!(!s.watching(2, SAFE));
     }
 
@@ -1066,5 +1138,125 @@ mod tests {
         // A container it never opened: no word of the host's changes anything.
         assert!(g.hear(&Loot::Stock { reference: 0x5, last: true, items: vec![(CAPS, 9)] }).is_empty());
         assert!(g.hear(&Loot::Result { reference: 0x5, moves: vec![(CAPS, -1, 0)] }).is_empty());
+        assert!(g.hear(&Loot::Refused { reference: 0x5 }).is_empty());
+    }
+
+    #[test]
+    fn a_refused_open_leaves_the_guests_copy_intact_and_read_only() {
+        let mut s = Shared::default();
+        let mut g = Guest::default();
+        let mut k = Pockets { container: BTreeMap::from([(CAPS, 50), (STIMPAK, 2)]), player: BTreeMap::from([(PISTOL, 3)]) };
+        assert_eq!(g.open(SAFE, k.container.clone()), Loot::Open { reference: SAFE });
+        let refused = s.refuse_open(1, SAFE);
+        assert_eq!(refused, vec![(1, Loot::Refused { reference: SAFE })]);
+        // Refusal does NOT wipe the local container.
+        assert!(g.hear(&refused[0].1).is_empty(), "local copy stays intact");
+        assert_eq!(k.container, BTreeMap::from([(CAPS, 50), (STIMPAK, 2)]));
+        // Any take attempt while refused sends nothing to the host and is reverted locally.
+        k.take(CAPS, 10);
+        assert!(g.frame(SAFE, &k.container).is_empty(), "refused open sends no requests");
+        let fixes = g.revert_refused(SAFE, &k.container);
+        k.apply(&fixes);
+        g.wrote(SAFE, &k.container);
+        assert_eq!(k.container, BTreeMap::from([(CAPS, 50), (STIMPAK, 2)]));
+        assert_eq!(k.player, BTreeMap::from([(PISTOL, 3)]));
+        // Any put attempt while refused is also reverted locally.
+        k.player.insert(PISTOL, 2);
+        k.container.insert(PISTOL, 1);
+        assert!(g.frame(SAFE, &k.container).is_empty());
+        let fixes = g.revert_refused(SAFE, &k.container);
+        k.apply(&fixes);
+        g.wrote(SAFE, &k.container);
+        assert_eq!(k.container, BTreeMap::from([(CAPS, 50), (STIMPAK, 2)]));
+        assert_eq!(k.player, BTreeMap::from([(PISTOL, 3)]));
+        // Closing cleans up with no Close on the wire, and a later re-open can succeed.
+        assert_eq!(g.close(SAFE), None);
+        assert!(!g.knows(SAFE));
+        assert_eq!(g.open(SAFE, k.container.clone()), Loot::Open { reference: SAFE });
+        let mut host = World::with(SAFE, &[(CAPS, 10)]);
+        let stock = s.open(&mut host, 1, SAFE);
+        for (_, l) in &stock {
+            let fixes = g.hear(l);
+            k.apply(&fixes);
+            g.wrote(SAFE, &k.container);
+        }
+        assert_eq!(k.container, BTreeMap::from([(CAPS, 10)]), "accepted re-open syncs normally");
+    }
+
+    #[test]
+    fn a_take_before_refused_open_arrives_reverts_to_the_intact_local_copy() {
+        let mut host = World::with(SAFE, &[(CAPS, 10)]);
+        let mut s = Shared::default();
+        let mut g = Guest::default();
+        let mut k = Pockets { container: BTreeMap::from([(CAPS, 50)]), player: BTreeMap::new() };
+        g.open(SAFE, k.container.clone());
+        // Guest takes 5 caps before hearing Refused.
+        k.take(CAPS, 5);
+        let asks = g.frame(SAFE, &k.container);
+        assert_eq!(asks, vec![Loot::Request { reference: SAFE, moves: vec![(CAPS, -5)] }]);
+        // Host refuses the open, then refuses the in-flight request (guest is not watching).
+        let mut out = s.refuse_open(1, SAFE);
+        let Loot::Request { reference, moves } = &asks[0] else { panic!() };
+        out.extend(s.request(&mut host, 1, *reference, moves, items));
+        for (_, l) in &out {
+            let fixes = g.hear(l);
+            k.apply(&fixes);
+            g.wrote(SAFE, &k.container);
+        }
+        assert_eq!(k.container, BTreeMap::from([(CAPS, 50)]), "container restored to intact local copy");
+        assert!(k.player.is_empty(), "taken caps returned from pockets");
+        assert_eq!(host.count(SAFE, CAPS), 10, "host untouched");
+    }
+
+    #[test]
+    fn guest_puts_are_capped_per_request_without_losing_larger_stacks() {
+        // Forged request with MOVES_MAX moves of COUNT_MAX each: host caps total to PUT_MAX.
+        let mut host = World::with(SAFE, &[]);
+        let mut s = Shared::default();
+        s.open(&mut host, 1, SAFE);
+        let forged = vec![(CAPS, COUNT_MAX); MOVES_MAX];
+        let out = s.request(&mut host, 1, SAFE, &forged, items);
+        assert_eq!(host.count(SAFE, CAPS), PUT_MAX, "total put capped to PUT_MAX per request");
+        let res = result_of(&out, 1);
+        assert_eq!(res[0], (CAPS, COUNT_MAX, PUT_MAX));
+        assert!(res[1..].iter().all(|&(_, _, applied)| applied == 0));
+        // Legitimate larger stack (2,500 caps) put by a guest: host accepts PUT_MAX and returns
+        // the excess to the guest's pockets so nothing is silently lost.
+        let mut t = Table::new(&[], &[1]);
+        {
+            let k = &mut t.guests.get_mut(&1).unwrap().1;
+            k.container.insert(CAPS, 2_500);
+        }
+        let asks = t.ask(1);
+        let out = t.host_decides(1, asks);
+        t.deliver(out);
+        let (_, k) = &t.guests[&1];
+        assert_eq!(t.host.count(SAFE, CAPS), PUT_MAX);
+        assert_eq!(k.container.get(&CAPS), Some(&PUT_MAX));
+        assert_eq!(k.player.get(&CAPS), Some(&(2_500 - PUT_MAX)), "excess returned to pockets");
+        assert_eq!(k.container.get(&CAPS).copied().unwrap_or(0) + k.player.get(&CAPS).copied().unwrap_or(0), 2_500, "zero silent loss");
+        // Even a stack larger than COUNT_MAX (70,000 caps) is split into wire-valid steps and
+        // loses nothing.
+        let mut t2 = Table::new(&[], &[1]);
+        {
+            let k = &mut t2.guests.get_mut(&1).unwrap().1;
+            k.container.insert(CAPS, 70_000);
+        }
+        let asks = t2.ask(1);
+        assert!(asks.iter().all(|l| unpack_loot(&pack_loot(l)).is_some()), "every split request is wire-valid");
+        let out = t2.host_decides(1, asks);
+        t2.deliver(out);
+        let (_, k2) = &t2.guests[&1];
+        assert_eq!(t2.host.count(SAFE, CAPS), PUT_MAX);
+        assert_eq!(k2.container.get(&CAPS).copied().unwrap_or(0) + k2.player.get(&CAPS).copied().unwrap_or(0), 70_000, "zero silent loss past COUNT_MAX");
+        // Takes are NOT capped by PUT_MAX: taking 5,000 caps that are actually in the host's
+        // container still succeeds in full.
+        let mut t3 = Table::new(&[(CAPS, 5_000)], &[1]);
+        t3.guests.get_mut(&1).unwrap().1.take(CAPS, 5_000);
+        let asks = t3.ask(1);
+        let out = t3.host_decides(1, asks);
+        t3.deliver(out);
+        assert_eq!(t3.host.count(SAFE, CAPS), 0);
+        assert_eq!(t3.guests[&1].1.player.get(&CAPS), Some(&5_000));
     }
 }
