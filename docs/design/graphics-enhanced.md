@@ -5248,6 +5248,14 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     archetype march draws, the published cloud shadow is a 512x512 R8 map composed from the archetype
     maps' level 0 R and G (kept on the CPU, 2 MiB) with the same cut, lift and drift, so the shadows sit
     under the clouds; it is composed again only when a weight or the mean cover moves by 1/64 or more.
+    The first map is composed at once; every later one on the compute pool, one at a time and at most
+    every 0.25 s (`ground_compose_due`, `GROUND_RECOMPOSE_SECS`), the old map shown until it lands
+    [design, #5492: played, the frame rate collapsed through a 120 s fade; read from the code, the
+    512x512 composition with the shipped lab's terms (raise, forms, fragments, thinning, the deck's
+    relief per texel) ran on the main thread at each 1/64 step, about 180 times over the fade, and is
+    estimated at a tenth to a quarter of a second each, not measured]. The map's steps are the 1/64
+    ones as before, at most 0.25 s plus a composition's time behind the clouds (test
+    `a_fade_composes_the_ground_map_off_the_main_thread_and_at_most_four_times_a_second`).
     Every consumer follows the march that draws, one decision (`CloudMarch`):
 
     | Drawn by | Light volume | Surfaces (sun_visibility, `Auto`) | Light in the air (medium_air_grid) | Shadow field, sky IBL, water mirror |

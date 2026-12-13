@@ -819,12 +819,52 @@ impl Plugin for CloudShadowsPlugin {
     }
 }
 
+/// What the archetype ground map is composed for: the weights and the mean cover in 1/64 steps,
+/// and the lab's terms ([`crate::cloud_archetypes::GroundLab::key`]).
+pub(crate) type GroundMapKey = ([i32; 4], i32, crate::cloud_archetypes::GroundKey);
+
+/// Least real time between the starts of two ground map compositions, seconds: at most four a
+/// second, as the cover's own ([`MIN_RECOMPOSE_SECS`]) [design, #5492].
+pub(crate) const GROUND_RECOMPOSE_SECS: f64 = 0.25;
+
+/// What to do for the ground map this frame ([`ground_compose_due`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GroundCompose {
+    /// Nothing: the map holds the key, or a composition is in flight, or the last started less
+    /// than [`GROUND_RECOMPOSE_SECS`] ago.
+    Wait,
+    /// Compose now on this thread: no map yet (the first, so the shadows are there with the
+    /// clouds, as before).
+    Now,
+    /// Start a composition on the compute pool; the map keeps its old key until it lands.
+    Start,
+}
+
+/// Whether the ground map is to be composed for `want`: at once when it holds none (`last`
+/// `None`), else on the compute pool when its key differs, none is in flight and the last
+/// started at least [`GROUND_RECOMPOSE_SECS`] ago (`since_start` real seconds) [design, #5492:
+/// the 512x512 composition, estimated at a tenth to a quarter of a second of the main thread with
+/// the shipped lab's terms, ran synchronously at each 1/64 step of a weight or of the cover, about
+/// 180 times over a 120 s fade, and the frame rate collapsed through the fade].
+pub(crate) fn ground_compose_due(last: Option<GroundMapKey>, want: GroundMapKey, in_flight: bool, since_start: f64) -> GroundCompose {
+    match last {
+        None => GroundCompose::Now,
+        Some(k) if k == want || in_flight || since_start < GROUND_RECOMPOSE_SECS => GroundCompose::Wait,
+        Some(_) => GroundCompose::Start,
+    }
+}
+
 /// Cached GPU image for Physical archetype cloud shadows (recomposed only when WTHR weights
-/// or mean cover move by at least 1/64).
+/// or mean cover move by at least 1/64; after the first, on the compute pool, at most every
+/// [`GROUND_RECOMPOSE_SECS`]).
 #[derive(Default)]
 pub(crate) struct ArchetypeShadowCache {
     image: Option<Handle<Image>>,
-    last_key: Option<([i32; 4], i32, crate::cloud_archetypes::GroundKey)>,
+    last_key: Option<GroundMapKey>,
+    /// The composition in flight and the key it is for.
+    job: Option<(GroundMapKey, Task<Vec<u8>>)>,
+    /// When the last one started (real seconds).
+    started_at: Option<f64>,
     /// The producer's plane height (without the fair-weather lift) last seen under this image.
     base_plane: Option<f32>,
     /// The producer's own output last replaced, given back when the archetype march stops
@@ -866,7 +906,7 @@ pub(crate) fn override_archetype_cloud_shadows(
     (cover, march): (Option<Res<CloudCoverPublished>>, Option<Res<crate::cloud_archetypes::CloudMarch>>),
     atmo: Option<Res<crate::cloud_archetypes::CloudAtmosphereState>>,
     work: Res<CloudShadowWork>,
-    time: Res<Time>,
+    (time, real): (Res<Time>, Res<Time<Real>>),
     mut published: ResMut<CloudShadowPublished>,
     mut images: ResMut<Assets<Image>>,
     mut cache: Local<ArchetypeShadowCache>,
@@ -950,17 +990,39 @@ pub(crate) fn override_archetype_cloud_shadows(
         Some(h) if images.contains(&h) => h,
         _ => {
             cache.last_key = None;
+            cache.job = None;
             let h = images.add(new_image());
             cache.image = Some(h.clone());
             h
         }
     };
-    if cache.last_key != Some(key) {
-        let bytes = archetypes.compose_shadow_map_lab(weights, mean_cover, &ground_lab);
-        if let Some(mut img) = images.get_mut(&handle) {
-            img.data = Some(bytes);
+    // A composition that landed goes into the image with its key.
+    if let Some(bytes) = cache.job.as_mut().and_then(|(_, task)| check_ready(task)) {
+        if let Some((k, _)) = cache.job.take() {
+            if let Some(mut img) = images.get_mut(&handle) {
+                img.data = Some(bytes);
+            }
+            cache.last_key = Some(k);
         }
-        cache.last_key = Some(key);
+    }
+    let now_real = real.elapsed_secs_f64();
+    let since_start = cache.started_at.map_or(f64::INFINITY, |t| now_real - t);
+    match ground_compose_due(cache.last_key, key, cache.job.is_some(), since_start) {
+        GroundCompose::Wait => {}
+        GroundCompose::Now => {
+            let bytes = archetypes.compose_shadow_map_lab(weights, mean_cover, &ground_lab);
+            if let Some(mut img) = images.get_mut(&handle) {
+                img.data = Some(bytes);
+            }
+            cache.last_key = Some(key);
+            cache.started_at = Some(now_real);
+        }
+        GroundCompose::Start => {
+            let maps = (*archetypes).clone();
+            let task = AsyncComputeTaskPool::get().spawn(async move { maps.compose_shadow_map_lab(weights, mean_cover, &ground_lab) });
+            cache.job = Some((key, task));
+            cache.started_at = Some(now_real);
+        }
     }
 
     let out = CloudShadowOutput {
@@ -3015,6 +3077,65 @@ mod tests {
         // The override's own output of the frame before (already lifted): the remembered base.
         assert_eq!(unlifted_plane(true, 14_500.0, Some(9000.0)), 9000.0);
         assert_eq!(unlifted_plane(true, 14_500.0, None), 14_500.0, "nothing remembered: as read");
+    }
+
+    /// The ground map's schedule ([`ground_compose_due`]) through 120 s at 60 fps, each composition
+    /// landing `lands` seconds after it starts: how many were made on the main thread, how many
+    /// started on the compute pool, and the key the map holds at the end.
+    fn ground_schedule(key_at: impl Fn(f32) -> GroundMapKey, lands: f64) -> (u32, u32, Option<GroundMapKey>) {
+        const DT: f64 = 1.0 / 60.0;
+        let (mut last, mut job, mut started) = (None::<GroundMapKey>, None::<(GroundMapKey, f64)>, None::<f64>);
+        let (mut now_n, mut starts) = (0u32, 0u32);
+        for frame in 0..=(125.0 / DT) as u32 {
+            let t = frame as f64 * DT;
+            if let Some((k, at)) = job {
+                if t - at >= lands {
+                    (last, job) = (Some(k), None);
+                }
+            }
+            let want = key_at((t / 120.0).min(1.0) as f32);
+            match ground_compose_due(last, want, job.is_some(), started.map_or(f64::INFINITY, |s| t - s)) {
+                GroundCompose::Wait => {}
+                GroundCompose::Now => {
+                    (now_n, last, started) = (now_n + 1, Some(want), Some(t));
+                }
+                GroundCompose::Start => {
+                    (starts, job, started) = (starts + 1, Some((want, t)), Some(t));
+                }
+            }
+        }
+        (now_n, starts, last)
+    }
+
+    /// #5492: through a 120 s fair-to-rain fade the ground map is composed on the main thread once
+    /// (the first map) and otherwise on the compute pool, at most four times a second, and it ends
+    /// on the fade's last key; a steady sky composes it once.
+    #[test]
+    fn a_fade_composes_the_ground_map_off_the_main_thread_and_at_most_four_times_a_second() {
+        use crate::cloud_archetypes::{cloud_fade_shares, lab_archetype_weights};
+        let q = |v: f32| (v * 64.0).round() as i32;
+        let key_at = |fade: f32| -> GroundMapKey {
+            let (a_share, w_share) = cloud_fade_shares(fade, 4, 1, 1.0);
+            let amount = 0.28 + 0.57 * a_share;
+            let (cur, prev) = (lab_archetype_weights(amount, 4), lab_archetype_weights(amount, 1));
+            let w: [f32; 4] = std::array::from_fn(|k| prev[k] + (cur[k] - prev[k]) * w_share);
+            (w.map(q), q(amount), [0; 11])
+        };
+        let distinct = {
+            let mut keys: Vec<GroundMapKey> = (0..=7200).map(|i| key_at(i as f32 / 7200.0)).collect();
+            keys.dedup();
+            keys.len() as u32
+        };
+        assert!(distinct > 50, "the fade moves the key often: {distinct} keys");
+        for lands in [0.05, 0.2, 0.6] {
+            let (now_n, starts, last) = ground_schedule(key_at, lands);
+            assert_eq!(now_n, 1, "only the first map on the main thread");
+            assert!(starts <= (125.0 / GROUND_RECOMPOSE_SECS) as u32 + 1, "{starts} compositions at {lands} s each");
+            assert!(starts < distinct, "fewer compositions than keys: {starts} of {distinct}");
+            assert_eq!(last, Some(key_at(1.0)), "the map ends on the fade's last key ({lands} s a composition)");
+        }
+        let steady = key_at(0.0);
+        assert_eq!(ground_schedule(|_| steady, 0.2), (1, 0, Some(steady)), "a steady sky: the first map only");
     }
 
     /// #6078: when the archetype march stops drawing, only an output of the override's still in the
