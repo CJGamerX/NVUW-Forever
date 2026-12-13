@@ -369,7 +369,7 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   (with `--first-person-body` it is, and the view is held to a neck's reach:
   docs/design/player-body.md §1.5).
 - **A bed with Lie down in beds off** (the default) [a contributor's request 2026-12-11,
-  #7423; the default is for the owner, docs/owner-review.md]: furniture whose base sets
+  #7423; off by default: maintainer decision 2026-12-13, on #7427]: furniture whose base sets
   marker-flag bit 31 ("sleep", §1) opens the Sleep menu at once for a sleep in that bed
   (`OpenWait::bed`) and the player stays standing. A bed in use is still refused.
 - **The player on a bed** (Lie down in beds on) [owner request 2026-10-10; engineering
