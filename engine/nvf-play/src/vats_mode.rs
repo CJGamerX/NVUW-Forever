@@ -1981,7 +1981,7 @@ fn update(
                     match validate_enter(*style, &combat, script.as_deref_mut(), &mut sim, phys.world.params.gravity, allowed) {
                         Ok(ready) => {
                             let melee = ready.weapon.style == AttackStyle::Melee;
-                            let (_, first, missed) = classic_targets_for(ready.weapon.reach, melee, player.look_dir(), frustum, &combat, mines.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, player.eye());
+                            let (_, first, missed) = classic_targets_for(ready.weapon.reach, melee, view_dir(&player, &control), frustum, &combat, mines.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, player.eye());
                             if first.is_some() {
                                 v.draw_weapon = true;
                             } else {
@@ -3046,7 +3046,7 @@ fn classic_enter(
     }
     v.classic = ClassicState {
         scale: v.classic.scale,
-        entry_dir: player.look_dir(),
+        entry_dir: view_dir(player, control),
         entry_frustum: frustum,
         entry_view: Some((player.heading, player.pitch)),
         entry_feet: player.feet,
@@ -3419,6 +3419,15 @@ fn shot_filter(phys: &PhysState) -> Filter {
     let mut filter = Filter { exclude_layers: layers::shot_ignores(), ..Default::default() };
     filter.exclude.extend(phys.npcs.values().map(|b| b.ch.key()));
     filter
+}
+
+/// The way the player's view looks: in third person along the camera's view line (where
+/// the crosshair is), else the player's own look. Classic VATS takes its targets in front
+/// of it. With the detached camera the body turns to the way it moves, so its heading is
+/// not where the camera looks: an actor in the middle of the view was dropped as behind
+/// the player when the body faced away [observed in NVForever 2026-12-13, #7889].
+fn view_dir(player: &Player, control: &PlayerControl) -> [f32; 3] {
+    control.crosshair.as_ref().map_or_else(|| player.look_dir(), |c| c.dir)
 }
 
 /// The line-of-sight filter: world geometry only (actors' capsules, hit volumes and
@@ -6109,6 +6118,20 @@ End)"#,
         let v = app.world().resource::<VatsMode>();
         assert_eq!(v.phase, Phase::Firing, "living mark 2 keeps VATS active after mark 1's kill cam");
         assert_eq!(v.started, 2, "mark 2 fires once mark 1's kill cam finishes");
+    }
+
+    #[test]
+    fn classic_vats_looks_where_the_camera_looks() {
+        // The body faces south (walking toward the camera); the detached camera looks north.
+        let player = Player { heading: std::f32::consts::PI, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        let mut control = PlayerControl::default();
+        assert_eq!(view_dir(&player, &control), player.look_dir(), "first person: the player's look");
+        control.crosshair = Some(crate::control::Crosshair { camera: [0.0, -200.0, 150.0], dir: [0.0, 1.0, 0.0], pivot: [0.0; 3], shoulder: [0.0; 2] });
+        assert_eq!(view_dir(&player, &control), [0.0, 1.0, 0.0]);
+        // An actor 500 units north, in the middle of the camera's view: behind the body.
+        let (eye, ahead) = ([0.0, 0.0, 112.0], [0.0, 500.0, 112.0]);
+        assert!(view_coords(None, player.look_dir(), eye, ahead).is_none(), "the body's look passes it over");
+        assert!(view_coords(None, view_dir(&player, &control), eye, ahead).is_some(), "the camera's view takes it");
     }
 
     #[test]
