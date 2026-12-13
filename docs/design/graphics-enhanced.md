@@ -5169,7 +5169,11 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     stop late, and the stretch held the sky there four times longer; at the frame rate that left, the
     light volume's sweeps (8 frames near, 32 far, counted in frames) outlasted 3 degrees of the sun's
     path (24 s at TimeScale 30, so under about 1.7 fps), its sets were dropped as "the light jumped" and
-    the legacy light (eight taps a sample) took over, costlier still. The decision had named the
+    the legacy light (eight taps a sample) took over, costlier still. Since then (volumetric_clouds_lightvol.rs
+    `LV_DRIFT_DROP_DEG`) a front is kept through the sun's gradual drift up to 12 degrees until its
+    replacement is whole, and dropped beyond 3 only when the light steps in a frame (a clock jump, the
+    moon): at 60 fps no front ages past 1.4 degrees near and 3.3 far, so a steady sky reads as before (test
+    `slow_frames_keep_the_light_volume_through_the_suns_drift`). The decision had named the
     archetype clouds; the refined march keeps the 30 s fade it had] (test
     `a_fade_without_the_volume_advances_as_before_bit_for_bit`), so the original's behaviour stays the
     default. A script's `SetWeatherTransitionTimeOverride` is taken as it asked, volume or not (a mod
