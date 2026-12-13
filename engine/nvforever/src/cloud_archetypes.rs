@@ -2326,18 +2326,37 @@ impl CloudMarch {
     }
 }
 
-/// [`CloudMarch`] for this frame, named in the log when it changes.
+/// Whether the archetype march could draw the clouds whatever their amount (main world,
+/// `PostUpdate`, last frame's when the sky reads it): its volumes baked and the physical aerial
+/// LUT in force (outdoors, under Physical lighting, the camera's atmospheric fog), the conditions
+/// of [`CloudMarch::decide`] without the medium's trace and the amount, which both follow the
+/// cover. A stretched weather fade is decided from it once, when the fade starts (sky.rs
+/// `fade_cadence`, `SkyState::stretch_fade`): decided from [`CloudMarch`], the stretch and the
+/// shaped curve it brings fed back on the amount the march is chosen by, and in a fade from or
+/// to a weather of almost no cover the marches and the fade's rate took turns [design, #5492].
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CloudArchetypeReady(pub bool);
+
+/// [`CloudMarch`] for this frame, named in the log when it changes, and [`CloudArchetypeReady`].
 fn follow_cloud_march(
     request: Option<Res<crate::medium::MediumRequest>>,
     arch: Res<MainCloudArchetype>,
     aerial: Option<Res<crate::physical_aerial::MainPhysicalAerial>>,
+    assets: Option<Res<CloudArchetypeAssets>>,
     mut march: ResMut<CloudMarch>,
+    mut ready: ResMut<CloudArchetypeReady>,
 ) {
     let traced = request.is_some_and(|r| r.trace.is_some());
-    let now = CloudMarch::decide(traced, arch.active, arch.uniform.map_xform.w, aerial.is_some_and(|a| a.active));
+    let aerial = aerial.is_some_and(|a| a.active);
+    let now = CloudMarch::decide(traced, arch.active, arch.uniform.map_xform.w, aerial);
     if *march != now {
         info!("volumetric clouds: drawn by {}", now.line());
         *march = now;
+    }
+    let baked = assets.is_some_and(|a| a.shape.is_some() && a.detail.is_some());
+    let now_ready = CloudArchetypeReady(baked && aerial);
+    if *ready != now_ready {
+        *ready = now_ready;
     }
 }
 
@@ -2415,6 +2434,7 @@ impl Plugin for CloudArchetypesPlugin {
         app.init_resource::<MainCloudArchetype>()
             .init_resource::<CloudAtmosphereState>()
             .init_resource::<CloudMarch>()
+            .init_resource::<CloudArchetypeReady>()
             .add_systems(Update, ensure_cloud_archetypes.run_if(not(resource_exists::<CloudArchetypeAssets>)))
             .add_systems(
                 Update,
@@ -2956,8 +2976,9 @@ pub(crate) fn cloud_fade_shares(fade: f32, cur_cls: u8, prev_cls: u8, curve: f32
     if gathering { (amount, weights) } else { (1.0 - amount, 1.0 - weights) }
 }
 
-/// The [`CloudLab::fadecurve`] the cloud terms take now: the lab's while the volume is drawn
-/// (`SkyState::stretch_fade`), 0 (the fade's own fraction, as before) otherwise [design, #5492].
+/// The [`CloudLab::fadecurve`] the cloud terms take now: the lab's in a stretched fade
+/// (`SkyState::stretch_fade`, decided when the fade starts and never from the amount this curve
+/// moves), 0 (the fade's own fraction, as before) otherwise [design, #5492].
 pub(crate) fn fade_curve_for(sky: &crate::sky::SkyState) -> f32 {
     if sky.stretch_fade { cloud_lab().fadecurve } else { 0.0 }
 }
@@ -6378,27 +6399,28 @@ mod tests {
     }
 
     /// #5492, at the level the game runs: the real systems in order (`sky::fade_cadence`, which
-    /// sets the stretch from the Volumetric clouds row and the drawn volume, then
-    /// `advance_cloud_atmosphere`, which takes the curve, the cover and the fade) through 34.8 s of
-    /// a 120 s fair-to-rain fade at 60 fps, the fade's fraction 0.29 at the end. With the volume
-    /// drawn (the shaped path, the default curve 1) the deck holds back and the amount follows
-    /// c^1.5; with it not drawn (curve 0) the linear path: storm about 0.16, amount about 0.45, as a
-    /// run's log showed for both settings when the curve did not take effect.
+    /// reads the Volumetric clouds row and the archetype march's readiness, the fade taking the
+    /// stretch when SetWeather starts it, then `advance_cloud_atmosphere`, which takes the curve,
+    /// the cover and the fade) through 34.8 s of a 120 s fair-to-rain fade at 60 fps, the fade's
+    /// fraction 0.29 at the end. With the march ready (the shaped path, the default curve 1) the
+    /// deck holds back and the amount follows c^1.5; with it not (curve 0) the linear path: storm
+    /// about 0.16, amount about 0.45, as a run's log showed for both settings when the curve did
+    /// not take effect. The march drawn turning in the fade (the amount at the cut) moves nothing.
     #[test]
-    fn the_running_systems_take_the_shaped_path_while_the_volume_is_drawn() {
+    fn the_running_systems_take_the_shaped_path_in_a_fade_started_stretched() {
         use crate::cloud_shadows::{CloudCoverOutput, CloudCoverPublished, WeatherCover};
         use crate::graphics::{Graphics, Preset};
         use crate::volumetric_clouds::CloudVolumeShown;
         use fnv_world::sky::Weather;
         const DT: f32 = 1.0 / 60.0;
         let own = |id: u32, mean: f32| Some(WeatherCover { id, mean, shares: [mean, 0.0, 0.0, 0.0] });
-        let run = |drawn: bool| -> (f32, [f32; 4], bool) {
+        let run = |ready: bool| -> (f32, [f32; 4], bool) {
             let mut sky = crate::sky::SkyState::default();
             sky.weather = Weather { form_id: 10, classification: 1, ..Default::default() };
             let mut app = App::new();
             app.insert_resource(Graphics { volumetric_clouds: true, ..Graphics::preset(Preset::Vanilla) })
-                .insert_resource(CloudVolumeShown(drawn))
-                .insert_resource(CloudMarch::Archetype)
+                .insert_resource(CloudVolumeShown(true))
+                .insert_resource(CloudArchetypeReady(ready))
                 .insert_resource(sky)
                 .insert_resource(Time::<()>::default())
                 .insert_resource(CloudAtmosphereState::default())
@@ -6416,11 +6438,7 @@ mod tests {
                 .add_systems(Update, (crate::sky::fade_cadence, advance_cloud_atmosphere).chain());
             app.update();
             // SetWeather to the rain weather: the fade starts.
-            {
-                let mut sky = app.world_mut().resource_mut::<crate::sky::SkyState>();
-                let fair = std::mem::replace(&mut sky.weather, Weather { form_id: 20, classification: 4, ..Default::default() });
-                (sky.prev, sky.fade) = (Some(fair), 0.0);
-            }
+            app.world_mut().resource_mut::<crate::sky::SkyState>().script_weather(Weather { form_id: 20, classification: 4, ..Default::default() }, [None; 6], false, true);
             {
                 let mut cover = app.world_mut().resource_mut::<CloudCoverPublished>();
                 let c = cover.0.as_mut().unwrap();
@@ -6428,6 +6446,8 @@ mod tests {
             }
             let frames = (34.8 / DT).round() as u32;
             for frame in 1..=frames {
+                // The archetype march's readiness flickering in the fade does not turn the stretch.
+                app.world_mut().resource_mut::<CloudArchetypeReady>().0 = ready && frame % 7 != 0;
                 app.world_mut().resource_mut::<crate::sky::SkyState>().fade = frame as f32 * DT / 120.0;
                 app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(DT));
                 app.update();
@@ -6437,7 +6457,7 @@ mod tests {
             (s.amount, s.weights, stretched)
         };
         let (shaped_amount, shaped_w, stretched) = run(true);
-        assert!(stretched, "the volume drawn: the fade stretched");
+        assert!(stretched, "the march ready when the fade started: the fade stretched");
         let (linear_amount, linear_w, plain) = run(false);
         assert!(!plain);
         let deck = |w: [f32; 4]| w[2] + w[3];

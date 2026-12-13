@@ -5135,10 +5135,11 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     units a second (`FIXED_DRIFT_*`); the same drift feeds the ground shadows.
   - *The length of a weather fade with the volume drawn* [design, #5492: decided from stills of a
     fair-to-rain fade, 13 Dec 2026, stills every 4 s: 6 s in the fair clouds were dissolving into haze,
-    20 s in the whole sky was a grey rain deck, a cross-dissolve of the whole sky]. While the volumetric
-    clouds are drawn (the row on and the volume shown, `sky::fade_cadence`, the condition that already
-    lets the fade move with every clock reading, and the archetype march drawing them, `CloudMarch`;
-    run wherever the sky runs, `--play` and the `--explore` time-lapse alike), a faded weather change takes 90 real seconds more than the
+    20 s in the whole sky was a grey rain deck, a cross-dissolve of the whole sky]. Where the archetype
+    clouds draw (the row on and the archetype march able to draw whatever the cover: its volumes baked
+    and the physical aerial LUT in force, `cloud_archetypes::CloudArchetypeReady`, read by
+    `sky::fade_cadence`, run wherever the sky runs, `--play` and the `--explore` time-lapse alike), a
+    faded weather change takes 90 real seconds more than the
     weather's record asks (`VOLUME_FADE_EXTRA_SECS`): the record's length at the TimeScale in force, as
     before, plus 90 s on screen, so 91.2 s at Trans Delta 0 and 120 s at 255 at TimeScale 30, and at
     TimeScale 5 (some mods) 270 s at 255, not twelve minutes (the 90 s are real seconds, decided
@@ -5178,8 +5179,17 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     archetype clouds; the refined march keeps the 30 s fade it had] (test
     `a_fade_without_the_volume_advances_as_before_bit_for_bit`), so the original's behaviour stays the
     default. A script's `SetWeatherTransitionTimeOverride` is taken as it asked, volume or not (a mod
-    chose that time). The volume shown or dropped in a fade (the row switched, the player going indoors)
-    keeps the fade's fraction and changes only its rate; a sky made again in a fade (a door, a climate
+    chose that time). Whether a fade is stretched is decided once, when it starts (`SkyState::fade_to`,
+    `SkyState::stretch_fade`), and kept to its end, the fade's shaped cloud path with it; a fade turned
+    round keeps it. It was taken every frame from the march drawn, which is chosen by the cloud amount
+    (`CloudMarch::decide`, off at 0.002), and the stretch's curve moves that amount: in a fade from or to
+    a weather of almost no cover the shaped amount stayed under 0.002 for the first or last few per
+    cent, the refined march drew, the stretch and the curve turned off (four times the rate, a linear
+    target ten times higher), the amount climbed past 0.002, the archetype march came back, and so on:
+    the marches and the rate took turns (test `the_stretch_is_decided_when_a_fade_starts`). Only the
+    row switched off ends a stretch in a fade, which keeps its fraction and changes only its rate (test
+    `turning_the_stretch_in_a_fade_keeps_its_fraction`); the volume shown or dropped, the player going
+    indoors, the cover gone change nothing; a sky made again in a fade (a door, a climate
     change) carries the stretch, the TimeScale and the count of instant changes. What snapped before still
     snaps: ForceWeather, also in a fade and to the weather already fading in (which returned early and
     left the fade running before), a load, a new worldspace's first weather. Each fade's length is logged
