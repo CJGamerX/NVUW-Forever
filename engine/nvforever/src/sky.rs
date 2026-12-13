@@ -254,6 +254,30 @@ const HORIZON_FADE: f32 = 0.1;
 /// (SetWeatherTransitionTimeOverride), fades over that many game hours. A weather's own
 /// transition is in game hours already (`Weather::transition_hours`).
 const GAME_HOURS_PER_SECOND: f32 = 30.0 / 3600.0;
+/// Game hours a faded weather change takes on top of the weather's own
+/// (`Weather::transition_hours`) while the volumetric clouds are drawn
+/// ([`SkyState::stretch_fade`]): 90 real seconds at TimeScale 30, so a change whose record asks
+/// for L seconds (1.2 to 30) takes 90 s + L, 91 to 120 s, and another TimeScale stretches it as
+/// it does the record's own [design, #5492: decided from stills of a fair-to-rain fade, 13 Dec
+/// 2026; the whole sky (colours, fog, light, wind, flat layers, precipitation thresholds) and
+/// the clouds change together, so the light does not dim before the clouds have gathered]. With
+/// the volume not drawn (Volumetric clouds off, the default) a fade keeps the original's length;
+/// a script's `SetWeatherTransitionTimeOverride` is taken as given either way
+/// ([`fade_length_hours`]).
+pub(crate) const VOLUME_FADE_EXTRA_HOURS: f32 = 90.0 * GAME_HOURS_PER_SECOND;
+
+/// The game hours a fade to `w` takes: a script's transition time `override_secs`
+/// (SetWeatherTransitionTimeOverride, real seconds at TimeScale 30) as it asked, since a mod
+/// chose that time; otherwise the weather's own, with [`VOLUME_FADE_EXTRA_HOURS`] added when
+/// `stretched` (the volumetric clouds are drawn) [design, #5492].
+pub(crate) fn fade_length_hours(w: &Weather, override_secs: Option<f32>, stretched: bool) -> f32 {
+    match override_secs {
+        Some(secs) => secs * GAME_HOURS_PER_SECOND,
+        None if stretched => w.transition_hours() + VOLUME_FADE_EXTRA_HOURS,
+        None => w.transition_hours(),
+    }
+}
+
 /// Transparent sky parts are drawn before everything else. Bevy sorts transparent meshes
 /// by view-space z plus depth bias, ascending, and that value grows towards the camera
 /// [documented: bevy_core_pipeline 0.19 Transparent3d], so a large negative bias draws the
@@ -764,6 +788,11 @@ pub struct SkyState {
     /// A weather fade moves with every clock reading, not with the half-minute steps: the
     /// volumetric clouds are drawn ([`fade_cadence`]). Off, the steps' cadence.
     pub(crate) smooth_fade: bool,
+    /// A faded weather change takes [`VOLUME_FADE_EXTRA_HOURS`] longer: the volumetric clouds
+    /// are drawn (the same condition as [`Self::smooth_fade`], set by [`fade_cadence`]; kept
+    /// apart so that the cadence and the length are each their own). Turned on or off in a fade,
+    /// the fade keeps its fraction and only its rate changes [design, #5492].
+    pub(crate) stretch_fade: bool,
     /// The hours since the last half-minute step that smooth readings have given the fade
     /// already; the next step gives it the rest, so switching [`Self::smooth_fade`] between
     /// two steps moves nothing by itself and counts no time twice or not at all.
@@ -1032,6 +1061,7 @@ impl SkyState {
             sun_hour: None,
             day_clock: None,
             smooth_fade: false,
+            stretch_fade: false,
             fade_given: 0.0,
             clock_ahead: 0.0,
             rolled_for: None,
@@ -1374,6 +1404,24 @@ impl SkyState {
                     self.fade = 0.0;
                 }
             }
+            if self.prev.is_some() {
+                info!("weather: the fade takes {:.4} game hours ({})", self.fade_length_hours(), self.fade_length_reason());
+            }
+        }
+    }
+
+    /// The game hours the fade to the weather shown takes ([`fade_length_hours`]): a script's
+    /// override, else the weather's own, lengthened while [`Self::stretch_fade`].
+    pub(crate) fn fade_length_hours(&self) -> f32 {
+        fade_length_hours(&self.weather, self.weather_visual_overrides.transition_seconds, self.stretch_fade)
+    }
+
+    /// The log's words for where [`Self::fade_length_hours`] comes from.
+    fn fade_length_reason(&self) -> String {
+        match (self.weather_visual_overrides.transition_seconds, self.stretch_fade) {
+            (Some(_), _) => "a script's transition time".to_string(),
+            (None, true) => format!("the weather's own {:.4}, lengthened while the volumetric clouds are drawn", self.weather.transition_hours()),
+            (None, false) => "the weather's own".to_string(),
         }
     }
 
@@ -1622,13 +1670,11 @@ impl SkyState {
         physical_directional_gain(self.interior.is_some(), self.sun_light_dir().y >= 0.0)
     }
 
-    /// Advance a weather fade by `hours` of game time.
+    /// Advance a weather fade by `hours` of game time, at the rate of [`Self::fade_length_hours`]
+    /// now (so a change of [`Self::stretch_fade`] keeps the fraction and changes the rate).
     fn advance_fade(&mut self, hours: f32) {
         if self.prev.is_some() {
-            let length = self
-                .weather_visual_overrides
-                .transition_seconds
-                .map_or_else(|| self.weather.transition_hours(), |secs| secs * GAME_HOURS_PER_SECOND);
+            let length = self.fade_length_hours();
             self.fade = if length > 0.0 { (self.fade + hours / length).min(1.0) } else { 1.0 };
             if self.fade >= 1.0 {
                 self.prev = None;
@@ -3604,10 +3650,18 @@ pub(crate) fn apply_cell_fog_scaled(
 /// Before the sky follows the game's clock (main.rs): a weather fade moves between the sky's
 /// half-minute steps only while the volumetric clouds are on and drawn. `CloudVolumeShown` is last
 /// frame's, so the row itself is asked too: switched off, not one more reading moves the fade.
+/// The same condition lengthens a faded change ([`SkyState::stretch_fade`], #5492): a fade under
+/// way when it turns keeps its fraction, only its rate changes, and the turn is logged.
 pub fn fade_cadence(mut sky: ResMut<SkyState>, graphics: Option<Res<crate::graphics::Graphics>>, shown: Option<Res<crate::volumetric_clouds::CloudVolumeShown>>) {
     let smooth = graphics.is_some_and(|g| g.volumetric_clouds) && shown.is_some_and(|v| v.0);
     if sky.smooth_fade != smooth {
         sky.smooth_fade = smooth;
+    }
+    if sky.stretch_fade != smooth {
+        sky.stretch_fade = smooth;
+        if sky.prev.is_some() {
+            info!("weather: the fade under way, {:.0} % done, now takes {:.4} game hours ({})", sky.fade * 100.0, sky.fade_length_hours(), sky.fade_length_reason());
+        }
     }
 }
 
@@ -4175,6 +4229,7 @@ mod tests {
             sun_hour: None,
             day_clock: None,
             smooth_fade: false,
+            stretch_fade: false,
             fade_given: 0.0,
             clock_ahead: 0.0,
             rolled_for: None,
@@ -4255,6 +4310,7 @@ mod tests {
             sun_hour: None,
             day_clock: None,
             smooth_fade: false,
+            stretch_fade: false,
             fade_given: 0.0,
             clock_ahead: 0.0,
             rolled_for: None,
@@ -4565,6 +4621,139 @@ mod tests {
         assert!(sky.prev.is_none());
     }
 
+    /// Real seconds a fade to a weather of Trans Delta `delta` takes at `time_scale` (game hours
+    /// per real hour, 30 by default), the clock read every tenth of a second as `update_sky`
+    /// reads it (so the answer is up to 0.1 s long).
+    fn real_seconds_of_fade(delta: u8, time_scale: f32, stretched: bool) -> f32 {
+        let mut sky = sky_started_on_held();
+        sky.set_hour(12.0, true);
+        sky.stretch_fade = stretched;
+        sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(delta), ..Default::default() }, [None; 6], false, true);
+        let dt = 0.1;
+        let mut frames = 0u32;
+        while sky.prev.is_some() {
+            sky.advance_fade(dt * time_scale / 3600.0);
+            frames += 1;
+            assert!(frames < 100_000, "the fade never ends");
+        }
+        frames as f32 * dt
+    }
+
+    /// #5492: while the volumetric clouds are drawn a faded change takes 90 s more than the
+    /// record's 1.2 to 30 s at TimeScale 30, so 91.2 s at Trans Delta 0 and 120 s at 255, in game
+    /// hours, so another TimeScale stretches it as it does the record's own.
+    #[test]
+    fn the_stretched_fade_takes_90_seconds_more_by_the_timescale() {
+        let quick = Weather { trans_delta: Some(0), ..Default::default() };
+        let slow = Weather { trans_delta: Some(255), ..Default::default() };
+        assert!((fade_length_hours(&quick, None, true) - 0.76).abs() < 1e-6);
+        assert!((fade_length_hours(&slow, None, true) - 1.0).abs() < 1e-6);
+        assert_eq!(fade_length_hours(&slow, None, false), slow.transition_hours());
+        // The answers are counted in tenths of a second: at most one tenth long.
+        let near = |got: f32, want: f32| got >= want - 0.01 && got <= want + 0.15;
+        for (delta, plain, stretched) in [(0u8, 1.2, 91.2), (255, 30.0, 120.0)] {
+            let (p, s) = (real_seconds_of_fade(delta, 30.0, false), real_seconds_of_fade(delta, 30.0, true));
+            assert!(near(p, plain), "{delta} plain: {p}");
+            assert!(near(s, stretched), "{delta} stretched: {s}");
+        }
+        // TimeScale 10: three times as long, the record's part and the added part alike.
+        let s = real_seconds_of_fade(255, 10.0, true);
+        assert!((s - 360.0).abs() < 0.3, "{s}");
+        let p = real_seconds_of_fade(255, 10.0, false);
+        assert!(near(p, 90.0), "{p}");
+        // TimeScale 120: a quarter.
+        let s = real_seconds_of_fade(0, 120.0, true);
+        assert!(near(s, 22.8), "{s}");
+    }
+
+    /// #5492: with the volume not drawn every step of a fade is the one before the change, bit for
+    /// bit: the fade plus the hours over the weather's own length, or over a script's override.
+    #[test]
+    fn a_fade_without_the_volume_advances_as_before_bit_for_bit() {
+        for override_secs in [None, Some(10.0f32)] {
+            let mut sky = fading_sky();
+            sky.weather_visual_overrides.transition_seconds = override_secs;
+            assert!(!sky.stretch_fade);
+            let mut expected = sky.fade;
+            for hours in [0.0001f32, 0.0037, 1.0 / 120.0, 0.00002, 0.031, 0.002] {
+                let length = override_secs.map_or_else(|| sky.weather.transition_hours(), |secs| secs * GAME_HOURS_PER_SECOND);
+                expected = (expected + hours / length).min(1.0);
+                sky.advance_fade(hours);
+                assert_eq!(sky.fade.to_bits(), expected.to_bits(), "{override_secs:?} {hours}");
+            }
+        }
+    }
+
+    /// #5492: a script's SetWeatherTransitionTimeOverride is taken as it asked, the volume drawn
+    /// or not: 10 s is half done after 5 s.
+    #[test]
+    fn a_scripts_transition_time_is_not_stretched() {
+        for stretched in [false, true] {
+            let mut sky = fading_sky();
+            sky.stretch_fade = stretched;
+            sky.weather_visual_overrides.transition_seconds = Some(10.0);
+            assert!((sky.fade_length_hours() - 10.0 * GAME_HOURS_PER_SECOND).abs() < 1e-9);
+            sky.advance_fade(5.0 * GAME_HOURS_PER_SECOND);
+            assert!((sky.fade - 0.5).abs() < 1e-5, "{stretched}: {}", sky.fade);
+        }
+    }
+
+    /// #5492: the stretch turned on or off in a fade (the row switched, the volume dropped) moves
+    /// nothing by itself; the fade goes on from where it stood at the new rate.
+    #[test]
+    fn turning_the_stretch_in_a_fade_keeps_its_fraction() {
+        let mut sky = fading_sky();
+        sky.advance_fade(0.1);
+        assert!((sky.fade - 0.4).abs() < 1e-5);
+        sky.stretch_fade = true;
+        sky.advance_fade(0.0);
+        assert!((sky.fade - 0.4).abs() < 1e-5, "the turn alone: {}", sky.fade);
+        sky.advance_fade(0.1);
+        assert!((sky.fade - 0.5).abs() < 1e-5, "a tenth of an hour of the stretched hour: {}", sky.fade);
+        sky.stretch_fade = false;
+        sky.advance_fade(0.025);
+        assert!((sky.fade - 0.6).abs() < 1e-5, "back to the quarter hour's rate: {}", sky.fade);
+    }
+
+    /// #5492: the instant paths stay instant under the stretch: ForceWeather, and a wait longer
+    /// than the stretched fade (two game hours in one step) finishes a fade under way.
+    #[test]
+    fn instant_changes_stay_instant_under_the_stretch() {
+        let mut sky = sky_started_on_held();
+        sky.set_hour(12.0, true);
+        sky.stretch_fade = true;
+        sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() }, [None; 6], true, true);
+        assert_eq!((sky.weather.form_id, sky.prev.is_none(), sky.fade), (0x1234, true, 1.0), "ForceWeather");
+        let mut sky = fading_sky();
+        sky.stretch_fade = true;
+        sky.follow_game_clock(14.0, 25.0);
+        assert!(sky.prev.is_none(), "{}", sky.fade);
+    }
+
+    /// The fade's cadence and its length follow one condition: the row on and the volume drawn.
+    #[test]
+    fn the_stretch_follows_the_row_and_the_drawn_volume() {
+        use crate::graphics::{Graphics, Preset};
+        use crate::volumetric_clouds::CloudVolumeShown;
+        let mut app = App::new();
+        app.insert_resource(Graphics { volumetric_clouds: true, ..Graphics::preset(Preset::Vanilla) })
+            .insert_resource(CloudVolumeShown(false))
+            .insert_resource(fading_sky())
+            .add_systems(Update, fade_cadence);
+        let flags = |app: &App| {
+            let s = app.world().resource::<SkyState>();
+            (s.smooth_fade, s.stretch_fade)
+        };
+        app.update();
+        assert_eq!(flags(&app), (false, false), "not drawn yet");
+        app.world_mut().resource_mut::<CloudVolumeShown>().0 = true;
+        app.update();
+        assert_eq!(flags(&app), (true, true), "drawn");
+        app.world_mut().resource_mut::<Graphics>().volumetric_clouds = false;
+        app.update();
+        assert_eq!(flags(&app), (false, false), "the row off, last frame's volume still shown");
+    }
+
     #[test]
     fn a_smooth_weather_fade_follows_each_clock_interval_once() {
         let mut sky = fading_sky();
@@ -4659,21 +4848,24 @@ mod tests {
             // As `show_volume` and the rest of the volume leave it at the frame's end.
             .add_systems(PostUpdate, |g: Res<Graphics>, mut shown: ResMut<CloudVolumeShown>| shown.0 = g.volumetric_clouds);
         let fade = |app: &App| app.world().resource::<SkyState>().fade;
+        // Drawn, the fade is also stretched to 0.25 + 0.75 game hours (#5492); not drawn, the
+        // weather's own 0.25.
         app.update();
-        assert!((fade(&app) - 0.002 / 0.25).abs() < 5e-5, "on and drawn: every reading");
+        assert!((fade(&app) - 0.002 / 1.0).abs() < 5e-5, "on and drawn: every reading, at the stretched rate");
         app.world_mut().resource_mut::<Graphics>().volumetric_clouds = false;
         app.world_mut().resource_mut::<Clock>().0 = 12.004;
         assert!(app.world().resource::<CloudVolumeShown>().0, "last frame's");
         app.update();
-        assert!((fade(&app) - 0.002 / 0.25).abs() < 5e-5, "off: {}", fade(&app));
+        assert!((fade(&app) - 0.002 / 1.0).abs() < 5e-5, "off: {}", fade(&app));
         app.world_mut().resource_mut::<Clock>().0 = 12.009;
         app.update();
-        assert!((fade(&app) - 0.009 / 0.25).abs() < 5e-5, "the step gives the rest");
+        let stepped = 0.002 / 1.0 + 0.007 / 0.25;
+        assert!((fade(&app) - stepped).abs() < 5e-5, "the step gives the rest, at the weather's own rate: {}", fade(&app));
         // On again and not drawn yet: the steps alone.
         app.world_mut().resource_mut::<Graphics>().volumetric_clouds = true;
         app.world_mut().resource_mut::<Clock>().0 = 12.011;
         app.update();
-        assert!((fade(&app) - 0.009 / 0.25).abs() < 5e-5);
+        assert!((fade(&app) - stepped).abs() < 5e-5);
         // The game's chain asks before it reads the clock.
         assert!(include_str!("main.rs").contains("worldspace::script_sky, sky::fade_cadence, sky_follows_game, "));
     }
