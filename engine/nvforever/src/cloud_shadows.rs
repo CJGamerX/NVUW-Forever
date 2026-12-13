@@ -347,7 +347,15 @@ pub struct CloudCoverOutput {
 // The old endpoint can differ from the exact blend by at most this share of its
 // full range. Also bound the real wait when the game clock is stopped.
 const SETTLING_WEIGHT: f32 = 0.05;
-const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+// The real-time bound of that wait. The volume is drawn only with the fade stretched to 91 to
+// 120 real seconds (sky.rs `VOLUME_FADE_EXTRA_HOURS`, #5492), where the share above is 4.5 to 6 s:
+// the bound is about that, so it is the share that ends the wait in a running game, not the
+// clock, and the first composition of the incoming weather (its weight must be above 0 when its
+// job starts, 250 ms apart, and its textures may still be read) has those seconds to land
+// before the volume would go flat. It still ends the wait with the clock stopped, and under a
+// script's short override fade the share ends it first [design]. It was 1 s, under the share's
+// 1.5 s of a 30 s fade; under a 105 s fade that would end the wait at a fifth of the share's time.
+const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Wall-clock limit for holding the outgoing volume while a new weather's cover is prepared.
 #[derive(Default)]
