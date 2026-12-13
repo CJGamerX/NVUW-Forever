@@ -276,7 +276,7 @@ fn weather_fx(
     if have != want_precip.as_ref().map(|p| p.0.clone()) {
         if let Some((m, e)) = fx.precip.take() {
             commands.entity(e).try_despawn();
-            info!("weather fx: precipitation {m} off");
+            info!("weather fx: precipitation {m} off (fade {:.3})", if sky.prev.is_some() { sky.fade } else { 1.0 });
         }
         if let (Some((m, w)), Ok(r)) = (&want_precip, root.single()) {
             match models.model(m) {

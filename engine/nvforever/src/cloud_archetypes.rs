@@ -2343,14 +2343,19 @@ fn follow_cloud_march(
     arch: Res<MainCloudArchetype>,
     aerial: Option<Res<crate::physical_aerial::MainPhysicalAerial>>,
     assets: Option<Res<CloudArchetypeAssets>>,
+    sky: Option<Res<crate::sky::SkyState>>,
     mut march: ResMut<CloudMarch>,
     mut ready: ResMut<CloudArchetypeReady>,
 ) {
     let traced = request.is_some_and(|r| r.trace.is_some());
     let aerial = aerial.is_some_and(|a| a.active);
-    let now = CloudMarch::decide(traced, arch.active, arch.uniform.map_xform.w, aerial);
+    let amount = arch.uniform.map_xform.w;
+    let now = CloudMarch::decide(traced, arch.active, amount, aerial);
     if *march != now {
-        info!("volumetric clouds: drawn by {}", now.line());
+        // With the amount it was chosen at and the weather fade's fraction (1 with none under
+        // way), so a handover in a fade can be placed in it (#5492).
+        let fade = sky.as_deref().map_or(1.0, |s| if s.prev.is_some() { s.fade } else { 1.0 });
+        info!("volumetric clouds: drawn by {} (cloud amount {amount:.4}, fade {fade:.3})", now.line());
         *march = now;
     }
     let baked = assets.is_some_and(|a| a.shape.is_some() && a.detail.is_some());
@@ -3080,6 +3085,9 @@ pub(crate) struct CloudAtmosphereState {
     follow_secs: f32,
     /// The last [`Self::step`] followed a fade on the shaped path ([`Self::max_rates`]).
     shaped: bool,
+    /// The amount's target last taken ([`atmosphere_target`]), and whether it fell back to the
+    /// composed mean cover; for the log [design, #5492].
+    pub(crate) last_target: Option<(f32, bool)>,
 }
 
 impl Default for CloudAtmosphereState {
@@ -3100,6 +3108,7 @@ impl Default for CloudAtmosphereState {
             snapped: false,
             follow_secs: 0.0,
             shaped: false,
+            last_target: None,
         }
     }
 }
@@ -3286,10 +3295,16 @@ impl CloudAtmosphereState {
 ///
 /// With a curve (`curve`, [`fade_curve_for`]) the live weathers are weighted by the shaped amount
 /// share ([`shaped_contributors`]).
+#[cfg(test)]
 pub(crate) fn atmosphere_target_amount(sky: &crate::sky::SkyState, cover: &crate::cloud_shadows::CloudCoverOutput, curve: f32) -> f32 {
-    crate::volumetric_clouds::blend_covers(shaped_contributors(sky, cover, curve), &cover.weathers)
-        .map_or(cover.mean_cover, |b| b.amount)
-        .clamp(0.0, 1.0)
+    atmosphere_target(sky, cover, curve).0
+}
+
+/// [`atmosphere_target_amount`], and whether it is the composed mean (a live weather's own cover
+/// missing, or the covers not yet in the live weathers' order after a fade's end or turn).
+pub(crate) fn atmosphere_target(sky: &crate::sky::SkyState, cover: &crate::cloud_shadows::CloudCoverOutput, curve: f32) -> (f32, bool) {
+    let blended = crate::volumetric_clouds::blend_covers(shaped_contributors(sky, cover, curve), &cover.weathers);
+    (blended.map_or(cover.mean_cover, |b| b.amount).clamp(0.0, 1.0), blended.is_none())
 }
 
 /// `CloudCoverOutput::contributors` with, while a fade runs and no first cover is held, the live
@@ -3318,10 +3333,26 @@ fn advance_cloud_atmosphere(
 ) {
     let Some(sky) = sky else { return };
     let curve = fade_curve_for(&sky);
-    let target_amount = cover
-        .as_deref()
-        .and_then(|p| p.0.as_ref())
-        .map_or(state.amount, |c| atmosphere_target_amount(&sky, c, curve));
+    let composed = cover.as_deref().and_then(|p| p.0.as_ref());
+    let target = composed.map(|c| atmosphere_target(&sky, c, curve));
+    let target_amount = target.map_or(state.amount, |t| t.0);
+    // One line each time the target turns to or from the composed mean outdoors (#5492: the
+    // play-test snap of a rain-to-clear fade; a frame of the old order after the fade's end).
+    if let (Some((_, from_mean)), Some(c), None) = (target, composed, sky.interior.as_ref()) {
+        if state.last_target.is_none_or(|(_, was)| was != from_mean) {
+            let fade = if sky.prev.is_some() { sky.fade } else { 1.0 };
+            let covers = c.weathers.map(|w| w.map(|w| (format!("{:08X}", w.id), w.mean)));
+            let live = shaped_contributors(&sky, c, curve).map(|(id, w)| (id.map(|id| format!("{id:08X}")), w));
+            if from_mean {
+                info!("cloud archetypes: the amount's target from the composed mean cover {:.3} (a live weather's own cover missing or out of order; fade {fade:.3}, live {live:?}, covers {covers:?})", c.mean_cover);
+            } else {
+                info!("cloud archetypes: the amount's target from the live weathers' own covers (fade {fade:.3}, live {live:?}, covers {covers:?})");
+            }
+        }
+    }
+    if let Some(t) = target {
+        state.last_target = Some(t);
+    }
     // Continuous through noon and midnight (`SkyState::clock_hours`): `days_passed * 24 + hour`
     // stepped a day on at the hour the game began (noon in a new game) and a day back at
     // midnight, each taken for a 24-hour wait (#7797). A script that writes the date moves this
@@ -3414,6 +3445,25 @@ impl LightningStrikeState {
     }
 }
 
+/// The cloud terms the amount line last named ([`update_cloud_archetype_uniform`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LoggedTerms {
+    amount: f32,
+    weights: [f32; 4],
+    /// The fade's twentieth (20 with none under way).
+    step: i32,
+}
+
+impl LoggedTerms {
+    /// A new line is due at `now`: the amount moved by more than 0.05; with `fine` (a stretched
+    /// fade, #5492) also the amount or a weight by more than 0.02, or the fade into another 5 %.
+    fn due(&self, now: &Self, fine: bool) -> bool {
+        let amount = (self.amount - now.amount).abs();
+        let weight = self.weights.iter().zip(&now.weights).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        amount > 0.05 || (fine && (amount > 0.02 || weight > 0.02 || self.step != now.step))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn update_cloud_archetype_uniform(
     sky: Option<Res<crate::sky::SkyState>>,
@@ -3423,8 +3473,9 @@ fn update_cloud_archetype_uniform(
     cam: Query<&GlobalTransform, With<crate::fly::FlyCam>>,
     time: Res<Time>,
     mut out: ResMut<MainCloudArchetype>,
-    mut logged_amount: Local<Option<f32>>,
+    mut logged_amount: Local<Option<LoggedTerms>>,
     mut lightning: Local<LightningStrikeState>,
+    march: Option<Res<CloudMarch>>,
 ) {
     let (Some(sky), Some(assets)) = (sky, assets) else {
         out.active = false;
@@ -3579,12 +3630,17 @@ fn update_cloud_archetype_uniform(
     let edges = day_edges.uniform();
     // One line when the clouds first draw and whenever the amount has moved by more than 0.05:
     // what the weather asks for and where the map is cut for it, with the weather fade's own
-    // fraction (1 with none under way) and the shaped path's curve in force (#5492).
-    if logged_amount.is_none_or(|last| (last - amount).abs() > 0.05) {
-        *logged_amount = Some(amount);
-        let fade = if sky.prev.is_some() { sky.fade } else { 1.0 };
+    // fraction (1 with none under way) and the shaped path's curve in force (#5492). After a
+    // stretched fade began, finer: whenever the amount or a weight has moved by more than 0.02 and
+    // at every 5 % of the fade, with the amount's target, its source and the march drawing, so one
+    // run places a snap in the fade (the play-test fault of a rain-to-clear fade, #5492).
+    let fade = if sky.prev.is_some() { sky.fade } else { 1.0 };
+    let now_terms = LoggedTerms { amount, weights: weights.to_array(), step: (fade.clamp(0.0, 1.0) * 20.0).floor() as i32 };
+    if logged_amount.is_none_or(|last| last.due(&now_terms, sky.stretch_fade)) {
+        *logged_amount = Some(now_terms);
+        let (target, from_mean) = atmo.as_deref().and_then(|s| s.last_target).unwrap_or((amount, false));
         info!(
-            "cloud archetypes: cloud amount {:.3} (fade {:.2}, curve {:.2}), weights fair {:.2} broken {:.2} overcast {:.2} storm {:.2}, threshold t {:.3} (map share above it {:.3}), window {:.3}",
+            "cloud archetypes: cloud amount {:.3} (fade {:.2}, curve {:.2}), weights fair {:.2} broken {:.2} overcast {:.2} storm {:.2}, threshold t {:.3} (map share above it {:.3}), window {:.3}; target {:.3}{}, {:?}, stretched {}",
             amount,
             fade,
             fade_curve_for(&sky),
@@ -3594,7 +3650,11 @@ fn update_cloud_archetype_uniform(
             weights.w,
             shape.t,
             1.0 - shape.t,
-            shape.window
+            shape.window,
+            target,
+            if from_mean { " (the composed mean)" } else { "" },
+            march.as_deref().copied().unwrap_or_default(),
+            sky.stretch_fade
         );
     }
 

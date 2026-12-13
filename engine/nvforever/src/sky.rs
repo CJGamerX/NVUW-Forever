@@ -1861,6 +1861,12 @@ impl SkyState {
     fn advance_fade_over(&mut self, hours: f32, length: f32) {
         self.fade = if length > 0.0 { (self.fade + hours / length).min(1.0) } else { 1.0 };
         if self.fade >= 1.0 {
+            // The outgoing weather's release, for placing what the clouds do at a stretched
+            // fade's end (#5492).
+            if let (true, Some(p)) = (self.stretch_fade, self.prev.as_ref()) {
+                let name = |w: &Weather| w.edid.clone().unwrap_or_else(|| format!("{:08X}", w.form_id));
+                info!("weather: the stretched fade to {} is over, {} released", name(&self.weather), name(p));
+            }
             self.prev = None;
         }
         self.note_precipitation();

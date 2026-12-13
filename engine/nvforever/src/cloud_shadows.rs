@@ -906,6 +906,8 @@ pub(crate) struct ArchetypeShadowCache {
     schedule: GroundSchedule,
     /// The composition in flight ([`GroundSchedule`] holds its key).
     job: Option<Task<Vec<u8>>>,
+    /// The ground map's source last logged: the archetype maps (true) or the weather's layers.
+    source_logged: Option<bool>,
     /// The producer's plane height (without the fair-weather lift) last seen under this image.
     base_plane: Option<f32>,
     /// The producer's own output last replaced, given back when the archetype march stops
@@ -955,6 +957,11 @@ pub(crate) fn override_archetype_cloud_shadows(
     if !march.is_some_and(|m| m.archetype()) || !nvf_assets::authored::physical_pbr() || crate::lights::display_clip() {
         // Written only when it changes (publish_cloud_shadows follows the change).
         if override_published(published.0.as_ref(), cache.image.as_ref()) {
+            if cache.source_logged == Some(true) {
+                let fade = sky.as_deref().map_or(1.0, |s| if s.prev.is_some() { s.fade } else { 1.0 });
+                info!("cloud shadows: the ground map from the weather's layers again (the archetype march stopped; fade {fade:.3})");
+            }
+            cache.source_logged = Some(false);
             published.0 = cache.producer.take();
         } else {
             cache.producer = None;
@@ -1074,6 +1081,13 @@ pub(crate) fn override_archetype_cloud_shadows(
         || current.strength != out.strength
         || moved.max_element() >= PUBLISH_OFFSET_STEP
     {
+        // The switch from the producer's map to the archetype ground map, logged with the amount
+        // and the fade (#5492).
+        if !own && cache.source_logged != Some(true) {
+            let fade = if sky.prev.is_some() { sky.fade } else { 1.0 };
+            info!("cloud shadows: the ground map from the archetype maps (cloud amount {mean_cover:.4}, fade {fade:.3})");
+            cache.source_logged = Some(true);
+        }
         published.0 = Some(out);
     }
 }
