@@ -1071,7 +1071,10 @@ pub(crate) fn override_archetype_cloud_shadows(
         uv_scale: Vec2::splat(inv_span),
         uv_offset: drift_uv,
         plane_height: base_plane + total_lift,
-        strength: current.strength,
+        // The ground shadow fades with the clouds over the amounts just above the march's cut
+        // (cloud_archetypes.rs `drawn_share`, #5492), from the producer's strength (our own output
+        // of the frame before already holds the share).
+        strength: cache.producer.as_ref().map_or(current.strength, |p| p.strength) * crate::cloud_archetypes::drawn_share(mean_cover),
     };
     let moved = (current.uv_offset - out.uv_offset).abs();
     let moved = moved.min(Vec2::ONE - moved);

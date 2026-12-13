@@ -2275,6 +2275,22 @@ pub(crate) struct ExtractedCloudArchetype {
 /// `nvf_archetype_active` and cloud_ibl.wesl stop at `map_xform.w <= 0.002` [design, #6078].
 pub const MIN_DRAWN_AMOUNT: f32 = 0.002;
 
+/// The cloud amount over which the archetype clouds fade in above [`MIN_DRAWN_AMOUNT`]
+/// ([`drawn_share`]): the floor [`shape_params`] holds the picture at (and the uniform's threshold
+/// clamp of 0.98 about there), so below it the picture no longer thins with the amount.
+pub const HANDOVER_AMOUNT: f32 = 0.02;
+
+/// The share of their density the archetype clouds (and their ground shadow) are drawn with at
+/// this cloud amount: 0 at [`MIN_DRAWN_AMOUNT`], where the march stops, rising smoothly to 1 at
+/// [`HANDOVER_AMOUNT`], 1 above [design, #5492: between the two the picture was frozen at the
+/// floor's map share of some 2 % of the sky and then cut off in one frame when the march stopped,
+/// a candidate for the play-test snap of a rain-to-clear fade; faded, the cut is invisible. This
+/// changes the picture only at amounts under 0.02: a weather whose own cover is that thin draws
+/// its clouds fainter than before]. Not a number: 0.
+pub fn drawn_share(amount: f32) -> f32 {
+    if amount.is_finite() { smoothstep(MIN_DRAWN_AMOUNT, HANDOVER_AMOUNT, amount) } else { 0.0 }
+}
+
 /// Whether the archetype march draws anything at this cloud amount (not a number: no).
 pub fn drawn_amount(amount: f32) -> bool {
     amount > MIN_DRAWN_AMOUNT
@@ -3718,7 +3734,8 @@ fn update_cloud_archetype_uniform(
         sun_color: sun_rgb.extend(boil_clock),
         sky_upper: sky_upper.extend(1.0),
         sky_horizon: sky_horizon.extend(cirrus_strength),
-        ground_bounce: ground_bounce.extend(density_mult * day_dens),
+        // Faded in over the amounts just above the march's cut ([`drawn_share`], #5492).
+        ground_bounce: ground_bounce.extend(density_mult * day_dens * drawn_share(amount)),
         flash: flash_rgb.extend(cloud_lab().overcast),
         flash_pos,
         wind: archetype_wind_at(c.drift, cloud_secs, day_world).extend(cloud_lab().detmip).extend(cloud_lab().sunset),
@@ -5558,6 +5575,24 @@ mod tests {
     /// aerial LUT active (the trace's `NVF_AERIAL_LUT` variant) and an amount the shader draws;
     /// every other traced frame is the refined march's. Each consumer follows this one decision:
     /// the light volume is not swept and the cloud shadows take the archetype map only then.
+    /// #5492: the archetype clouds fade in over the amounts just above the march's cut, so the
+    /// march stopping at [`MIN_DRAWN_AMOUNT`] cuts nothing visible; at and above
+    /// [`HANDOVER_AMOUNT`] (the shape's floor) they are drawn whole, as before.
+    #[test]
+    fn the_archetype_clouds_fade_out_before_the_march_stops() {
+        assert_eq!((drawn_share(0.0), drawn_share(MIN_DRAWN_AMOUNT), drawn_share(f32::NAN)), (0.0, 0.0, 0.0));
+        assert_eq!((drawn_share(HANDOVER_AMOUNT), drawn_share(0.289), drawn_share(1.0)), (1.0, 1.0, 1.0));
+        let mut last = 0.0f32;
+        for i in 0..=100 {
+            let share = drawn_share(MIN_DRAWN_AMOUNT + (HANDOVER_AMOUNT - MIN_DRAWN_AMOUNT) * i as f32 / 100.0);
+            assert!(share >= last && share - last < 0.02, "smooth and rising: {last} -> {share}");
+            last = share;
+        }
+        // Below the floor the shape no longer thins with the amount: the fade is what thins it.
+        let fair = [1.0, 0.0, 0.0, 0.0];
+        assert_eq!(shape_params(fair, 0.004).t, shape_params(fair, HANDOVER_AMOUNT).t);
+    }
+
     #[test]
     fn the_march_that_draws_decides_the_cloud_shadow_source() {
         use CloudMarch::*;

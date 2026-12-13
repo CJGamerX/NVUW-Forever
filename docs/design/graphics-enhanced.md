@@ -5260,7 +5260,15 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
       (the default, also in builds without the aids), values between a blend. Not shaped: the refined
       march (its amount and tint shares keep the live weights), the fallbacks used before the
       atmosphere has run, and a fade of a script's transition time (SetWeatherTransitionTimeOverride,
-      not lengthened: on a 10 s fade the shaped clouds trailed the sky; `SkyState::fade_lengthened`). Tests `the_fade_curve_is_monotone_and_ends_at_0_and_1`,
+      not lengthened: on a 10 s fade the shaped clouds trailed the sky; `SkyState::fade_lengthened`). The march's cut is faded: below an amount of 0.02 the
+      picture no longer thins (`shape_params` floors the amount there and the uniform's threshold is
+      clamped at 0.98), and at 0.002 the archetype march stops in one frame (`MIN_DRAWN_AMOUNT`); the
+      clouds' density (the uniform's `ground_bounce.w`, which the march, cloud_ibl.wesl and the shadow
+      field all scale by) and the published ground shadow's strength are now times `drawn_share`, a
+      smoothstep from 0 at 0.002 to 1 at 0.02 (`HANDOVER_AMOUNT`), so the cut is invisible [design,
+      #5492; this changes the picture only at amounts under 0.02: a weather whose own cover is that
+      thin draws fainter clouds than before] (test `the_archetype_clouds_fade_out_before_the_march_stops`).
+      Tests `the_fade_curve_is_monotone_and_ends_at_0_and_1`,
       `the_fade_curve_needs_the_volume`, `reversing_a_shaped_fade_is_continuous`,
       `a_shaped_fade_ends_at_the_target`.
     - *Script-visible timing the stretch changes*: GetCurrentWeatherPercent (the fade), IsPleasant and
