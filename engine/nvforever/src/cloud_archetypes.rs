@@ -2943,7 +2943,8 @@ pub(crate) struct CloudAtmosphereState {
     /// [`crate::sky::SkyState::clock_source`] of `last_game_hours` ([`Self::follow_clock_source`]).
     clock_source: Option<u64>,
     last_weather_id: Option<u32>,
-    last_prev_id: Option<u32>,
+    /// `SkyState::instant_changes` at the last step (a change of it snaps).
+    last_instant: Option<u64>,
     was_interior: bool,
     /// The last [`Self::step`] snapped to its targets.
     snapped: bool,
@@ -2965,7 +2966,7 @@ impl Default for CloudAtmosphereState {
             last_game_hours: None,
             clock_source: None,
             last_weather_id: None,
-            last_prev_id: None,
+            last_instant: None,
             was_interior: false,
             snapped: false,
             follow_secs: 0.0,
@@ -2987,6 +2988,8 @@ pub(crate) struct AtmosphereInput {
     pub cur_classification: u8,
     pub prev_classification: Option<u8>,
     pub target_amount: f32,
+    /// `SkyState::instant_changes`: a change from the last step's snaps.
+    pub instant_changes: u64,
 }
 
 impl CloudAtmosphereState {
@@ -3048,22 +3051,31 @@ impl CloudAtmosphereState {
         let cloud_secs = inp.frozen_phase.unwrap_or(inp.real_secs + self.jump_offset_secs);
         self.cloud_secs = cloud_secs;
 
-        // Instant forced weather change (ForceWeather / --weather / worldspace switch):
-        // weather_id changed directly with no active fade (both before and now).
-        let instant_weather = inp.prev_id.is_none()
-            && self.last_prev_id.is_none()
-            && self.last_weather_id.is_some_and(|id| id != inp.weather_id);
+        // Instant forced weather change (ForceWeather / --weather / worldspace switch): the
+        // weather changed with no fade now, also one that cut a fade short (ForceWeather to a
+        // third weather mid-fade; the sky snapped while the clouds trailed it by 15-20 s), or
+        // the sky counted a change made at once (ForceWeather to the weather fading in, a jump
+        // of the clock ending a fade: `SkyState::instant_changes`) [design, #5492].
+        let instant_weather = inp.prev_id.is_none() && self.last_weather_id.is_some_and(|id| id != inp.weather_id);
+        let counted = self.last_instant.is_some_and(|n| n != inp.instant_changes);
         let snap = !self.initialized
             || self.was_interior
             || inp.frozen_phase.is_some()
             || time_jumped
-            || instant_weather;
+            || instant_weather
+            || counted;
 
         let dt = inp.dt_secs.clamp(0.0, 0.25);
         // In a fade (and its short tail) the fade sets the pace: the terms follow its blend
-        // closely ([`FADE_FOLLOW_TAU_SECS`]); otherwise today's ease.
+        // closely ([`FADE_FOLLOW_TAU_SECS`]); otherwise today's ease. A snap ends any tail.
         let fading = inp.prev_id.is_some() && inp.fade < 1.0;
-        self.follow_secs = if fading { FADE_FOLLOW_TAIL_SECS } else { (self.follow_secs - dt).max(0.0) };
+        self.follow_secs = if fading {
+            FADE_FOLLOW_TAIL_SECS
+        } else if snap {
+            0.0
+        } else {
+            (self.follow_secs - dt).max(0.0)
+        };
         let tau = self.ease_tau();
         if snap {
             self.weights = weights_target;
@@ -3114,7 +3126,7 @@ impl CloudAtmosphereState {
         self.was_interior = false;
         self.snapped = snap;
         self.last_weather_id = Some(inp.weather_id);
-        self.last_prev_id = inp.prev_id;
+        self.last_instant = Some(inp.instant_changes);
     }
 
     /// LAB `high`: ease [`Self::upper`] toward `target` (`None`: no cover composed, it holds) over
@@ -3138,6 +3150,20 @@ impl CloudAtmosphereState {
     }
 }
 
+/// The cloud amount the atmosphere eases toward: the live weathers' own covers blended by the
+/// fade's weights this frame (`volumetric_clouds::blend_covers` over
+/// `CloudCoverOutput::contributors`, the amount the refined march draws and the weights
+/// `upper_layer_presence` takes), so it moves with the fade every frame. The composed
+/// `mean_cover` is recomposed only when a weight has moved by 1/64 (about every 1.9 s of a 120 s
+/// fade) and held through the first composition's wait, and at the 1 s follow those steps
+/// showed as pulses in the amount, the weights and the ground shadows [design, #5492]. Where a
+/// live weather's own cover is missing (no blend), the composed mean, as before.
+pub(crate) fn atmosphere_target_amount(sky: &crate::sky::SkyState, cover: &crate::cloud_shadows::CloudCoverOutput) -> f32 {
+    crate::volumetric_clouds::blend_covers(cover.contributors(sky), &cover.weathers)
+        .map_or(cover.mean_cover, |b| b.amount)
+        .clamp(0.0, 1.0)
+}
+
 fn advance_cloud_atmosphere(
     sky: Option<Res<crate::sky::SkyState>>,
     cover: Option<Res<crate::cloud_shadows::CloudCoverPublished>>,
@@ -3148,7 +3174,7 @@ fn advance_cloud_atmosphere(
     let target_amount = cover
         .as_deref()
         .and_then(|p| p.0.as_ref())
-        .map_or(state.amount, |c| c.mean_cover.clamp(0.0, 1.0));
+        .map_or(state.amount, |c| atmosphere_target_amount(&sky, c));
     // Continuous through noon and midnight (`SkyState::clock_hours`): `days_passed * 24 + hour`
     // stepped a day on at the hour the game began (noon in a new game) and a day back at
     // midnight, each taken for a 24-hour wait (#7797). A script that writes the date moves this
@@ -3167,6 +3193,7 @@ fn advance_cloud_atmosphere(
         cur_classification: sky.weather.classification,
         prev_classification: sky.prev.as_ref().map(|p| p.classification),
         target_amount,
+        instant_changes: sky.instant_changes,
     });
     if sky.interior.is_none() {
         let upper = cover.as_deref().and_then(|p| p.0.as_ref()).and_then(|c| upper_layer_presence(&c.weathers, c.contributors(&sky)));
@@ -5519,6 +5546,7 @@ mod tests {
             cur_classification: 1,
             prev_classification: None,
             target_amount: 0.29,
+            instant_changes: 0,
         };
         s.step(base);
         let secs0 = s.cloud_secs;
@@ -5588,6 +5616,7 @@ mod tests {
             cur_classification: 1,
             prev_classification: None,
             target_amount: 0.3,
+            instant_changes: 0,
         };
         // Walk `fine` from `c` by `hours` in steps of 0.02 h (1.2 game minutes, under the 3 a
         // jump takes); every step must move the clock by the step and the drift by nothing.
@@ -5691,6 +5720,7 @@ mod tests {
                 cur_classification: 1,
                 prev_classification: None,
                 target_amount: 0.3,
+                instant_changes: 0,
             };
             s.step(base);
             let mut carried = fresh_played_sky(&later);
@@ -5785,6 +5815,7 @@ mod tests {
             cur_classification: 1, // Pleasant clear
             prev_classification: None,
             target_amount: 0.28,
+            instant_changes: 0,
         };
         s.step(clear);
         assert!(s.weights[0] > 0.85, "starts clear: {:?}", s.weights);
@@ -5863,12 +5894,36 @@ mod tests {
     /// #5492: under a stretched fade (105 s, the volume drawn) the eased terms move with the fade:
     /// the amount, the weights, the lift and the high layer stay within a second or so of the
     /// fade's own blend all the way (never ahead of it), are within that at the fade's end, and
-    /// settle on the new weather a few seconds after; not on a clock of their own.
+    /// settle on the new weather a few seconds after; not on a clock of their own. The amount's
+    /// target is taken as the game takes it ([`atmosphere_target_amount`]) from a cover as the
+    /// producer publishes it: the incoming weather's own cover missing for the first 1.5 s (the
+    /// outgoing one held, `settling`), the composed mean recomposed only at each 1/64 of the
+    /// fade; the target is the per-frame blend all the same, and the amount rises without pulses.
     #[test]
     fn the_cloud_terms_move_with_a_stretched_fade() {
+        use crate::cloud_shadows::{CloudCoverOutput, WeatherCover};
+        use fnv_world::sky::Weather;
         const FADE_SECS: f32 = 105.0;
         const DT: f32 = 1.0 / 60.0;
+        const HOLD_SECS: f32 = 1.5;
+        const CLEAR: u32 = 10;
+        const RAIN: u32 = 20;
         let (clear_amount, rain_amount) = (0.28f32, 0.85f32);
+        let own = |id: u32, mean: f32| WeatherCover { id, mean, shares: [mean, 0.0, 0.0, 0.0] };
+        let mut sky = crate::sky::SkyState::default();
+        sky.weather = Weather { form_id: RAIN, classification: 4, ..Default::default() };
+        sky.prev = Some(Weather { form_id: CLEAR, classification: 1, ..Default::default() });
+        let mut cover = CloudCoverOutput {
+            settling: Some((RAIN, CLEAR)),
+            uv_scale: Vec2::splat(1.0 / crate::cloud_shadows::REPEAT_UNITS),
+            drift: [0.0; 2],
+            plane_height: 20_000.0,
+            mean_cover: clear_amount,
+            layer_cover: [[0.0; 4], [clear_amount, 0.0, 0.0, 0.0]],
+            layer_weathers: [Some(RAIN), Some(CLEAR)],
+            weathers: [None, Some(own(CLEAR, clear_amount))],
+            left_out: Vec::new(),
+        };
         let mut s = CloudAtmosphereState::default();
         let base = AtmosphereInput {
             real_secs: 0.0,
@@ -5876,16 +5931,17 @@ mod tests {
             frozen_phase: None,
             game_hours: 15.0,
             interior: false,
-            weather_id: 10,
+            weather_id: CLEAR,
             prev_id: None,
             fade: 1.0,
             cur_classification: 1,
             prev_classification: None,
             target_amount: clear_amount,
+            instant_changes: 0,
         };
         s.step(base);
         s.ease_upper(Some(0.4), DT);
-        // The targets `step` takes during the fade, worked out here the same way.
+        // The weights' blend at the fade's own amount, worked out here as `step` does.
         let weights_target = |amount: f32, fade: f32| {
             let (cur, prev) = (lab_archetype_weights(amount, 4), lab_archetype_weights(amount, 1));
             let f = smoothstep(0.0, 1.0, fade);
@@ -5894,67 +5950,136 @@ mod tests {
             w.map(|x| x / sum)
         };
         let frames = (FADE_SECS / DT).round() as u32;
+        let ramp = (rain_amount - clear_amount) / FADE_SECS * DT;
         let (mut worst_amount, mut worst_weight, mut worst_lift, mut worst_upper) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let at = |s: &mut CloudAtmosphereState, frame: u32, fade: f32| {
+        let (mut composed_at, mut least_rise, mut most_rise) = (0.0f32, f32::MAX, 0.0f32);
+        for frame in 1..=frames + (FADE_FOLLOW_TAIL_SECS / DT) as u32 {
             let t = frame as f32 * DT;
-            let target_amount = clear_amount + (rain_amount - clear_amount) * fade;
+            let fade = (frame as f32 / frames as f32).min(1.0);
+            sky.fade = fade;
+            if fade >= 1.0 {
+                sky.prev = None;
+            }
+            // The producer: the incoming cover lands after the hold; the composed mean moves only
+            // at each 1/64 of weight.
+            if t >= HOLD_SECS {
+                cover.settling = None;
+                cover.weathers = if sky.prev.is_some() { [Some(own(RAIN, rain_amount)), Some(own(CLEAR, clear_amount))] } else { [Some(own(RAIN, rain_amount)), None] };
+                if (fade - composed_at).abs() >= 1.0 / 64.0 || fade >= 1.0 {
+                    composed_at = fade;
+                    cover.mean_cover = clear_amount + (rain_amount - clear_amount) * composed_at;
+                }
+            }
+            let target_amount = atmosphere_target_amount(&sky, &cover);
+            let blend = clear_amount + (rain_amount - clear_amount) * fade;
+            if t >= HOLD_SECS {
+                assert!((target_amount - blend).abs() < 1e-5, "the per-frame blend, not the composed step: {target_amount} against {blend}");
+            } else {
+                assert_eq!(target_amount, clear_amount, "the outgoing cover held while the incoming one is composed");
+            }
+            let before = s.amount;
             s.step(AtmosphereInput {
                 real_secs: f64::from(t),
                 game_hours: 15.0 + f64::from(t) * 30.0 / 3600.0,
-                weather_id: 20,
-                prev_id: (fade < 1.0).then_some(10),
+                weather_id: RAIN,
+                prev_id: sky.prev.as_ref().map(|p| p.form_id),
                 fade,
                 cur_classification: 4,
-                prev_classification: (fade < 1.0).then_some(1),
+                prev_classification: sky.prev.as_ref().map(|p| p.classification),
                 target_amount,
                 ..base
             });
-            let upper_target = 0.4 + (0.1 - 0.4) * fade;
-            s.ease_upper(Some(upper_target), DT);
-            let w = weights_target(target_amount, fade);
+            let upper = 0.4 + (0.1 - 0.4) * fade;
+            s.ease_upper(Some(upper), DT);
+            if frame > frames {
+                continue;
+            }
+            if frame == frames {
+                assert!((s.amount - rain_amount).abs() < 0.01, "at the fade's end: {}", s.amount);
+            }
+            let w = weights_target(blend, fade);
             let lift = cloud_lift(w, cloud_lab().edges.storm);
-            (target_amount, w, lift, upper_target)
-        };
-        for frame in 1..=frames {
-            let fade = (frame as f32 / frames as f32).min(1.0);
-            let (amount, w, lift, upper) = at(&mut s, frame, fade);
-            assert!(s.amount <= amount + 1e-5, "the amount never ahead of the fade: {} against {amount}", s.amount);
-            worst_amount = worst_amount.max((s.amount - amount).abs());
+            assert!(s.amount <= blend + 1e-5, "the amount never ahead of the fade: {} against {blend}", s.amount);
+            worst_amount = worst_amount.max((s.amount - blend).abs());
             worst_weight = s.weights.iter().zip(&w).map(|(a, b)| (a - b).abs()).fold(worst_weight, f32::max);
             worst_lift = worst_lift.max((s.total_lift - lift).abs());
             worst_upper = worst_upper.max((s.upper.unwrap() - upper).abs());
+            if frame > frames / 5 && frame < frames * 4 / 5 {
+                let rise = (s.amount - before) / ramp;
+                (least_rise, most_rise) = (least_rise.min(rise), most_rise.max(rise));
+            }
         }
-        // A second or so behind (worked out of the same rules: amount 0.005, weights 0.029, whose
-        // target moves at up to 0.03 a second with the amount and the fade together, lift 255
-        // units, its own second on top of the weights', high layer 0.003; at the old nine
+        // A second or so behind (worked out of the same rules: amount 0.008 with the hold, weights
+        // 0.029, whose target moves at up to 0.03 a second with the amount and the fade together,
+        // lift 255 units, its own second on top of the weights', high layer 0.003; at the old nine
         // seconds 0.05, 0.23, 1,950 and 0.026).
-        assert!(worst_amount < 0.01, "amount trailed by {worst_amount}");
+        assert!(worst_amount < 0.012, "amount trailed by {worst_amount}");
         assert!(worst_weight < 0.04, "weights trailed by {worst_weight}");
         assert!(worst_lift < 0.1 * FAIR_ALTITUDE_LIFT, "lift trailed by {worst_lift}");
         assert!(worst_upper < 0.01, "high layer trailed by {worst_upper}");
-        // The fade has ended (the last frame was at 1): within the bound now, settled after the tail.
-        assert!((s.amount - rain_amount).abs() < 0.01, "{}", s.amount);
-        let tail = (FADE_FOLLOW_TAIL_SECS / DT) as u32;
-        for frame in frames + 1..=frames + tail {
-            at(&mut s, frame, 1.0);
-        }
+        // No pulses: in the middle of the fade every frame's rise is the fade's own (the composed
+        // mean's 1/64 steps at a 1 s follow would swing it from near nothing to twice that).
+        assert!(least_rise > 0.9 && most_rise < 1.1, "the amount's rise per frame over the ramp's: {least_rise}..{most_rise}");
+        // Settled after the tail.
         let w_end = lab_archetype_weights(rain_amount, 4);
         assert!((s.amount - rain_amount).abs() < 1e-3, "settled: {}", s.amount);
         assert!(s.weights.iter().zip(&w_end).all(|(a, b)| (a - b).abs() < 2e-3), "{:?} against {w_end:?}", s.weights);
         assert!((s.upper.unwrap() - 0.1).abs() < 1e-3);
         // Then the plain nine-second ease again: a step of the target (a cover composed late) moves
         // the amount by 0.2 (1 - e^(-DT / 9)), 0.00037, where the fade's second would take 0.00075.
-        let t = (frames + tail + 1) as f32 * DT;
+        let t = (frames + (FADE_FOLLOW_TAIL_SECS / DT) as u32 + 1) as f32 * DT;
         let before = s.amount;
         s.step(AtmosphereInput {
             real_secs: f64::from(t),
             game_hours: 15.0 + f64::from(t) * 30.0 / 3600.0,
-            weather_id: 20,
+            weather_id: RAIN,
             cur_classification: 4,
             target_amount: rain_amount - 0.2,
             ..base
         });
         assert!(before - s.amount > 0.0 && before - s.amount < 0.0005, "the nine-second ease: {before} -> {}", s.amount);
+    }
+
+    /// #5492: an instant change that cuts a fade short snaps the clouds with the sky: ForceWeather
+    /// to a third weather (the weather changes with no fade now), and to the weather fading in
+    /// (the sky counts it, `SkyState::instant_changes`); a fade that ends by itself does not snap,
+    /// and a snap ends the fade's follow at once.
+    #[test]
+    fn an_instant_change_in_a_fade_snaps_the_clouds() {
+        let base = AtmosphereInput {
+            real_secs: 0.0,
+            dt_secs: 1.0 / 60.0,
+            frozen_phase: None,
+            game_hours: 15.0,
+            interior: false,
+            weather_id: 10,
+            prev_id: None,
+            fade: 1.0,
+            cur_classification: 1,
+            prev_classification: None,
+            target_amount: 0.28,
+            instant_changes: 0,
+        };
+        let mid_fade = || {
+            let mut s = CloudAtmosphereState::default();
+            s.step(base);
+            for k in 1..=60 {
+                let fade = k as f32 / 600.0;
+                s.step(AtmosphereInput { real_secs: f64::from(k as f32 / 60.0), weather_id: 20, prev_id: Some(10), fade, cur_classification: 4, prev_classification: Some(1), target_amount: 0.28 + 0.57 * fade, ..base });
+            }
+            assert!(s.follow_secs > 0.0 && s.amount < 0.4);
+            s
+        };
+        let at = AtmosphereInput { real_secs: 1.1, weather_id: 30, cur_classification: 2, target_amount: 0.7, ..base };
+        let mut s = mid_fade();
+        s.step(at);
+        assert!(s.snapped && s.amount == 0.7 && s.follow_secs == 0.0, "ForceWeather to a third weather: {} {}", s.amount, s.follow_secs);
+        let mut s = mid_fade();
+        s.step(AtmosphereInput { weather_id: 20, cur_classification: 4, target_amount: 0.85, instant_changes: 1, ..at });
+        assert!(s.snapped && s.amount == 0.85, "ForceWeather to the weather fading in: {}", s.amount);
+        let mut s = mid_fade();
+        s.step(AtmosphereInput { weather_id: 20, cur_classification: 4, target_amount: 0.85, ..at });
+        assert!(!s.snapped && s.amount < 0.4, "a fade's own end eases on: {}", s.amount);
     }
 
     #[test]
@@ -5981,6 +6106,7 @@ mod tests {
             cur_classification: 1,
             prev_classification: None,
             target_amount: 0.25,
+            instant_changes: 0,
         });
         s.step(AtmosphereInput {
             real_secs: 0.016,
@@ -5994,6 +6120,7 @@ mod tests {
             cur_classification: 4,
             prev_classification: None,
             target_amount: 0.88,
+            instant_changes: 0,
         });
         assert!(
             (s.amount - 0.88).abs() < 1e-4 && s.weights[3] > 0.45,
