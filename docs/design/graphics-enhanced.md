@@ -5097,9 +5097,17 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     there falls off as `exp(-d / 34,000)` (`LIGHTNING_STRIKE_RADIUS`), with a small bounce on the deck; the
     cirrus and the sky IBL take it too.
   - *Weather changes, Wait and Fast Travel* [design] (`CloudAtmosphereState`, shared with the ground
-    shadows): the weights, the amount and the lift follow the weather's targets at a time constant of 9 s,
-    at most 0.045 a second for the weights and amount and 220 units a second for the lift, so a change
-    of region rolls in over about 20 s and turns back without a jump. They snap at once at the start, on
+    shadows): the weights, the amount, the lift and the high layer's presence take the weather fade's
+    blend as their targets. While a fade runs, and for 3 s after it (`FADE_FOLLOW_TAIL_SECS`), they
+    follow it at a time constant of 1 s (`FADE_FOLLOW_TAU_SECS`): the fade sets the pace (with the volume
+    drawn, 91 to 120 s, below) and the ease is only a low-pass, so the clouds stay about a second behind
+    the sky and never run ahead of it. In a 105 s fade from a fair weather to a rainy one they trail by
+    0.005 in the amount, 0.03 in the weights, 255 units in the lift and 0.003 in the high layer; at the
+    9 s of before they trailed by 0.05, 0.23, 1,950 units and 0.026, and the light dimmed before the
+    clouds had gathered (test `the_cloud_terms_move_with_a_stretched_fade`) [design, #5492]. Other
+    changes of the targets (a cover composed late, a lab key) ease at 9 s. Both are held to at most 0.045
+    a second for the weights and amount and 220 units a second for the lift, so a step never shows and a
+    script's override fade under about a minute is trailed. They snap at once at the start, on
     leaving an interior, with the frozen-drift aid, on a jump of the game clock, and on a weather change
     without a fade (a forced weather). A jump of at least 0.05 game hours (3 game minutes) in one frame is
     a Wait, Sleep or Fast Travel: the cloud clock moves on by 120 s for each game hour skipped
@@ -5120,6 +5128,40 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     count steps 1440 on and back), the hour index of the climate's volatility rolls (`follow_climate`) and
     the moon phase [hypothesis: read from the code, not seen in a run]. The maps drift with the weather's own drift plus a fixed 180 and 110
     units a second (`FIXED_DRIFT_*`); the same drift feeds the ground shadows.
+  - *The length of a weather fade with the volume drawn* [design, #5492: decided from stills of a
+    fair-to-rain fade, 13 Dec 2026, stills every 4 s: 6 s in the fair clouds were dissolving into haze,
+    20 s in the whole sky was a grey rain deck, a cross-dissolve of the whole sky]. While the volumetric
+    clouds are drawn (the row on and the volume shown, `sky::fade_cadence`, the condition that already
+    lets the fade move with every clock reading; either march), a faded weather change takes 90 real
+    seconds more than the weather's record asks (`VOLUME_FADE_EXTRA_HOURS`, 0.75 game hours): 90 s + L
+    for the record's L of 1.2 to 30 s, so 91.2 s at Trans Delta 0 and 120 s at 255 at TimeScale 30, in
+    game hours, so another TimeScale stretches it as it does the record's own (`sky::fade_length_hours`,
+    test `the_stretched_fade_takes_90_seconds_more_by_the_timescale`). The whole fade is lengthened, not
+    the clouds alone: the sky colours, fog, light, wind, flat layers, the precipitation's and lightning's
+    fade bytes and the clouds go together, so the light does not dim before the clouds have gathered.
+    With the volume not drawn (the row off, as in every preset, indoors, nothing to trace) a fade keeps
+    the original's length bit for bit (test `a_fade_without_the_volume_advances_as_before_bit_for_bit`),
+    so the original's behaviour stays the default. A script's `SetWeatherTransitionTimeOverride` is taken
+    as it asked, volume or not (a mod chose that time). The volume shown or dropped in a fade (the row
+    switched, the player going indoors) keeps the fade's fraction and changes only its rate. What
+    snapped before still snaps: ForceWeather, a load, a new worldspace's first weather; a wait finishes
+    a fade it outlasts. Each
+    fade's length is logged at its start (`weather: the fade takes 0.9900 game hours (the weather's own
+    0.2400, lengthened while the volumetric clouds are drawn)`) and again when the stretch turns in a
+    fade. Script-visible, as the fade is: GetCurrentWeatherPercent, IsPleasant and IsCloudy follow the
+    longer fade, and IsRaining waits for its end. Smoke: `weather-fade-volumetric-clouds-stretched`.
+    Exposed by the longer fade and not changed: the incoming weather's Default and Wind sounds start (and
+    the outgoing's stop) at the fade's start; precipitation and lightning switch on whole at their fade-in
+    byte and off at the fade-out byte; IsRaining. The ground dust and mist of the light in the air
+    (medium_air_local.rs) now follow the fade's fraction and its blended wind, where they read only the
+    incoming weather. A cover still uniform: the amount is one number, so every cloud grows at once; an
+    uneven arrival (the fade's fraction offset by a large low-frequency field moving with the wind, so the
+    change sweeps across the sky) would take the two weathers' amounts and the fade into the archetype
+    uniform (its free `pad13`), the threshold worked per place in the three shaders that read it, and the
+    same field in the CPU ground map (`compose_shadow_map_lab`) so the shadows match: left for a later
+    round. The first cover of the incoming weather is held as the outgoing one's while its share is under
+    5 % (`SETTLING_WEIGHT`) and for at most 5 s (`SETTLING_TIME`, was 1 s, a fifth of the share's time in
+    a 105 s fade), so the volume does not go flat while that composition lands.
   - *Ground shadows* [design, #6078] (cloud_shadows.rs `override_archetype_cloud_shadows`): while the
     archetype march draws, the published cloud shadow is a 512x512 R8 map composed from the archetype
     maps' level 0 R and G (kept on the CPU, 2 MiB) with the same cut, lift and drift, so the shadows sit
