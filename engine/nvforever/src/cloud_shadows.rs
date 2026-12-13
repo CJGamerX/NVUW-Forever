@@ -854,17 +854,58 @@ pub(crate) fn ground_compose_due(last: Option<GroundMapKey>, want: GroundMapKey,
     }
 }
 
+/// The ground map's schedule: the key the map holds, the one in flight and when the last
+/// composition started; [`Self::next`] decides by [`ground_compose_due`] and notes what it began.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GroundSchedule {
+    last_key: Option<GroundMapKey>,
+    in_flight: Option<GroundMapKey>,
+    started_at: Option<f64>,
+}
+
+impl GroundSchedule {
+    /// The composition in flight landed: the map holds its key now.
+    pub(crate) fn landed(&mut self) {
+        if let Some(k) = self.in_flight.take() {
+            self.last_key = Some(k);
+        }
+    }
+
+    /// The image was made anew: it holds no key, and nothing in flight is for it.
+    pub(crate) fn reset(&mut self) {
+        (self.last_key, self.in_flight) = (None, None);
+    }
+
+    /// What to do for `want` at real time `now` (seconds): [`GroundCompose::Now`] (the map holds
+    /// `want` once composed) and [`GroundCompose::Start`] (in flight) are noted as begun.
+    pub(crate) fn next(&mut self, want: GroundMapKey, now: f64) -> GroundCompose {
+        let since_start = self.started_at.map_or(f64::INFINITY, |t| now - t);
+        let due = ground_compose_due(self.last_key, want, self.in_flight.is_some(), since_start);
+        match due {
+            GroundCompose::Wait => {}
+            GroundCompose::Now => (self.last_key, self.started_at) = (Some(want), Some(now)),
+            GroundCompose::Start => (self.in_flight, self.started_at) = (Some(want), Some(now)),
+        }
+        due
+    }
+
+    /// The key the map holds.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> Option<GroundMapKey> {
+        self.last_key
+    }
+}
+
 /// Cached GPU image for Physical archetype cloud shadows (recomposed only when WTHR weights
 /// or mean cover move by at least 1/64; after the first, on the compute pool, at most every
 /// [`GROUND_RECOMPOSE_SECS`]).
 #[derive(Default)]
 pub(crate) struct ArchetypeShadowCache {
     image: Option<Handle<Image>>,
-    last_key: Option<GroundMapKey>,
-    /// The composition in flight and the key it is for.
-    job: Option<(GroundMapKey, Task<Vec<u8>>)>,
-    /// When the last one started (real seconds).
-    started_at: Option<f64>,
+    /// The keys held and in flight, and when the last composition started.
+    schedule: GroundSchedule,
+    /// The composition in flight ([`GroundSchedule`] holds its key).
+    job: Option<Task<Vec<u8>>>,
     /// The producer's plane height (without the fair-weather lift) last seen under this image.
     base_plane: Option<f32>,
     /// The producer's own output last replaced, given back when the archetype march stops
@@ -989,7 +1030,7 @@ pub(crate) fn override_archetype_cloud_shadows(
     let handle = match cache.image.clone() {
         Some(h) if images.contains(&h) => h,
         _ => {
-            cache.last_key = None;
+            cache.schedule.reset();
             cache.job = None;
             let h = images.add(new_image());
             cache.image = Some(h.clone());
@@ -997,31 +1038,24 @@ pub(crate) fn override_archetype_cloud_shadows(
         }
     };
     // A composition that landed goes into the image with its key.
-    if let Some(bytes) = cache.job.as_mut().and_then(|(_, task)| check_ready(task)) {
-        if let Some((k, _)) = cache.job.take() {
-            if let Some(mut img) = images.get_mut(&handle) {
-                img.data = Some(bytes);
-            }
-            cache.last_key = Some(k);
+    if let Some(bytes) = cache.job.as_mut().and_then(check_ready) {
+        cache.job = None;
+        if let Some(mut img) = images.get_mut(&handle) {
+            img.data = Some(bytes);
         }
+        cache.schedule.landed();
     }
-    let now_real = real.elapsed_secs_f64();
-    let since_start = cache.started_at.map_or(f64::INFINITY, |t| now_real - t);
-    match ground_compose_due(cache.last_key, key, cache.job.is_some(), since_start) {
+    match cache.schedule.next(key, real.elapsed_secs_f64()) {
         GroundCompose::Wait => {}
         GroundCompose::Now => {
             let bytes = archetypes.compose_shadow_map_lab(weights, mean_cover, &ground_lab);
             if let Some(mut img) = images.get_mut(&handle) {
                 img.data = Some(bytes);
             }
-            cache.last_key = Some(key);
-            cache.started_at = Some(now_real);
         }
         GroundCompose::Start => {
             let maps = (*archetypes).clone();
-            let task = AsyncComputeTaskPool::get().spawn(async move { maps.compose_shadow_map_lab(weights, mean_cover, &ground_lab) });
-            cache.job = Some((key, task));
-            cache.started_at = Some(now_real);
+            cache.job = Some(AsyncComputeTaskPool::get().spawn(async move { maps.compose_shadow_map_lab(weights, mean_cover, &ground_lab) }));
         }
     }
 
@@ -3084,27 +3118,21 @@ mod tests {
     /// started on the compute pool, and the key the map holds at the end.
     fn ground_schedule(key_at: impl Fn(f32) -> GroundMapKey, lands: f64) -> (u32, u32, Option<GroundMapKey>) {
         const DT: f64 = 1.0 / 60.0;
-        let (mut last, mut job, mut started) = (None::<GroundMapKey>, None::<(GroundMapKey, f64)>, None::<f64>);
+        let (mut schedule, mut landing) = (GroundSchedule::default(), None::<f64>);
         let (mut now_n, mut starts) = (0u32, 0u32);
         for frame in 0..=(125.0 / DT) as u32 {
             let t = frame as f64 * DT;
-            if let Some((k, at)) = job {
-                if t - at >= lands {
-                    (last, job) = (Some(k), None);
-                }
+            if landing.is_some_and(|at| t - at >= lands) {
+                landing = None;
+                schedule.landed();
             }
-            let want = key_at((t / 120.0).min(1.0) as f32);
-            match ground_compose_due(last, want, job.is_some(), started.map_or(f64::INFINITY, |s| t - s)) {
+            match schedule.next(key_at((t / 120.0).min(1.0) as f32), t) {
                 GroundCompose::Wait => {}
-                GroundCompose::Now => {
-                    (now_n, last, started) = (now_n + 1, Some(want), Some(t));
-                }
-                GroundCompose::Start => {
-                    (starts, job, started) = (starts + 1, Some((want, t)), Some(t));
-                }
+                GroundCompose::Now => now_n += 1,
+                GroundCompose::Start => (starts, landing) = (starts + 1, Some(t)),
             }
         }
-        (now_n, starts, last)
+        (now_n, starts, schedule.held())
     }
 
     /// #5492: through a 120 s fair-to-rain fade the ground map is composed on the main thread once

@@ -3019,6 +3019,30 @@ fn slew_toward(cur: f32, target: f32, dt: f32, tau: f32, max_rate: f32) -> f32 {
     cur + exp_step.clamp(-max_step, max_step)
 }
 
+/// The archetype weights [`CloudAtmosphereState::step`] eases toward at the cloud amount
+/// `amount`: the shown weather's (classification `cur_cls`), or in a fade (`prev_cls` and `fade`
+/// under 1) the two weathers' blended by the incoming one's share ([`cloud_fade_shares`] with
+/// `curve`: smoothstep(fade) without one, the shaped path with one, #5492), renormalised.
+pub(crate) fn fade_weights_target(amount: f32, cur_cls: u8, prev_cls: Option<u8>, fade: f32, curve: f32) -> [f32; 4] {
+    let w_cur = lab_archetype_weights(amount, cur_cls);
+    let Some(prev_cls) = prev_cls.filter(|_| fade < 1.0) else { return w_cur };
+    let w_prev = lab_archetype_weights(amount, prev_cls);
+    let f = cloud_fade_shares(fade, cur_cls, prev_cls, curve).1;
+    let mut w = [
+        w_prev[0] + (w_cur[0] - w_prev[0]) * f,
+        w_prev[1] + (w_cur[1] - w_prev[1]) * f,
+        w_prev[2] + (w_cur[2] - w_prev[2]) * f,
+        w_prev[3] + (w_cur[3] - w_prev[3]) * f,
+    ];
+    let sum = w[0] + w[1] + w[2] + w[3];
+    if sum > 1e-5 {
+        for x in &mut w {
+            *x /= sum;
+        }
+    }
+    w
+}
+
 /// Shared runtime state for Physical volumetric clouds and their ground shadows (`cloud_shadows.rs`).
 ///
 /// Handles two player-facing continuity guarantees:
@@ -3120,28 +3144,7 @@ impl CloudAtmosphereState {
             return;
         }
         let amount_target = inp.target_amount.clamp(0.0, 1.0);
-        let w_cur = lab_archetype_weights(amount_target, inp.cur_classification);
-        let weights_target = if let Some(prev_cls) = inp.prev_classification.filter(|_| inp.fade < 1.0) {
-            let w_prev = lab_archetype_weights(amount_target, prev_cls);
-            // The incoming weather's share of the weights: smoothstep(fade) without a curve, the
-            // shaped path with one ([`cloud_fade_shares`], #5492).
-            let f = cloud_fade_shares(inp.fade, inp.cur_classification, prev_cls, inp.curve).1;
-            let mut w = [
-                w_prev[0] + (w_cur[0] - w_prev[0]) * f,
-                w_prev[1] + (w_cur[1] - w_prev[1]) * f,
-                w_prev[2] + (w_cur[2] - w_prev[2]) * f,
-                w_prev[3] + (w_cur[3] - w_prev[3]) * f,
-            ];
-            let sum = w[0] + w[1] + w[2] + w[3];
-            if sum > 1e-5 {
-                for x in &mut w {
-                    *x /= sum;
-                }
-            }
-            w
-        } else {
-            w_cur
-        };
+        let weights_target = fade_weights_target(amount_target, inp.cur_classification, inp.prev_classification, inp.fade, inp.curve);
 
         // Detect Wait / Sleep / Fast Travel in-game clock jumps (>= 3 game minutes in one frame).
         let time_jumped = if let Some(prev_gh) = self.last_game_hours {
@@ -6097,14 +6100,8 @@ mod tests {
         };
         s.step(base);
         s.ease_upper(Some(0.4), DT);
-        // The weights' blend at the fade's own amount, worked out here as `step` does.
-        let weights_target = |amount: f32, fade: f32| {
-            let (cur, prev) = (lab_archetype_weights(amount, 4), lab_archetype_weights(amount, 1));
-            let f = smoothstep(0.0, 1.0, fade);
-            let w: [f32; 4] = std::array::from_fn(|k| prev[k] + (cur[k] - prev[k]) * f);
-            let sum: f32 = w.iter().sum();
-            w.map(|x| x / sum)
-        };
+        // The weights' blend at the fade's own amount, as `step` takes it (no curve here).
+        let weights_target = |amount: f32, fade: f32| fade_weights_target(amount, 4, Some(1), fade, 0.0);
         let frames = (FADE_SECS / DT).round() as u32;
         let ramp = (rain_amount - clear_amount) / FADE_SECS * DT;
         let (mut worst_amount, mut worst_weight, mut worst_lift, mut worst_upper) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
