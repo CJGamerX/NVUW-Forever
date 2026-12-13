@@ -5151,7 +5151,9 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     the 90 s into game hours at the game's TimeScale too (30 by default, 0.75 game hours), not at its own
     fast clock: there the 90 real seconds would be many game hours, a fade spanning days of a recording.
     Time skipped is not watched: a step of 3 game minutes or more (a wait, a sleep, a fast travel,
-    `FADE_SKIP_HOURS`) moves a fade at the record's own rate, as before, so a 30-minute trip still ends a
+    `FADE_SKIP_HOURS`; above TimeScale 30 as many game hours as 6 real seconds, `fade_skip_hours`, so a
+    1.5 s hitch at TimeScale 120 is watched; test `a_hitch_at_a_fast_timescale_is_watched`) moves a fade
+    at the record's own rate, as before, so a 30-minute trip still ends a
     quarter-hour fade and a whole-day wait ends any fade, as before. A jump of the clock of 12 to 23
     hours on the same day keeps main's rule unchanged (#5483): a climate's weather is shown at once,
     while a held script's fade (and a pinned weather's) is neither advanced nor ended by it and goes on

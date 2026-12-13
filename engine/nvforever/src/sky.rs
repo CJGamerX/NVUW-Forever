@@ -276,6 +276,16 @@ pub(crate) const VOLUME_FADE_EXTRA_SECS: f32 = 90.0;
 /// `GAME_TIME_JUMP_HOURS`) [design, #5492].
 pub(crate) const FADE_SKIP_HOURS: f32 = 0.05;
 
+/// The least step of the game clock that counts as time skipped at TimeScale `time_scale`:
+/// [`FADE_SKIP_HOURS`] up to the default TimeScale, and above it as many game hours as 6 real
+/// seconds are (0.2 at TimeScale 120), so a hitch of a second and a half at a fast TimeScale is
+/// watched time, not a wait that would move a stretched fade at the record's rate (a fifth of a
+/// quarter-hour fade in one frame). Never less: below the default the half-minute steps of play
+/// (1/120 game hours) must stay under it [design, #5492].
+pub(crate) fn fade_skip_hours(time_scale: f32) -> f32 {
+    if time_scale.is_finite() && time_scale > DEFAULT_TIME_SCALE { FADE_SKIP_HOURS * time_scale / DEFAULT_TIME_SCALE } else { FADE_SKIP_HOURS }
+}
+
 /// The game hours a fade to `w` takes at TimeScale `time_scale` (game seconds per real second):
 /// a script's transition time `override_secs` (SetWeatherTransitionTimeOverride, real seconds
 /// at TimeScale 30) as it asked, since a mod chose that time; otherwise the weather's own, with
@@ -1767,7 +1777,7 @@ impl SkyState {
             // A wait, a sleep or a fast travel skips time at the weather's own rate; the
             // half-minute steps of play are watched, at the stretched one.
             let hours = (ahead - self.fade_given).max(0.0);
-            if hours >= FADE_SKIP_HOURS {
+            if hours >= fade_skip_hours(self.time_scale_now()) {
                 self.advance_fade_skipped(hours);
             } else {
                 self.advance_fade(hours);
@@ -1838,7 +1848,7 @@ impl SkyState {
     }
 
     /// Advance a weather fade by `hours` of game time skipped (a wait, a sleep, a fast travel:
-    /// [`FADE_SKIP_HOURS`] or more in one step) at the weather's own rate, as before: the 90 s of
+    /// [`fade_skip_hours`] or more in one step) at the weather's own rate, as before: the 90 s of
     /// the stretch are for watching, so a wait or a trip longer than the record's fade still ends
     /// it [design, #5492].
     fn advance_fade_skipped(&mut self, hours: f32) {
@@ -5009,6 +5019,24 @@ mod tests {
         let held = sky.fade;
         sky.follow_game_clock(3.0, 25.0);
         assert!(sky.prev.is_some() && sky.fade == held, "a 15-hour jump leaves the held fade as main does: {}", sky.fade);
+    }
+
+    /// #5492: the skip threshold is 6 real seconds' worth at a fast TimeScale: at 120 a step of 0.1
+    /// game hours (a 3 s hitch) is watched, at the stretched rate; at 30 it is a wait.
+    #[test]
+    fn a_hitch_at_a_fast_timescale_is_watched() {
+        assert_eq!((fade_skip_hours(30.0), fade_skip_hours(5.0), fade_skip_hours(f32::NAN)), (FADE_SKIP_HOURS, FADE_SKIP_HOURS, FADE_SKIP_HOURS));
+        assert!((fade_skip_hours(120.0) - 0.2).abs() < 1e-6);
+        for (scale, skipped) in [(30.0f32, true), (120.0, false)] {
+            let mut sky = fading_sky();
+            sky.stretch_fade = true;
+            sky.game_time_scale = Some(scale);
+            let before = sky.fade;
+            sky.follow_game_clock(12.1, 25.0);
+            let moved = sky.fade - before;
+            let at_own_rate = 0.1 / sky.weather.transition_hours();
+            assert_eq!((moved - at_own_rate).abs() < 1e-4, skipped, "TimeScale {scale}: moved {moved}");
+        }
     }
 
     /// #5492: one moment for the rain through a stretched fade: IsRaining (and IsSnowing's
