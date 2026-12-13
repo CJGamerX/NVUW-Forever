@@ -3553,12 +3553,16 @@ fn update_cloud_archetype_uniform(
     lab8[1] = lab8[1].clamp(0.45, 1.6);
     let edges = day_edges.uniform();
     // One line when the clouds first draw and whenever the amount has moved by more than 0.05:
-    // what the weather asks for and where the map is cut for it.
+    // what the weather asks for and where the map is cut for it, with the weather fade's own
+    // fraction (1 with none under way) and the shaped path's curve in force (#5492).
     if logged_amount.is_none_or(|last| (last - amount).abs() > 0.05) {
         *logged_amount = Some(amount);
+        let fade = if sky.prev.is_some() { sky.fade } else { 1.0 };
         info!(
-            "cloud archetypes: cloud amount {:.3}, weights fair {:.2} broken {:.2} overcast {:.2} storm {:.2}, threshold t {:.3} (map share above it {:.3}), window {:.3}",
+            "cloud archetypes: cloud amount {:.3} (fade {:.2}, curve {:.2}), weights fair {:.2} broken {:.2} overcast {:.2} storm {:.2}, threshold t {:.3} (map share above it {:.3}), window {:.3}",
             amount,
+            fade,
+            fade_curve_for(&sky),
             weights.x,
             weights.y,
             weights.z,
@@ -6371,6 +6375,77 @@ mod tests {
         let w_end = lab_archetype_weights(0.85, 4);
         assert!((s.amount - 0.85).abs() < 1e-3, "settled: {}", s.amount);
         assert!(s.weights.iter().zip(&w_end).all(|(a, b)| (a - b).abs() < 5e-3), "{:?} against {w_end:?}", s.weights);
+    }
+
+    /// #5492, at the level the game runs: the real systems in order (`sky::fade_cadence`, which
+    /// sets the stretch from the Volumetric clouds row and the drawn volume, then
+    /// `advance_cloud_atmosphere`, which takes the curve, the cover and the fade) through 34.8 s of
+    /// a 120 s fair-to-rain fade at 60 fps, the fade's fraction 0.29 at the end. With the volume
+    /// drawn (the shaped path, the default curve 1) the deck holds back and the amount follows
+    /// c^1.5; with it not drawn (curve 0) the linear path: storm about 0.16, amount about 0.45, as a
+    /// run's log showed for both settings when the curve did not take effect.
+    #[test]
+    fn the_running_systems_take_the_shaped_path_while_the_volume_is_drawn() {
+        use crate::cloud_shadows::{CloudCoverOutput, CloudCoverPublished, WeatherCover};
+        use crate::graphics::{Graphics, Preset};
+        use crate::volumetric_clouds::CloudVolumeShown;
+        use fnv_world::sky::Weather;
+        const DT: f32 = 1.0 / 60.0;
+        let own = |id: u32, mean: f32| Some(WeatherCover { id, mean, shares: [mean, 0.0, 0.0, 0.0] });
+        let run = |drawn: bool| -> (f32, [f32; 4], bool) {
+            let mut sky = crate::sky::SkyState::default();
+            sky.weather = Weather { form_id: 10, classification: 1, ..Default::default() };
+            let mut app = App::new();
+            app.insert_resource(Graphics { volumetric_clouds: true, ..Graphics::preset(Preset::Vanilla) })
+                .insert_resource(CloudVolumeShown(drawn))
+                .insert_resource(sky)
+                .insert_resource(Time::<()>::default())
+                .insert_resource(CloudAtmosphereState::default())
+                .insert_resource(CloudCoverPublished(Some(CloudCoverOutput {
+                    settling: None,
+                    uv_scale: Vec2::splat(1.0 / crate::cloud_shadows::REPEAT_UNITS),
+                    drift: [0.0; 2],
+                    plane_height: 20_000.0,
+                    mean_cover: 0.28,
+                    layer_cover: [[0.0; 4]; 2],
+                    layer_weathers: [Some(10), None],
+                    weathers: [own(10, 0.28), None],
+                    left_out: Vec::new(),
+                })))
+                .add_systems(Update, (crate::sky::fade_cadence, advance_cloud_atmosphere).chain());
+            app.update();
+            // SetWeather to the rain weather: the fade starts.
+            {
+                let mut sky = app.world_mut().resource_mut::<crate::sky::SkyState>();
+                let fair = std::mem::replace(&mut sky.weather, Weather { form_id: 20, classification: 4, ..Default::default() });
+                (sky.prev, sky.fade) = (Some(fair), 0.0);
+            }
+            {
+                let mut cover = app.world_mut().resource_mut::<CloudCoverPublished>();
+                let c = cover.0.as_mut().unwrap();
+                (c.weathers, c.layer_weathers) = ([own(20, 0.85), own(10, 0.28)], [Some(20), Some(10)]);
+            }
+            let frames = (34.8 / DT).round() as u32;
+            for frame in 1..=frames {
+                app.world_mut().resource_mut::<crate::sky::SkyState>().fade = frame as f32 * DT / 120.0;
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(DT));
+                app.update();
+            }
+            let stretched = app.world().resource::<crate::sky::SkyState>().stretch_fade;
+            let s = app.world().resource::<CloudAtmosphereState>();
+            (s.amount, s.weights, stretched)
+        };
+        let (shaped_amount, shaped_w, stretched) = run(true);
+        assert!(stretched, "the volume drawn: the fade stretched");
+        let (linear_amount, linear_w, plain) = run(false);
+        assert!(!plain);
+        let deck = |w: [f32; 4]| w[2] + w[3];
+        // The model at fade 0.29: shaped amount 0.28 + 0.57 * 0.29^1.5 = 0.369 and deck about 0.01;
+        // linear amount 0.445 and storm about 0.16 (each a second behind its target).
+        assert!(shaped_amount > 0.34 && shaped_amount < 0.385, "shaped amount: {shaped_amount}");
+        assert!(deck(shaped_w) < 0.03, "shaped: the deck held back: {shaped_w:?}");
+        assert!(linear_amount > 0.42 && linear_amount < 0.46, "linear amount: {linear_amount}");
+        assert!(linear_w[3] > 0.12 && linear_w[3] < 0.2, "linear: the storm share as the run logged: {linear_w:?}");
     }
 
     #[test]
