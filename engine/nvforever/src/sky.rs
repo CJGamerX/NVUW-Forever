@@ -5070,12 +5070,75 @@ mod tests {
         sky.stretch_ready = true;
         sky.script_weather(Weather { form_id: 0x5678, rainy: true, trans_delta: Some(255), precipitation_fade: (0, 200), ..Default::default() }, [None; 6], false, true);
         assert!(sky.stretch_fade && sky.raining(), "share 0: begun at the start");
+        // A third weather under a fade of less than one half fades from 0x1234, whose rain still
+        // falls to its end share (200 / 255, `outgoing_rain_falls`): IsRaining reads that rain,
+        // the new weather's own has not begun.
         sky.script_weather(Weather { form_id: 0x9ABC, rainy: true, trans_delta: Some(255), precipitation_fade: (128, 200), ..Default::default() }, [None; 6], false, true);
-        assert!(!sky.raining(), "a new fade clears the latch");
+        assert!(!sky.precipitation_begun(), "a new fade clears the latch");
+        assert!(sky.outgoing_rain_falls() && sky.raining(), "the outgoing rain still falls");
         sky.advance_fade(0.6);
-        assert!(sky.raining());
+        assert!(sky.precipitation_begun() && sky.raining());
         sky.script_weather(Weather { form_id: 0x1234, rainy: true, trans_delta: Some(255), precipitation_fade: (220, 200), ..Default::default() }, [None; 6], false, true);
-        assert!(!sky.raining(), "turned round (fade 0.4 of a share 0.86): not begun");
+        assert!((sky.fade - 0.4).abs() < 1e-4, "{}", sky.fade);
+        assert!(!sky.precipitation_begun(), "turned round (fade 0.4 of a share 0.86): not begun");
+        assert!(sky.outgoing_rain_falls() && sky.raining(), "0x9ABC's rain falls to its 200 / 255");
+        // Between the outgoing rain's end (0.78) and the incoming's beginning (0.86) no rain falls
+        // (`weather_fx::fade_share_on` draws none there either).
+        sky.advance_fade(0.42);
+        assert!(!sky.raining() && !sky.rain_on_water(), "between the shares: {}", sky.fade);
+        sky.advance_fade(0.08);
+        assert!(sky.raining() && sky.precipitation_begun(), "past 0.86: {}", sky.fade);
+    }
+
+    /// #5492: IsRaining under a stretched fade turned round and cut short by ForceWeather (the
+    /// sequences a run can be compared against): no turn flaps it, ForceWeather settles it at once.
+    #[test]
+    fn the_rain_through_turns_and_force_weather_under_the_stretch() {
+        let clear = || Weather { form_id: HELD, trans_delta: Some(255), ..Default::default() };
+        let rain = || Weather { form_id: 0x1234, rainy: true, trans_delta: Some(255), precipitation_fade: (51, 200), ..Default::default() };
+        let started = || {
+            let mut sky = sky_started_on_held();
+            sky.set_hour(12.0, true);
+            sky.stretch_ready = true;
+            sky
+        };
+        // Clear to rain, clear asked back at two thirds: the rain begun at 0.2 falls out to the
+        // turned fade's 0.78.
+        let mut sky = started();
+        sky.script_weather(rain(), [None; 6], false, true);
+        let length = sky.fade_length_hours();
+        sky.advance_fade(0.1 * length);
+        assert!(sky.stretch_fade && !sky.raining(), "before 51 / 255");
+        sky.advance_fade(0.57 * length);
+        assert!(sky.raining(), "past it: {}", sky.fade);
+        sky.script_weather(clear(), [None; 6], false, true);
+        assert!(sky.stretch_fade && (sky.fade - 0.33).abs() < 1e-4 && sky.raining(), "turned round: the rain falls out, {}", sky.fade);
+        sky.advance_fade(0.5 * length);
+        assert!(!sky.raining() && !sky.rain_on_water(), "past 200 / 255: {}", sky.fade);
+        // Rain to clear, rain asked back half way: true throughout.
+        let mut sky = started();
+        sky.script_weather(rain(), [None; 6], true, true);
+        sky.script_weather(clear(), [None; 6], false, true);
+        assert!(sky.stretch_fade && sky.raining(), "the fade's start");
+        sky.advance_fade(0.5 * length);
+        assert!(sky.raining(), "half way, short of 200 / 255");
+        sky.script_weather(rain(), [None; 6], false, true);
+        assert!(sky.precipitation_begun() && sky.raining(), "turned round at 0.5, past 51 / 255");
+        sky.advance_fade(length);
+        assert!(sky.prev.is_none() && sky.raining());
+        // ForceWeather in a fade to rain, before its share: raining at once.
+        let mut sky = started();
+        sky.script_weather(rain(), [None; 6], false, true);
+        sky.advance_fade(0.1 * length);
+        assert!(!sky.raining());
+        sky.script_weather(rain(), [None; 6], true, true);
+        assert!(sky.prev.is_none() && sky.raining(), "ForceWeather to the weather fading in");
+        // ForceWeather to clear in a fade from rain: dry at once.
+        sky.script_weather(clear(), [None; 6], false, true);
+        sky.advance_fade(0.1 * length);
+        assert!(sky.raining(), "the outgoing rain");
+        sky.script_weather(Weather { form_id: 0x5678, trans_delta: Some(255), ..Default::default() }, [None; 6], true, true);
+        assert!(sky.prev.is_none() && !sky.raining(), "ForceWeather to a third, dry weather");
     }
 
     /// #5492: rain to clear under a stretched fade: the rain fading out, the ripples and IsRaining
