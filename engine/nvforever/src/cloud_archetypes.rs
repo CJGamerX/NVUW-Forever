@@ -3054,8 +3054,8 @@ impl CloudAtmosphereState {
         // Instant forced weather change (ForceWeather / --weather / worldspace switch): the
         // weather changed with no fade now, also one that cut a fade short (ForceWeather to a
         // third weather mid-fade; the sky snapped while the clouds trailed it by 15-20 s), or
-        // the sky counted a change made at once (ForceWeather to the weather fading in, a jump
-        // of the clock ending a fade: `SkyState::instant_changes`) [design, #5492].
+        // the sky counted a change made at once (ForceWeather to the weather fading in:
+        // `SkyState::instant_changes`) [design, #5492].
         let instant_weather = inp.prev_id.is_none() && self.last_weather_id.is_some_and(|id| id != inp.weather_id);
         let counted = self.last_instant.is_some_and(|n| n != inp.instant_changes);
         let snap = !self.initialized

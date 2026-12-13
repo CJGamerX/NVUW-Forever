@@ -5114,8 +5114,7 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     script's override fade under about a minute is trailed. They snap at once at the start, on
     leaving an interior, with the frozen-drift aid, on a jump of the game clock, on a weather change
     without a fade (a forced weather, also one that cuts a fade short) and on a change the sky made at
-    once (`SkyState::instant_changes`: ForceWeather to the weather fading in, a jump of the clock ending a
-    fade); a snap ends the fade's follow (test `an_instant_change_in_a_fade_snaps_the_clouds`). A jump of at least 0.05 game hours (3 game minutes) in one frame is
+    once (`SkyState::instant_changes`: ForceWeather, also to the weather fading in); a snap ends the fade's follow (test `an_instant_change_in_a_fade_snaps_the_clouds`). A jump of at least 0.05 game hours (3 game minutes) in one frame is
     a Wait, Sleep or Fast Travel: the cloud clock moves on by 120 s for each game hour skipped
     (`GAME_HOUR_TO_CLOUD_SECS`, one game hour at the default time scale of 30), so the clouds have moved
     when the player looks up again. The game clock it watches (`SkyState::clock_hours`, #7797) is the
@@ -5152,8 +5151,12 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     fast clock: there the 90 real seconds would be many game hours, a fade spanning days of a recording.
     Time skipped is not watched: a step of 3 game minutes or more (a wait, a sleep, a fast travel,
     `FADE_SKIP_HOURS`) moves a fade at the record's own rate, as before, so a 30-minute trip still ends a
-    quarter-hour fade; a jump of the clock of 12 hours or more ends any fade at once, a held script's or a
-    pinned weather's too (it was left unfinished before; test `waits_and_trips_end_a_fade_they_outlast`).
+    quarter-hour fade and a whole-day wait ends any fade, as before. A jump of the clock of 12 to 23
+    hours on the same day keeps main's rule unchanged (#5483): a climate's weather is shown at once,
+    while a held script's fade (and a pinned weather's) is neither advanced nor ended by it and goes on
+    from where it stood (sky_weather_percent_tests
+    `same_day_12h_jump_preserves_main_jump_behaviour_without_advancing_held_fade`, test
+    `waits_and_trips_end_a_fade_they_outlast`).
     The whole fade is lengthened, not the clouds alone: the sky colours, fog, light, wind, flat layers,
     the precipitation's and lightning's fade bytes and the clouds go together, so the light does not dim
     before the clouds have gathered. With the volume not drawn (the row off, as in every preset, indoors,

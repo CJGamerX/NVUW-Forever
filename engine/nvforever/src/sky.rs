@@ -814,8 +814,8 @@ pub struct SkyState {
     /// The fade length last logged for the fade under way ([`Self::advance_fade`]); `None` until
     /// a new fade's first step.
     fade_length_logged: Option<f32>,
-    /// Changes made at once (ForceWeather, a fade finished by a jump of the clock): counted so
-    /// that the clouds snap with the sky (cloud_archetypes.rs `CloudAtmosphereState::step`).
+    /// Changes made at once (ForceWeather, also to the weather fading in): counted so that the
+    /// clouds snap with the sky (cloud_archetypes.rs `CloudAtmosphereState::step`).
     pub(crate) instant_changes: u64,
     /// The hours since the last half-minute step that smooth readings have given the fade
     /// already; the next step gives it the rest, so switching [`Self::smooth_fade`] between
@@ -1442,8 +1442,8 @@ impl SkyState {
         }
     }
 
-    /// End a fade under way at once (a jump of the clock, ForceWeather to the weather fading
-    /// in), counted as an instant change so the clouds snap with the sky.
+    /// End a fade under way at once (ForceWeather to the weather fading in), counted as an
+    /// instant change so the clouds snap with the sky.
     fn finish_fade(&mut self) {
         if self.prev.is_some() {
             self.prev = None;
@@ -1563,12 +1563,6 @@ impl SkyState {
         self.hour = hour.rem_euclid(24.0);
         self.sun_hour = None;
         (self.clock_ahead, self.fade_given) = (0.0, 0.0);
-        // A jump ends a fade under way, a held script's or a pinned weather's too (the weather
-        // system below leaves those alone): a 12 to 23 hour wait left a held SetWeather's fade
-        // unfinished [design, #5492].
-        if instant {
-            self.finish_fade();
-        }
         self.follow_climate(instant);
         self.changed = true;
     }
@@ -4907,8 +4901,10 @@ mod tests {
     }
 
     /// #5492: skipped time (a wait, a fast travel) moves a stretched fade at the weather's own
-    /// rate: a 30-minute trip ends a quarter-hour fade; a 12 to 23 hour wait (a jump of the
-    /// clock) ends even a held script's fade, which the weather system leaves alone.
+    /// rate: a 30-minute trip ends a quarter-hour fade, a half-minute step of play is watched.
+    /// A jump of 12 hours or more keeps main's rule (sky_weather_percent_tests
+    /// `same_day_12h_jump_preserves_main_jump_behaviour_without_advancing_held_fade`): a held
+    /// script's fade is neither advanced nor ended by it, stretched or not.
     #[test]
     fn waits_and_trips_end_a_fade_they_outlast() {
         let mut sky = fading_sky();
@@ -4923,10 +4919,9 @@ mod tests {
         let mut sky = fading_sky();
         sky.stretch_fade = true;
         assert!(sky.script.is_some_and(|s| s.hold));
-        let before = sky.instant_changes;
-        sky.follow_game_clock(3.0, 26.0);
-        assert!(sky.prev.is_none(), "a 15-hour wait ends the held fade: {}", sky.fade);
-        assert_eq!(sky.instant_changes, before + 1);
+        let held = sky.fade;
+        sky.follow_game_clock(3.0, 25.0);
+        assert!(sky.prev.is_some() && sky.fade == held, "a 15-hour jump leaves the held fade as main does: {}", sky.fade);
     }
 
     /// #5492: one moment for the rain through a stretched fade: IsRaining (and IsSnowing's
