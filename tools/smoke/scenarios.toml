@@ -43924,7 +43924,7 @@ args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hou
 run_seconds = 17
 expect = [
   { text = 'physical PBR: on (asked on the command line; no material pack under textures\pbr\)', count = 1, label = "the command line's ask keeps it on without a pack, and the start says so" },
-  { text = "settings: glow on", label = "a row changed on the page: every row is written, Physical lighting's on with them" },
+  { text = "settings: glow off", label = "a row changed on the page (light glow, on in the vanilla look --graphics-only builds on, goes off): every row is written, Physical lighting's on with them" },
 ]
 forbid = [{ text = "Caught rendering error", label = "a rendering (validation) error" }]
 
