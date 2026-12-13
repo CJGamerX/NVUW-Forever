@@ -2884,11 +2884,29 @@ pub(crate) fn cloud_altitude_sun_transmittance(sun_y: f32, clearness: f32) -> Ve
 pub(crate) const GAME_HOUR_TO_CLOUD_SECS: f64 = 120.0;
 /// Game-hour jump threshold (3 game minutes in one frame) that triggers a Wait/Fast-Travel skip.
 const GAME_TIME_JUMP_HOURS: f64 = 0.05;
-/// Smooth rolling atmospheric transition parameters for live region/weather triggers (~20-24 s
-/// for a full Clear <-> Overcast shift so weather fronts build organically instead of snapping).
+/// Smooth rolling atmospheric transition parameters for changes of the targets outside a weather
+/// fade (~20-24 s for a full Clear <-> Overcast shift so they build organically instead of
+/// snapping); in a fade the fade sets the pace ([`FADE_FOLLOW_TAU_SECS`]).
 const WEATHER_SLEW_TAU_SECS: f32 = 9.0;
 const WEATHER_SLEW_MAX_RATE: f32 = 0.045;
 const LIFT_SLEW_MAX_RATE: f32 = 220.0;
+/// While a weather fade runs (and for [`FADE_FOLLOW_TAIL_SECS`] after it), the eased terms
+/// follow the fade's own blend with this time constant instead of [`WEATHER_SLEW_TAU_SECS`]: the
+/// fade sets the pace (with the volume drawn 91 to 120 real seconds, sky.rs
+/// `VOLUME_FADE_EXTRA_HOURS`), and the easing is only a low-pass so that nothing steps. Behind a
+/// target moving at rate r the terms trail by about r times this, a second behind the sky: in a
+/// 105 s fade from a fair weather to a rainy one (cover 0.28 to 0.85) the amount by 0.005, the
+/// weights (whose target moves with the amount and the fade together, at up to 0.03 a second) by
+/// 0.03, the lift by 255 units and the high layer by 0.003; at 9 s they trailed by 0.05, 0.23,
+/// 1,950 units and 0.026, the light dimming well before the clouds had gathered
+/// (`the_cloud_terms_move_with_a_stretched_fade`) [design, #5492]. The rate limits
+/// ([`WEATHER_SLEW_MAX_RATE`], [`LIFT_SLEW_MAX_RATE`]) stay: above the stretched fade's steepest
+/// rates, they hold back a step (a cover composed late) and a script's override fade of less than
+/// about a minute, which the clouds then trail.
+const FADE_FOLLOW_TAU_SECS: f32 = 1.0;
+/// Real seconds after a fade ends that the terms still follow at [`FADE_FOLLOW_TAU_SECS`], so the
+/// last of their lag closes in a few seconds (e^-3 of it) and not over the nine-second ease.
+const FADE_FOLLOW_TAIL_SECS: f32 = 3.0;
 
 #[inline]
 fn slew_toward(cur: f32, target: f32, dt: f32, tau: f32, max_rate: f32) -> f32 {
@@ -2905,10 +2923,11 @@ fn slew_toward(cur: f32, target: f32, dt: f32, tau: f32, max_rate: f32) -> f32 {
 ///    (`SkyState::clock_hours`: the calendar's date, which turns at midnight, plus the hour),
 ///    advancing cloud drift when the
 ///    player skips game time (while remaining 100% frozen under `NVF_PLAY_DEBUG_CLOUD_PHASE`).
-/// 2. **Organic rolling weather transitions:** rate-limits region/weather changes (e.g. walking
-///    into Black Mountain or Searchlight) over ~20-25 s and reverses cleanly if a player straddles
-///    a region boundary, while snapping immediately on startup, interior exits, teleports/forced
-///    weather, or Wait/Fast-Travel time jumps.
+/// 2. **Organic rolling weather transitions:** follows a weather fade's blend closely (the fade,
+///    91 to 120 s with the volume drawn, sets the pace: [`FADE_FOLLOW_TAU_SECS`], #5492), eases
+///    other changes of its targets over ~20-25 s, reverses cleanly if a player straddles a region
+///    boundary, and snaps immediately on startup, interior exits, teleports/forced weather, or
+///    Wait/Fast-Travel time jumps.
 #[derive(Resource, Clone, Debug)]
 pub(crate) struct CloudAtmosphereState {
     pub initialized: bool,
@@ -2928,6 +2947,9 @@ pub(crate) struct CloudAtmosphereState {
     was_interior: bool,
     /// The last [`Self::step`] snapped to its targets.
     snapped: bool,
+    /// Real seconds the terms go on following a fade at [`FADE_FOLLOW_TAU_SECS`]: refilled to
+    /// [`FADE_FOLLOW_TAIL_SECS`] while a fade runs, counted down after it (0: the plain ease).
+    follow_secs: f32,
 }
 
 impl Default for CloudAtmosphereState {
@@ -2946,6 +2968,7 @@ impl Default for CloudAtmosphereState {
             last_prev_id: None,
             was_interior: false,
             snapped: false,
+            follow_secs: 0.0,
         }
     }
 }
@@ -3037,6 +3060,11 @@ impl CloudAtmosphereState {
             || instant_weather;
 
         let dt = inp.dt_secs.clamp(0.0, 0.25);
+        // In a fade (and its short tail) the fade sets the pace: the terms follow its blend
+        // closely ([`FADE_FOLLOW_TAU_SECS`]); otherwise today's ease.
+        let fading = inp.prev_id.is_some() && inp.fade < 1.0;
+        self.follow_secs = if fading { FADE_FOLLOW_TAIL_SECS } else { (self.follow_secs - dt).max(0.0) };
+        let tau = self.ease_tau();
         if snap {
             self.weights = weights_target;
             self.amount = amount_target;
@@ -3046,7 +3074,7 @@ impl CloudAtmosphereState {
                     *w,
                     target,
                     dt,
-                    WEATHER_SLEW_TAU_SECS,
+                    tau,
                     WEATHER_SLEW_MAX_RATE,
                 )
                 .max(0.0);
@@ -3063,7 +3091,7 @@ impl CloudAtmosphereState {
                 self.amount,
                 amount_target,
                 dt,
-                WEATHER_SLEW_TAU_SECS,
+                tau,
                 WEATHER_SLEW_MAX_RATE,
             )
             .clamp(0.0, 1.0);
@@ -3077,7 +3105,7 @@ impl CloudAtmosphereState {
                 self.total_lift,
                 lift_target,
                 dt,
-                WEATHER_SLEW_TAU_SECS,
+                tau,
                 LIFT_SLEW_MAX_RATE,
             );
         }
@@ -3096,10 +3124,17 @@ impl CloudAtmosphereState {
     pub(crate) fn ease_upper(&mut self, target: Option<f32>, dt_secs: f32) {
         let Some(target) = target.filter(|t| t.is_finite()).map(|t| t.clamp(0.0, 1.0)) else { return };
         let dt = dt_secs.clamp(0.0, 0.25);
+        let tau = self.ease_tau();
         self.upper = Some(match self.upper {
-            Some(u) if !self.snapped => slew_toward(u, target, dt, WEATHER_SLEW_TAU_SECS, WEATHER_SLEW_MAX_RATE).clamp(0.0, 1.0),
+            Some(u) if !self.snapped => slew_toward(u, target, dt, tau, WEATHER_SLEW_MAX_RATE).clamp(0.0, 1.0),
             _ => target,
         });
+    }
+
+    /// The eases' time constant now: [`FADE_FOLLOW_TAU_SECS`] in a weather fade and its tail
+    /// (the last [`Self::step`]'s), [`WEATHER_SLEW_TAU_SECS`] otherwise [design, #5492].
+    fn ease_tau(&self) -> f32 {
+        if self.follow_secs > 0.0 { FADE_FOLLOW_TAU_SECS } else { WEATHER_SLEW_TAU_SECS }
     }
 }
 
@@ -5823,6 +5858,103 @@ mod tests {
             s.amount,
             s.weights
         );
+    }
+
+    /// #5492: under a stretched fade (105 s, the volume drawn) the eased terms move with the fade:
+    /// the amount, the weights, the lift and the high layer stay within a second or so of the
+    /// fade's own blend all the way (never ahead of it), are within that at the fade's end, and
+    /// settle on the new weather a few seconds after; not on a clock of their own.
+    #[test]
+    fn the_cloud_terms_move_with_a_stretched_fade() {
+        const FADE_SECS: f32 = 105.0;
+        const DT: f32 = 1.0 / 60.0;
+        let (clear_amount, rain_amount) = (0.28f32, 0.85f32);
+        let mut s = CloudAtmosphereState::default();
+        let base = AtmosphereInput {
+            real_secs: 0.0,
+            dt_secs: DT,
+            frozen_phase: None,
+            game_hours: 15.0,
+            interior: false,
+            weather_id: 10,
+            prev_id: None,
+            fade: 1.0,
+            cur_classification: 1,
+            prev_classification: None,
+            target_amount: clear_amount,
+        };
+        s.step(base);
+        s.ease_upper(Some(0.4), DT);
+        // The targets `step` takes during the fade, worked out here the same way.
+        let weights_target = |amount: f32, fade: f32| {
+            let (cur, prev) = (lab_archetype_weights(amount, 4), lab_archetype_weights(amount, 1));
+            let f = smoothstep(0.0, 1.0, fade);
+            let w: [f32; 4] = std::array::from_fn(|k| prev[k] + (cur[k] - prev[k]) * f);
+            let sum: f32 = w.iter().sum();
+            w.map(|x| x / sum)
+        };
+        let frames = (FADE_SECS / DT).round() as u32;
+        let (mut worst_amount, mut worst_weight, mut worst_lift, mut worst_upper) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let at = |s: &mut CloudAtmosphereState, frame: u32, fade: f32| {
+            let t = frame as f32 * DT;
+            let target_amount = clear_amount + (rain_amount - clear_amount) * fade;
+            s.step(AtmosphereInput {
+                real_secs: f64::from(t),
+                game_hours: 15.0 + f64::from(t) * 30.0 / 3600.0,
+                weather_id: 20,
+                prev_id: (fade < 1.0).then_some(10),
+                fade,
+                cur_classification: 4,
+                prev_classification: (fade < 1.0).then_some(1),
+                target_amount,
+                ..base
+            });
+            let upper_target = 0.4 + (0.1 - 0.4) * fade;
+            s.ease_upper(Some(upper_target), DT);
+            let w = weights_target(target_amount, fade);
+            let lift = cloud_lift(w, cloud_lab().edges.storm);
+            (target_amount, w, lift, upper_target)
+        };
+        for frame in 1..=frames {
+            let fade = (frame as f32 / frames as f32).min(1.0);
+            let (amount, w, lift, upper) = at(&mut s, frame, fade);
+            assert!(s.amount <= amount + 1e-5, "the amount never ahead of the fade: {} against {amount}", s.amount);
+            worst_amount = worst_amount.max((s.amount - amount).abs());
+            worst_weight = s.weights.iter().zip(&w).map(|(a, b)| (a - b).abs()).fold(worst_weight, f32::max);
+            worst_lift = worst_lift.max((s.total_lift - lift).abs());
+            worst_upper = worst_upper.max((s.upper.unwrap() - upper).abs());
+        }
+        // A second or so behind (worked out of the same rules: amount 0.005, weights 0.029, whose
+        // target moves at up to 0.03 a second with the amount and the fade together, lift 255
+        // units, its own second on top of the weights', high layer 0.003; at the old nine
+        // seconds 0.05, 0.23, 1,950 and 0.026).
+        assert!(worst_amount < 0.01, "amount trailed by {worst_amount}");
+        assert!(worst_weight < 0.04, "weights trailed by {worst_weight}");
+        assert!(worst_lift < 0.1 * FAIR_ALTITUDE_LIFT, "lift trailed by {worst_lift}");
+        assert!(worst_upper < 0.01, "high layer trailed by {worst_upper}");
+        // The fade has ended (the last frame was at 1): within the bound now, settled after the tail.
+        assert!((s.amount - rain_amount).abs() < 0.01, "{}", s.amount);
+        let tail = (FADE_FOLLOW_TAIL_SECS / DT) as u32;
+        for frame in frames + 1..=frames + tail {
+            at(&mut s, frame, 1.0);
+        }
+        let w_end = lab_archetype_weights(rain_amount, 4);
+        assert!((s.amount - rain_amount).abs() < 1e-3, "settled: {}", s.amount);
+        assert!(s.weights.iter().zip(&w_end).all(|(a, b)| (a - b).abs() < 2e-3), "{:?} against {w_end:?}", s.weights);
+        assert!((s.upper.unwrap() - 0.1).abs() < 1e-3);
+        // Then the plain nine-second ease again: a step of the target (a cover composed late) moves
+        // the amount by 0.2 (1 - e^(-DT / 9)), 0.00037, where the fade's second would take 0.00075.
+        let t = (frames + tail + 1) as f32 * DT;
+        let before = s.amount;
+        s.step(AtmosphereInput {
+            real_secs: f64::from(t),
+            game_hours: 15.0 + f64::from(t) * 30.0 / 3600.0,
+            weather_id: 20,
+            cur_classification: 4,
+            target_amount: rain_amount - 0.2,
+            ..base
+        });
+        assert!(before - s.amount > 0.0 && before - s.amount < 0.0005, "the nine-second ease: {before} -> {}", s.amount);
     }
 
     #[test]
