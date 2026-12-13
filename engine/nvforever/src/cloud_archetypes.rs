@@ -6368,6 +6368,88 @@ mod tests {
         assert!(cloud_fade_shares(f32::NAN, 4, 1, 1.0) == (1.0, 1.0) && cloud_fade_shares(0.3, 4, 1, f32::NAN) == (0.3, smoothstep(0.0, 1.0, 0.3)));
     }
 
+    /// #5492: the overcast and storm deck's share of the clouds' extinction (the shaders'
+    /// `arch_deck_gain`) fades to 0 at the weight under which the march, the shadow field and the
+    /// IBL skip the deck. Before, the share was the weight itself down to that cut, 0.005 of an
+    /// optically thick deck: a pale veil over the whole sky that went in one frame about 80 % into a
+    /// stretched fade from rain to clear (run 5, 13 Dec 2026). From 0.02 up it is the weight, as
+    /// before, so a steady deck is unchanged. Driven through the real clearing path
+    /// ([`fade_weights_target`] on the shaped curve), the share moves by next to nothing per step
+    /// where the old one stepped by the cut; the three shaders hold the same function and read the
+    /// deck's maps at any weight above 0 (a cut per layer let the deck's normalised cover drop to
+    /// nothing while the deck's weight was still above the cut).
+    #[test]
+    fn the_deck_fades_out_at_its_cut() {
+        const CUT: f32 = 0.005;
+        const FULL: f32 = 0.02;
+        let gain = |w: f32| w * smoothstep(CUT, FULL, w);
+        let old = |w: f32| if w > CUT { w } else { 0.0 };
+        assert_eq!(gain(0.0), 0.0);
+        assert_eq!(gain(CUT), 0.0);
+        for i in 0..=1000 {
+            let w = i as f32 / 1000.0;
+            assert!(gain(w) <= w + 1e-7);
+            if w >= FULL {
+                assert_eq!(gain(w), w, "a steady deck as before: {w}");
+            }
+        }
+        // Continuous and monotone in the weight across the cut (the old share steps by the cut).
+        let (mut last, mut last_old, mut old_step) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 0..=4000 {
+            let w = i as f32 * 1e-5;
+            let (g, o) = (gain(w), old(w));
+            assert!(g >= last && g - last < 1e-4, "at {w}: {last} -> {g}");
+            old_step = old_step.max(o - last_old);
+            (last, last_old) = (g, o);
+        }
+        assert!(old_step >= CUT - 1e-4, "the old share stepped: {old_step}");
+        // The real clearing path, rain (rainy) to clear (pleasant), the amount from 0.88 to 0.29 on
+        // its shaped share: the deck weight passes the cut late in the fade, and the share glides.
+        let (rain_cls, clear_cls) = (4u8, 1u8);
+        let deck_at = |u: f32| {
+            let amount = 0.88 + (0.29 - 0.88) * cloud_fade_shares(u, clear_cls, rain_cls, 1.0).0;
+            let w = fade_weights_target(amount, clear_cls, Some(rain_cls), u, 1.0);
+            w[2] + w[3]
+        };
+        let (mut crossed, mut max_new, mut max_old) = (None, 0.0f32, 0.0f32);
+        let mut prev = deck_at(0.5);
+        for i in 1..=1000 {
+            let u = 0.5 + 0.5 * i as f32 / 1000.0;
+            let now = deck_at(u);
+            if prev > CUT && now <= CUT {
+                crossed = Some(u);
+            }
+            max_new = max_new.max((gain(prev) - gain(now)).abs());
+            max_old = max_old.max((old(prev) - old(now)).abs());
+            prev = now;
+        }
+        let at = crossed.expect("the deck weight passes the cut in the fade's second half");
+        assert!((0.6..0.95).contains(&at), "late in the fade: {at}");
+        assert!(max_old >= CUT - 1e-3, "the old share stepped there: {max_old}");
+        assert!(max_new < 1e-3, "the share glides: {max_new}");
+        // The three shaders: the same function and cut, the deck's share through it, and the deck's
+        // layers read at any weight above 0.
+        let clean = |src: &'static str| src.replace('\r', "");
+        let fn_text = "const ARCH_DECK_CUT: f32 = 0.005;\nconst ARCH_DECK_FULL: f32 = 0.02;\n\nfn arch_deck_gain(w_deck: f32) -> f32 {\n    return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);\n}\n";
+        let (march, field, ibl) =
+            (clean(include_str!("cloud_archetype_march.wesl")), clean(include_str!("cloud_shadow_field.wesl")), clean(include_str!("cloud_ibl.wesl")));
+        for (name, src, share, cut, layers) in [
+            ("march", &march, "let part_deck = arch_deck_gain(w_deck) * deck.x;", "if w_deck <= ARCH_DECK_CUT {", "uv, 2, map_mip"),
+            ("field", &field, "(1.0 - w_deck) * sigma_cells + arch_deck_gain(w_deck) * sigma_deck;", "if w_deck > ARCH_DECK_CUT {", "d_uv, 2, 1.0"),
+            ("ibl", &ibl, "(1.0 - w_deck) * sigma_cells + arch_deck_gain(w_deck) * sigma_deck, h_norm);", "if w_deck > ARCH_DECK_CUT {", "uv_d, 2, 2.0"),
+        ] {
+            assert!(src.contains(fn_text) && src.contains(share) && src.contains(cut), "{name}");
+            let at = src.find(layers).unwrap_or_else(|| panic!("{name}: {layers}"));
+            let before = &src[..at];
+            assert!(before.trim_end().ends_with("let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler,"), "{name}");
+            let gate = &before[before.rfind("if w.z").unwrap_or_else(|| panic!("{name}: the overcast gate"))..];
+            assert!(gate.starts_with("if w.z > 0.0 {"), "{name}: {gate}");
+            let storm = &src[at..];
+            let gate = &storm[storm.find("if w.w").unwrap_or_else(|| panic!("{name}: the storm gate"))..];
+            assert!(gate.starts_with("if w.w > 0.0 {"), "{name}: {gate}");
+        }
+    }
+
     /// #5492: the shaped path only while the volume is drawn; otherwise the cloud terms take the
     /// fade's own fraction, as before.
     #[test]
