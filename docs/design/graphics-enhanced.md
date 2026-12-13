@@ -5098,18 +5098,24 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     cirrus and the sky IBL take it too.
   - *Weather changes, Wait and Fast Travel* [design] (`CloudAtmosphereState`, shared with the ground
     shadows): the weights, the amount, the lift and the high layer's presence take the weather fade's
-    blend as their targets. While a fade runs, and for 3 s after it (`FADE_FOLLOW_TAIL_SECS`), they
+    blend as their targets, every frame: the amount's target is the live weathers' own covers blended by
+    the fade's weights (`atmosphere_target_amount`, as the refined march's amount and the high layer
+    take them), not the composed mean, which is recomposed only at each 1/64 of weight (about every 1.9 s
+    of a 120 s fade) and showed as pulses at the 1 s follow [design, #5492]. While a fade runs, and for 3 s after it (`FADE_FOLLOW_TAIL_SECS`), they
     follow it at a time constant of 1 s (`FADE_FOLLOW_TAU_SECS`): the fade sets the pace (with the volume
     drawn, 91 to 120 s, below) and the ease is only a low-pass, so the clouds stay about a second behind
     the sky and never run ahead of it. In a 105 s fade from a fair weather to a rainy one they trail by
-    0.005 in the amount, 0.03 in the weights, 255 units in the lift and 0.003 in the high layer; at the
+    0.008 in the amount (with the incoming cover's first 1.5 s held), 0.03 in the weights, 255 units in
+    the lift and 0.003 in the high layer, and the amount rises by the fade's own step every frame; at the
     9 s of before they trailed by 0.05, 0.23, 1,950 units and 0.026, and the light dimmed before the
     clouds had gathered (test `the_cloud_terms_move_with_a_stretched_fade`) [design, #5492]. Other
     changes of the targets (a cover composed late, a lab key) ease at 9 s. Both are held to at most 0.045
     a second for the weights and amount and 220 units a second for the lift, so a step never shows and a
     script's override fade under about a minute is trailed. They snap at once at the start, on
-    leaving an interior, with the frozen-drift aid, on a jump of the game clock, and on a weather change
-    without a fade (a forced weather). A jump of at least 0.05 game hours (3 game minutes) in one frame is
+    leaving an interior, with the frozen-drift aid, on a jump of the game clock, on a weather change
+    without a fade (a forced weather, also one that cuts a fade short) and on a change the sky made at
+    once (`SkyState::instant_changes`: ForceWeather to the weather fading in, a jump of the clock ending a
+    fade); a snap ends the fade's follow (test `an_instant_change_in_a_fade_snaps_the_clouds`). A jump of at least 0.05 game hours (3 game minutes) in one frame is
     a Wait, Sleep or Fast Travel: the cloud clock moves on by 120 s for each game hour skipped
     (`GAME_HOUR_TO_CLOUD_SECS`, one game hour at the default time scale of 30), so the clouds have moved
     when the player looks up again. The game clock it watches (`SkyState::clock_hours`, #7797) is the
@@ -5132,36 +5138,65 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     fair-to-rain fade, 13 Dec 2026, stills every 4 s: 6 s in the fair clouds were dissolving into haze,
     20 s in the whole sky was a grey rain deck, a cross-dissolve of the whole sky]. While the volumetric
     clouds are drawn (the row on and the volume shown, `sky::fade_cadence`, the condition that already
-    lets the fade move with every clock reading; either march), a faded weather change takes 90 real
-    seconds more than the weather's record asks (`VOLUME_FADE_EXTRA_HOURS`, 0.75 game hours): 90 s + L
-    for the record's L of 1.2 to 30 s, so 91.2 s at Trans Delta 0 and 120 s at 255 at TimeScale 30, in
-    game hours, so another TimeScale stretches it as it does the record's own (`sky::fade_length_hours`,
-    test `the_stretched_fade_takes_90_seconds_more_by_the_timescale`). The whole fade is lengthened, not
-    the clouds alone: the sky colours, fog, light, wind, flat layers, the precipitation's and lightning's
-    fade bytes and the clouds go together, so the light does not dim before the clouds have gathered.
-    With the volume not drawn (the row off, as in every preset, indoors, nothing to trace) a fade keeps
-    the original's length bit for bit (test `a_fade_without_the_volume_advances_as_before_bit_for_bit`),
-    so the original's behaviour stays the default. A script's `SetWeatherTransitionTimeOverride` is taken
-    as it asked, volume or not (a mod chose that time). The volume shown or dropped in a fade (the row
-    switched, the player going indoors) keeps the fade's fraction and changes only its rate. What
-    snapped before still snaps: ForceWeather, a load, a new worldspace's first weather; a wait finishes
-    a fade it outlasts. Each
-    fade's length is logged at its start (`weather: the fade takes 0.9900 game hours (the weather's own
-    0.2400, lengthened while the volumetric clouds are drawn)`) and again when the stretch turns in a
-    fade. Script-visible, as the fade is: GetCurrentWeatherPercent, IsPleasant and IsCloudy follow the
-    longer fade, and IsRaining waits for its end. Smoke: `weather-fade-volumetric-clouds-stretched`.
-    Exposed by the longer fade and not changed: the incoming weather's Default and Wind sounds start (and
-    the outgoing's stop) at the fade's start; precipitation and lightning switch on whole at their fade-in
-    byte and off at the fade-out byte; IsRaining. The ground dust and mist of the light in the air
-    (medium_air_local.rs) now follow the fade's fraction and its blended wind, where they read only the
-    incoming weather. A cover still uniform: the amount is one number, so every cloud grows at once; an
-    uneven arrival (the fade's fraction offset by a large low-frequency field moving with the wind, so the
-    change sweeps across the sky) would take the two weathers' amounts and the fade into the archetype
-    uniform (its free `pad13`), the threshold worked per place in the three shaders that read it, and the
-    same field in the CPU ground map (`compose_shadow_map_lab`) so the shadows match: left for a later
-    round. The first cover of the incoming weather is held as the outgoing one's while its share is under
-    5 % (`SETTLING_WEIGHT`) and for at most 5 s (`SETTLING_TIME`, was 1 s, a fifth of the share's time in
-    a 105 s fade), so the volume does not go flat while that composition lands.
+    lets the fade move with every clock reading; either march; run wherever the sky runs, `--play` and
+    the `--explore` time-lapse alike), a faded weather change takes 90 real seconds more than the
+    weather's record asks (`VOLUME_FADE_EXTRA_SECS`): the record's length at the TimeScale in force, as
+    before, plus 90 s on screen, so 91.2 s at Trans Delta 0 and 120 s at 255 at TimeScale 30, and at
+    TimeScale 5 (some mods) 270 s at 255, not twelve minutes (the 90 s are real seconds, decided
+    13 Dec 2026). The fade still moves by game time: its length is the record's game hours plus the 90 s
+    turned into game hours at the game's TimeScale, read every frame (`sky::fade_length_hours`,
+    `SkyState::time_scale_now`), so a TimeScale change in a fade keeps the fraction and the rest goes at
+    the new length (tests `the_stretched_fade_takes_90_real_seconds_more`,
+    `a_timescale_change_in_a_stretched_fade_keeps_its_fraction`). The time-lapse (`--time-scale`) turns
+    the 90 s into game hours at the game's TimeScale too (30 by default, 0.75 game hours), not at its own
+    fast clock: there the 90 real seconds would be many game hours, a fade spanning days of a recording.
+    Time skipped is not watched: a step of 3 game minutes or more (a wait, a sleep, a fast travel,
+    `FADE_SKIP_HOURS`) moves a fade at the record's own rate, as before, so a 30-minute trip still ends a
+    quarter-hour fade; a jump of the clock of 12 hours or more ends any fade at once, a held script's or a
+    pinned weather's too (it was left unfinished before; test `waits_and_trips_end_a_fade_they_outlast`).
+    The whole fade is lengthened, not the clouds alone: the sky colours, fog, light, wind, flat layers,
+    the precipitation's and lightning's fade bytes and the clouds go together, so the light does not dim
+    before the clouds have gathered. With the volume not drawn (the row off, as in every preset, indoors,
+    nothing to trace) a fade keeps the original's length bit for bit (test
+    `a_fade_without_the_volume_advances_as_before_bit_for_bit`), so the original's behaviour stays the
+    default. A script's `SetWeatherTransitionTimeOverride` is taken as it asked, volume or not (a mod
+    chose that time). The volume shown or dropped in a fade (the row switched, the player going indoors)
+    keeps the fade's fraction and changes only its rate; a sky made again in a fade (a door, a climate
+    change) carries the stretch, the TimeScale and the count of instant changes. What snapped before still
+    snaps: ForceWeather, also in a fade and to the weather already fading in (which returned early and
+    left the fade running before), a load, a new worldspace's first weather. Each fade's length is logged
+    at its first step, with the overrides of the same frame synced before the clock is read (main.rs),
+    and again whenever it changes: `weather: the fade takes 1.0000 game hours, 120.0 s at TimeScale 30
+    (the weather's own 0.2500, lengthened by 90 real seconds while the volumetric clouds are drawn)`,
+    `weather: the fade under way, 25 % done, now takes ...`.
+    - *The rain through a stretched fade* [design, #5492]: one moment for the rain, the incoming
+      weather's precipitation "begin fade in" share of the fade, where `weather_fx` starts its
+      precipitation: from it IsRaining (`SkyState::raining`), IsSnowing's "settled" (main.rs
+      `report_script_weather`) and the rain on the water (ripples.rs, `SkyState::rain_on_water`) begin,
+      and the incoming weather's lightning and thunder never before it (`weather_fx::lightning_on`). It
+      was ripples at 0 s, thunder at the lightning share (60 s in dry air) and IsRaining, which Honest
+      Hearts' rain script waits for to show its rain and sound, at the fade's end. With the fade not
+      stretched all stays as before: ripples from the fade's start, the lightning at its own share,
+      IsRaining and IsSnowing at the fade's end (the original's). The weather fading out keeps its own
+      shares (its rain and lightning to their end-fade-out bytes; IsRaining false from the fade's start).
+    - *Script-visible timing the stretch changes*: GetCurrentWeatherPercent (the fade), IsPleasant and
+      IsCloudy (the fade times the class), IsRaining and IsSnowing (the rain's moment, above), and the
+      Code Mods' weather values that read the fade (codemod_weather.rs `transition`, codemod_anim.rs):
+      with the volume drawn they follow the longer fade, so a script sees them depend on a graphics row.
+    - *Exposed by the longer fade and not changed*: the incoming weather's Default and Wind sounds start
+      (and the outgoing's stop) at the fade's start; precipitation and lightning switch on whole at their
+      share and off at the fade-out byte. The ground dust and mist of the light in the air
+      (medium_air_local.rs) now follow the fade's fraction and its blended wind, where they read only the
+      incoming weather. A cover still uniform: the amount is one number, so every cloud grows at once; an
+      uneven arrival (the fade's fraction offset by a large low-frequency field moving with the wind, so
+      the change sweeps across the sky) would take the two weathers' amounts and the fade into the
+      archetype uniform (its free `pad13`), the threshold worked per place in the three shaders that read
+      it, and the same field in the CPU ground map (`compose_shadow_map_lab`) so the shadows match: left
+      for a later round. The first cover of the incoming weather is held as the outgoing one's while its
+      share is under 5 % (`SETTLING_WEIGHT`) and for at most 5 s (`SETTLING_TIME`, was 1 s, a fifth of the
+      share's time in a 105 s fade), so the volume does not go flat while that composition lands.
+    - Smoke: `weather-fade-volumetric-clouds-stretched` (the logged length and one reading of the fade
+      60 s in; the row is not switched in play, which would need the pause menu and its stopped clock).
   - *Ground shadows* [design, #6078] (cloud_shadows.rs `override_archetype_cloud_shadows`): while the
     archetype march draws, the published cloud shadow is a 512x512 R8 map composed from the archetype
     maps' level 0 R and G (kept on the CPU, 2 MiB) with the same cut, lift and drift, so the shadows sit

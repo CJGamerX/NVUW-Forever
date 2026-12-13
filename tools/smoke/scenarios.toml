@@ -4163,24 +4163,18 @@ forbid = [
 
 [[scenario]]
 name = "weather-fade-volumetric-clouds-stretched"
-source = "[design, #5492: decided from stills, 13 Dec 2026] docs/design/graphics-enhanced.md §3.23 'The length of a weather fade with the volume drawn', engine/nvforever/src/sky.rs fade_length_hours and fade_cadence: with the Volumetric clouds row on and the volume drawn, a faded weather change takes 90 real seconds more than its record asks; with the row off, the record's length (docs/spec-notes/world.md §6 'Weather transitions and glare'). At Goodsprings at noon under a pinned NVBlackMountainWeather (the weather the volume scenarios draw), SetWeather NVWastelandClear (Trans Delta 255: 30 s plain, 120 s stretched) with the override flag at 30 s; 30 s later the fade is a quarter done (a plain fade would be over); the row switched off at 61 s, the fade goes on from where it stood at the plain rate and is over by 92 s; then SetWeather NVBlackMountainWeather with the row off is over 32 s later, as the record's length (at most 30 s) has it"
-note = "Written 2026-12-13, not yet run. GetCurrentWeatherPercent reads the fade (1.00 when none runs); 0.15 to 0.32 allows the console's open moments and slow frames around the 0.25 of 30 s in 120 s"
+source = "[design, #5492: decided from stills, 13 Dec 2026] docs/design/graphics-enhanced.md §3.23 'The length of a weather fade with the volume drawn', engine/nvforever/src/sky.rs fade_length_hours and advance_fade: with the Volumetric clouds row on and the volume drawn, a faded weather change takes 90 real seconds more than its record asks at the TimeScale in force. At Goodsprings at noon under a pinned NVBlackMountainWeather (the weather the volume scenarios draw), SetWeather NVWastelandClear (Trans Delta 255: 0.25 game hours, 30 s at TimeScale 30) with the override flag at 40 s: its first step logs 1.0000 game hours, 120 s; 60 s later the fade is under way, where the record's 30 s alone would have ended it"
+note = "Written 2026-12-13, not yet run. Wide margins for a slow machine (about 5 fps) and the console's clock running apart from the game's: the change at 40 s leaves the volume time to be drawn first (checked in order); the reading at 100 s is nominally 0.50 of the 120 s fade, and 0.05 to 0.89 allows the game clock running at a fraction of real time or the reading coming late by half a minute, while a plain fade would read 1.00 even with the game clock at half speed. The row is not switched in play here (NVF_PLAY_TEST_SETTINGS needs the pause menu, which stops the clock): the turn is covered by the unit tests"
 areas = ["sky", "weather", "graphics"]
 paths = ["engine/nvforever/src/sky.rs", "engine/nvforever/src/volumetric_clouds.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "30:SetWeather NVWastelandClear 1;30.3:close;60:GetCurrentWeatherPercent;60.3:close;92:GetCurrentWeatherPercent;92.3:close;93:SetWeather NVBlackMountainWeather 1;93.3:close;125:GetCurrentWeatherPercent;125.3:close", NVF_PLAY_TEST_SETTINGS = "61:volumetric-clouds=Off" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "40:SetWeather NVWastelandClear 1;40.3:close;100:GetCurrentWeatherPercent;100.3:close" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--weather", "NVBlackMountainWeather", "--graphics-only", "volumetric-clouds"]
-run_seconds = 130
+run_seconds = 115
 order = [[
   { re = 'volumetric medium: far buffer \d+x\d+ written whole and volumetric_clouds_pipeline ready, the clouds drawn from it', label = "the volume is drawn before the change" },
   { re = 'weather: NVWastelandClear by a script \(fading in, held until released\)', label = "SetWeather fades to the clear weather" },
-  { re = 'weather: the fade takes 1\.0000 game hours \(the weather.s own 0\.2500, lengthened while the volumetric clouds are drawn\)', label = "its 0.25 game hours (30 s) lengthened by 0.75 (90 s)" },
-  { re = 'console: GetCurrentWeatherPercent >> 0\.(1[5-9]|2\d|3[0-2])', label = "30 s in, a quarter of the 120 s fade (a plain one would read 1.00)" },
-  { text = "test aid NVF_PLAY_TEST_SETTINGS: volumetric-clouds=Off", label = "the row switched off in the fade" },
-  { re = 'weather: the fade under way, \d+ % done, now takes 0\.2500 game hours \(the weather.s own\)', label = "the fade keeps its fraction and goes on at the record's rate" },
-  { re = 'console: GetCurrentWeatherPercent >> 1\.00', label = "over by 92 s, the rest at the plain rate" },
-  { re = 'weather: NVBlackMountainWeather by a script \(fading in, held until released\)', label = "SetWeather fades back with the row off" },
-  { re = 'weather: the fade takes 0\.\d{4} game hours \(the weather.s own\)', label = "the record's own length, not lengthened" },
-  { re = 'console: GetCurrentWeatherPercent >> 1\.00', label = "over within 32 s, as the original's" },
+  { re = 'weather: the fade takes 1\.0000 game hours, 120\.0 s at TimeScale 30 \(the weather.s own 0\.2500, lengthened by 90 real seconds while the volumetric clouds are drawn\)', label = "its first step: 0.25 game hours (30 s) and 90 real seconds, 120 s" },
+  { re = 'console: GetCurrentWeatherPercent >> 0\.(0[5-9]|[1-8]\d)', label = "60 s in, the fade under way (a plain one would read 1.00)" },
 ]]
 forbid = [
   { text = "Caught rendering error", label = "a rendering (validation) error" },
