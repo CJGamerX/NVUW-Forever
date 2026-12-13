@@ -151,17 +151,19 @@ pub(crate) fn compute_ground_haze_densities(
     (dust_sigma, mist_sigma, local_boost)
 }
 
-/// [`compute_ground_haze_densities`] of the sky's weathers, blended across a weather fade by its
-/// fraction as the sky's colours are, and the wind speed (WTHR byte) blended the same way: the
-/// dust and the mist come and go with the fade instead of switching at its start, which under
-/// the volumetric clouds' 91 to 120 s fade would have dropped the dust a minute and a half before
-/// the rain sky had gathered [design, #5492]. Outside a fade exactly the shown weather's values.
+/// [`compute_ground_haze_densities`] of the sky's weathers, blended across a stretched weather
+/// fade (sky.rs `SkyState::stretch_fade`) by its fraction as the sky's colours are, and the wind
+/// speed (WTHR byte) blended the same way: the dust and the mist come and go with the fade instead
+/// of switching at its start, which under the archetype clouds' 91 to 120 s fade would have
+/// dropped the dust a minute and a half before the rain sky had gathered [design, #5492]. Outside
+/// a fade, and in a fade not stretched (the original's 30 s, where the switch at the start was
+/// always there), exactly the shown weather's values, as before.
 fn blended_ground_haze(sky: &crate::sky::SkyState, strength: f32, sun_elev: f32) -> ((f32, f32, f32), f32) {
     let haze = |w: &fnv_world::sky::Weather| compute_ground_haze_densities(true, strength, w.wind_speed, w.rainy, w.classification, sun_elev);
     let now = haze(&sky.weather);
     let wind_now = f32::from(sky.weather.wind_speed);
     let fade = if sky.fade.is_finite() { sky.fade.clamp(0.0, 1.0) } else { 1.0 };
-    match sky.prev.as_ref().filter(|_| fade < 1.0) {
+    match sky.prev.as_ref().filter(|_| fade < 1.0 && sky.stretch_fade) {
         Some(p) => {
             let old = haze(p);
             let mix = |a: f32, b: f32| a + (b - a) * fade;
@@ -768,8 +770,8 @@ mod tests {
         assert!(dawn_mist > noon_mist * 2.5, "dawn={dawn_mist} noon={noon_mist}");
     }
 
-    /// #5492: the ground dust and mist follow a weather fade by its fraction, the wind with them;
-    /// outside a fade they are the shown weather's exactly.
+    /// #5492: the ground dust and mist follow a stretched weather fade by its fraction, the wind
+    /// with them; outside a fade, and in a fade not stretched, they are the shown weather's exactly.
     #[test]
     fn ground_haze_follows_the_weather_fade() {
         use fnv_world::sky::Weather;
@@ -780,6 +782,9 @@ mod tests {
         sky.weather = rain.clone();
         assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&rain), 40.0), "no fade: the weather's own");
         sky.prev = Some(dry.clone());
+        sky.fade = 0.25;
+        assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&rain), 40.0), "not stretched: the weather shown, as before");
+        sky.stretch_fade = true;
         sky.fade = 0.0;
         assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&dry), 120.0), "the fade's start: the weather fading out");
         sky.fade = 0.25;

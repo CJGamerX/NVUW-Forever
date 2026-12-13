@@ -1511,8 +1511,10 @@ impl SkyState {
             if hold { ", held until released" } else { "" }
         );
         if w.form_id == self.weather.form_id {
-            // ForceWeather to the weather already fading in: at once is at once.
-            if instant {
+            // ForceWeather to the weather already fading in: at once is at once, in a stretched
+            // fade (a minute and a half of it left running would be no ForceWeather); otherwise
+            // the fade goes on, as before (main returned here) [design, #5492].
+            if instant && self.stretch_fade {
                 self.finish_fade();
             }
             return;
@@ -1789,15 +1791,16 @@ impl SkyState {
 
     /// Advance a weather fade by `hours` of game time that were watched, at the rate of
     /// [`Self::fade_length_hours`] now: a turn of [`Self::stretch_fade`], a script's override or
-    /// a TimeScale change keeps the fraction and changes only the rate. The length is logged at
-    /// a fade's first step and again whenever it changes, so the line names the length really
-    /// applied (a script setting an override and a weather in one frame included).
+    /// a TimeScale change keeps the fraction and changes only the rate. A stretched fade's length
+    /// is logged at its first step and again whenever it changes (the row switched off included),
+    /// so the line names the length really applied (a script setting an override and a weather in
+    /// one frame included); a fade never stretched logs nothing, as before [design, #5492].
     fn advance_fade(&mut self, hours: f32) {
         if self.prev.is_none() {
             return;
         }
         let length = self.fade_length_hours();
-        if self.fade_length_logged != Some(length) {
+        if self.fade_length_logged != Some(length) && (self.stretch_fade || self.fade_length_logged.is_some()) {
             let seconds = length * 3600.0 / self.time_scale_now();
             match self.fade_length_logged {
                 None => info!("weather: the fade takes {length:.4} game hours, {seconds:.1} s at TimeScale {:.0} ({})", self.time_scale_now(), self.fade_length_reason()),
@@ -4950,6 +4953,12 @@ mod tests {
         sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() }, [None; 6], true, true);
         assert_eq!((sky.weather.form_id, sky.prev.is_none(), sky.fade), (0x1234, true, 1.0), "the weather fading in");
         assert_eq!(sky.instant_changes, before + 1);
+        // Not stretched: as main, ForceWeather to the weather fading in leaves the fade running.
+        let mut sky = fading_sky();
+        sky.advance_fade(0.1);
+        let before = sky.instant_changes;
+        sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() }, [None; 6], true, true);
+        assert!(sky.prev.is_some() && (sky.fade - 0.4).abs() < 1e-5 && sky.instant_changes == before, "not stretched: {}", sky.fade);
         // SetWeather (not at once) to the weather fading in changes nothing.
         let mut sky = fading_sky();
         sky.advance_fade(0.1);

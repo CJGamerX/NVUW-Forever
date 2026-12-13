@@ -5191,8 +5191,10 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     `turning_the_stretch_in_a_fade_keeps_its_fraction`); the volume shown or dropped, the player going
     indoors, the cover gone change nothing; a sky made again in a fade (a door, a climate
     change) carries the stretch, the TimeScale and the count of instant changes. What snapped before still
-    snaps: ForceWeather, also in a fade and to the weather already fading in (which returned early and
-    left the fade running before), a load, a new worldspace's first weather. Each fade's length is logged
+    snaps: ForceWeather, also in a fade, and in a stretched fade also to the weather already fading in
+    (which returns early and leaves the fade running, as before, in a fade not stretched), a load, a
+    new worldspace's first weather. Each stretched fade's length is logged (a fade never stretched
+    logs nothing, as before)
     at its first step, with the overrides of the same frame synced before the clock is read (main.rs),
     and again whenever it changes: `weather: the fade takes 1.0000 game hours, 120.0 s at TimeScale 30
     (the weather's own 0.2500, lengthened by 90 real seconds while the archetype clouds are drawn)`,
@@ -5260,8 +5262,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     - *Exposed by the longer fade and not changed*: the incoming weather's Default and Wind sounds start
       (and the outgoing's stop) at the fade's start; precipitation and lightning switch on whole at their
       share and off at the fade-out byte. The ground dust and mist of the light in the air
-      (medium_air_local.rs) now follow the fade's fraction and its blended wind, where they read only the
-      incoming weather. A cover still uniform: the amount is one number, so every cloud grows at once; an
+      (medium_air_local.rs) now follow a stretched fade's fraction and its blended wind, where they read
+      only the incoming weather (still so in a fade not stretched). A cover still uniform: the amount is one number, so every cloud grows at once; an
       uneven arrival (the fade's fraction offset by a large low-frequency field moving with the wind, so
       the change sweeps across the sky) would take the two weathers' amounts and the fade into the
       archetype uniform (its free `pad13`), the threshold worked per place in the three shaders that read
