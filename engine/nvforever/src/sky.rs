@@ -820,6 +820,11 @@ pub struct SkyState {
     /// The fade length last logged for the fade under way ([`Self::advance_fade`]); `None` until
     /// a new fade's first step.
     fade_length_logged: Option<f32>,
+    /// The shown weather's precipitation has begun in the stretched fade under way
+    /// ([`Self::precipitation_begun`]): set once the fade crosses the weather's share, cleared
+    /// when a fade starts or turns ([`Self::fade_to`]), so IsRaining and IsSnowing never turn
+    /// back in a fade (the row switched off, a sky made again) [design, #5492].
+    precipitation_latched: bool,
     /// Changes made at once (ForceWeather, also to the weather fading in): counted so that the
     /// clouds snap with the sky (cloud_archetypes.rs `CloudAtmosphereState::step`).
     pub(crate) instant_changes: u64,
@@ -1095,6 +1100,7 @@ impl SkyState {
             stretch_ready: false,
             game_time_scale: None,
             fade_length_logged: None,
+            precipitation_latched: false,
             instant_changes: 0,
             fade_given: 0.0,
             clock_ahead: 0.0,
@@ -1148,6 +1154,7 @@ impl SkyState {
         self.prev = from.prev.clone();
         self.fade = from.fade;
         self.fade_length_logged = from.fade_length_logged;
+        self.precipitation_latched = from.precipitation_latched;
         for w in std::iter::once(&self.weather).chain(self.prev.iter()) {
             if let Some(a) = from.adapters.get(&w.form_id) {
                 self.adapters.insert(w.form_id, *a);
@@ -1451,6 +1458,9 @@ impl SkyState {
             }
             // Logged at its first step, with the length then in force ([`Self::advance_fade`]).
             self.fade_length_logged = None;
+            // The rain's moment is the new fade's (or the turned one's) to find again.
+            self.precipitation_latched = false;
+            self.note_precipitation();
         }
     }
 
@@ -1554,8 +1564,17 @@ impl SkyState {
     /// `weather_fx` starts its precipitation, so the rain, the ripples, IsRaining and IsSnowing
     /// begin at one moment and the lightning never before it (`weather_fx::lightning_on`)
     /// [design, #5492: one moment for the rain through a fade a minute and a half long].
+    /// Once begun in a fade it stays begun to the fade's end ([`Self::note_precipitation`]).
     pub(crate) fn precipitation_begun(&self) -> bool {
-        self.prev.is_none() || (self.stretch_fade && self.fade >= self.precipitation_share())
+        self.prev.is_none() || self.precipitation_latched
+    }
+
+    /// Latch [`Self::precipitation_begun`] once a stretched fade has crossed the shown weather's
+    /// precipitation share (after every move of the fade and at its start).
+    fn note_precipitation(&mut self) {
+        if self.prev.is_some() && self.stretch_fade && self.fade >= self.precipitation_share() {
+            self.precipitation_latched = true;
+        }
     }
 
     /// The share of the fade at which the shown weather's precipitation begins (its WTHR
@@ -1810,6 +1829,7 @@ impl SkyState {
         if self.fade >= 1.0 {
             self.prev = None;
         }
+        self.note_precipitation();
         self.changed = true;
     }
 
@@ -4383,6 +4403,7 @@ mod tests {
             stretch_ready: false,
             game_time_scale: None,
             fade_length_logged: None,
+            precipitation_latched: false,
             instant_changes: 0,
             fade_given: 0.0,
             clock_ahead: 0.0,
@@ -4468,6 +4489,7 @@ mod tests {
             stretch_ready: false,
             game_time_scale: None,
             fade_length_logged: None,
+            precipitation_latched: false,
             instant_changes: 0,
             fade_given: 0.0,
             clock_ahead: 0.0,
@@ -4974,10 +4996,22 @@ mod tests {
         assert!(!sky.raining() && !sky.precipitation_begun() && !sky.rain_on_water(), "stretched, before the 51 / 255 share");
         sky.advance_fade(0.15);
         assert!(sky.fade > 0.2 && sky.raining() && sky.precipitation_begun() && sky.rain_on_water(), "stretched, past it: {}", sky.fade);
+        // Begun is begun to the fade's end: the row switched off (the stretch ended) does not
+        // turn IsRaining back.
         sky.stretch_fade = false;
-        assert!(!sky.raining() && sky.rain_on_water(), "not stretched: IsRaining waits for the end");
+        assert!(sky.raining() && sky.rain_on_water(), "latched");
         sky.advance_fade(1.0);
         assert!(sky.raining() && sky.precipitation_begun());
+        // A new fade finds its own moment: a stretched one from the start at a share of 0 at once.
+        sky.stretch_ready = true;
+        sky.script_weather(Weather { form_id: 0x5678, rainy: true, trans_delta: Some(255), precipitation_fade: (0, 200), ..Default::default() }, [None; 6], false, true);
+        assert!(sky.stretch_fade && sky.raining(), "share 0: begun at the start");
+        sky.script_weather(Weather { form_id: 0x9ABC, rainy: true, trans_delta: Some(255), precipitation_fade: (128, 200), ..Default::default() }, [None; 6], false, true);
+        assert!(!sky.raining(), "a new fade clears the latch");
+        sky.advance_fade(0.6);
+        assert!(sky.raining());
+        sky.script_weather(Weather { form_id: 0x1234, rainy: true, trans_delta: Some(255), precipitation_fade: (220, 200), ..Default::default() }, [None; 6], false, true);
+        assert!(!sky.raining(), "turned round (fade 0.4 of a share 0.86): not begun");
     }
 
     /// #5492: a sky made again in a fade (a door, a climate change) takes over the fade's

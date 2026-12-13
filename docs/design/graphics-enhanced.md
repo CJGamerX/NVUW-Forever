@@ -5201,7 +5201,9 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
       weather's precipitation "begin fade in" share of the fade, where `weather_fx` starts its
       precipitation: from it IsRaining (`SkyState::raining`), IsSnowing's "settled" (main.rs
       `report_script_weather`) and the rain on the water (ripples.rs, `SkyState::rain_on_water`) begin,
-      and the incoming weather's lightning and thunder never before it (`weather_fx::lightning_on`). It
+      and the incoming weather's lightning and thunder never before it (`weather_fx::lightning_on`).
+      Once begun it stays begun to the fade's end (latched, cleared when a fade starts or turns,
+      `SkyState::note_precipitation`), so IsRaining and IsSnowing never go true, false, true in a fade. It
       was ripples at 0 s, thunder at the lightning share (60 s in dry air) and IsRaining, which Honest
       Hearts' rain script waits for to show its rain and sound, at the fade's end. With the fade not
       stretched all stays as before: ripples from the fade's start, the lightning at its own share,
