@@ -1556,8 +1556,20 @@ impl SkyState {
 
     /// The weather shown is rainy (WTHR DATA) and its rain has begun ([`Self::precipitation_begun`])
     /// (IsRaining).
+    /// Under a stretched fade also while the rain of a rainy weather fading out still falls
+    /// ([`Self::outgoing_rain_falls`]).
     pub fn raining(&self) -> bool {
-        self.weather.rainy && self.precipitation_begun()
+        (self.weather.rainy && self.precipitation_begun()) || self.outgoing_rain_falls()
+    }
+
+    /// Under a stretched fade, the weather fading out is rainy and its rain still falls: the fade
+    /// is short of its precipitation "end fade out" share, where `weather_fx` stops that rain
+    /// (`fade_share_on`, `Role::Outgoing`). So under the stretch the rain's end is one moment
+    /// too: the rain, the ripples and IsRaining stop together; not stretched, IsRaining is false and
+    /// the ripples stop from the fade's start, as before. IsSnowing reads the weather shown only
+    /// and keeps that rule [design, #5492].
+    pub(crate) fn outgoing_rain_falls(&self) -> bool {
+        self.stretch_fade && self.prev.as_ref().is_some_and(|p| p.rainy && self.fade < f32::from(p.precipitation_fade.1) / 255.0)
     }
 
     /// The shown weather's precipitation has begun: with the fade not stretched when its change is
@@ -1587,8 +1599,9 @@ impl SkyState {
 
     /// Rain falls on the water now (ripples.rs): the shown weather is rainy, from the fade's
     /// start as before, or under the stretch from [`Self::precipitation_begun`] [design, #5492].
+    /// Under the stretch also while the outgoing weather's rain falls ([`Self::outgoing_rain_falls`]).
     pub(crate) fn rain_on_water(&self) -> bool {
-        self.weather.rainy && (!self.stretch_fade || self.precipitation_begun())
+        (self.weather.rainy && (!self.stretch_fade || self.precipitation_begun())) || self.outgoing_rain_falls()
     }
 
     /// Set the hour; `instant` skips weather fades (a jump rather than time passing).
@@ -5021,6 +5034,27 @@ mod tests {
         assert!(sky.raining());
         sky.script_weather(Weather { form_id: 0x1234, rainy: true, trans_delta: Some(255), precipitation_fade: (220, 200), ..Default::default() }, [None; 6], false, true);
         assert!(!sky.raining(), "turned round (fade 0.4 of a share 0.86): not begun");
+    }
+
+    /// #5492: rain to clear under a stretched fade: the rain fading out, the ripples and IsRaining
+    /// stop together at the rainy weather's precipitation "end fade out" share; not stretched,
+    /// IsRaining is false and the ripples stop from the fade's start, as before.
+    #[test]
+    fn the_rain_ends_at_one_moment_under_the_stretch() {
+        for stretched in [false, true] {
+            let mut sky = sky_started_on_held();
+            sky.set_hour(12.0, true);
+            sky.script_weather(Weather { form_id: 0x1234, rainy: true, trans_delta: Some(255), precipitation_fade: (0, 200), ..Default::default() }, [None; 6], true, true);
+            assert!(sky.raining());
+            sky.stretch_ready = stretched;
+            sky.script_weather(Weather { form_id: 0x5678, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
+            assert_eq!(sky.stretch_fade, stretched);
+            let length = sky.fade_length_hours();
+            sky.advance_fade(0.5 * length);
+            assert_eq!((sky.raining(), sky.rain_on_water()), (stretched, stretched), "half way (the rain to 200 / 255), stretched {stretched}");
+            sky.advance_fade(0.4 * length);
+            assert!(!sky.raining() && !sky.rain_on_water(), "past the share: {}", sky.fade);
+        }
     }
 
     /// #5492: a sky made again in a fade (a door, a climate change) takes over the fade's

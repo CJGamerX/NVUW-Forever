@@ -5210,7 +5210,12 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
       Hearts' rain script waits for to show its rain and sound, at the fade's end. With the fade not
       stretched all stays as before: ripples from the fade's start, the lightning at its own share,
       IsRaining and IsSnowing at the fade's end (the original's). The weather fading out keeps its own
-      shares (its rain and lightning to their end-fade-out bytes; IsRaining false from the fade's start).
+      shares (its rain and lightning to their end-fade-out bytes), and under the stretch its rain's end
+      is one moment too: the rain, the ripples and IsRaining stop together at its precipitation "end
+      fade out" share (`SkyState::outgoing_rain_falls`; test `the_rain_ends_at_one_moment_under_the_stretch`).
+      Not stretched, IsRaining is false and the ripples stop from the fade's start, as before. IsSnowing
+      reads the weather shown only (fnv-game `set_shown_weather_sample`) and keeps that rule: an outgoing
+      snow's IsSnowing ends at the fade's start while its snow falls on to its share.
     - *The clouds' path through a stretched fade* [design, #5492: from stills of the 120 s
       fair-to-rain fade, 13 Dec 2026, a frame every 8 s: by 16-32 s a pale milky haze over the whole
       sky, mostly overcast by about 50 s, fully grey by 60 s, and the second minute changed almost
