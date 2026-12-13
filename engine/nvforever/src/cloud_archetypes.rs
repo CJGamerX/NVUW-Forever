@@ -2976,11 +2976,12 @@ pub(crate) fn cloud_fade_shares(fade: f32, cur_cls: u8, prev_cls: u8, curve: f32
     if gathering { (amount, weights) } else { (1.0 - amount, 1.0 - weights) }
 }
 
-/// The [`CloudLab::fadecurve`] the cloud terms take now: the lab's in a stretched fade
-/// (`SkyState::stretch_fade`, decided when the fade starts and never from the amount this curve
-/// moves), 0 (the fade's own fraction, as before) otherwise [design, #5492].
+/// The [`CloudLab::fadecurve`] the cloud terms take now: the lab's in a stretched fade of the
+/// lengthened length (`SkyState::fade_lengthened`: the stretch decided when the fade starts and
+/// never from the amount this curve moves, and no script's transition time, which keeps its
+/// length), 0 (the fade's own fraction, as before) otherwise [design, #5492].
 pub(crate) fn fade_curve_for(sky: &crate::sky::SkyState) -> f32 {
-    if sky.stretch_fade { cloud_lab().fadecurve } else { 0.0 }
+    if sky.fade_lengthened() { cloud_lab().fadecurve } else { 0.0 }
 }
 
 /// While the cloud terms follow the shaped path ([`cloud_fade_shares`] with a curve) in a fade
@@ -6283,6 +6284,9 @@ mod tests {
         assert_eq!(fade_curve_for(&sky), 0.0);
         sky.stretch_fade = true;
         assert_eq!(fade_curve_for(&sky), cloud_lab().fadecurve);
+        // A script's transition time is not stretched: the linear path, with the sky.
+        sky.weather_visual_overrides.transition_seconds = Some(10.0);
+        assert_eq!(fade_curve_for(&sky), 0.0);
     }
 
     /// #5492: a shaped fade turned round where it stands (a region border crossed back: the sky's

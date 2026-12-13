@@ -1490,6 +1490,14 @@ impl SkyState {
         fade_length_hours(&self.weather, self.weather_visual_overrides.transition_seconds, self.stretch_fade, self.time_scale_now())
     }
 
+    /// The fade under way is lengthened: stretched ([`Self::stretch_fade`]) and with no script's
+    /// transition time, which is taken as asked ([`fade_length_hours`]). The cloud terms take the
+    /// shaped path only then (cloud_archetypes.rs `fade_curve_for`): on a script's 10 s fade the
+    /// shaped clouds trailed the sky [design, #5492].
+    pub(crate) fn fade_lengthened(&self) -> bool {
+        self.stretch_fade && self.weather_visual_overrides.transition_seconds.is_none()
+    }
+
     /// The log's words for where [`Self::fade_length_hours`] comes from.
     fn fade_length_reason(&self) -> String {
         match (self.weather_visual_overrides.transition_seconds, self.stretch_fade) {

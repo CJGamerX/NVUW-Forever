@@ -5256,8 +5256,9 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
       deck curve when clearing [proposal]. LAB
       `fadecurve` (`NVF_CLOUD_LAB`, developer builds): 0 the linear path as before, 1 the shaped path
       (the default, also in builds without the aids), values between a blend. Not shaped: the refined
-      march (its amount and tint shares keep the live weights) and the fallbacks used before the
-      atmosphere has run. Tests `the_fade_curve_is_monotone_and_ends_at_0_and_1`,
+      march (its amount and tint shares keep the live weights), the fallbacks used before the
+      atmosphere has run, and a fade of a script's transition time (SetWeatherTransitionTimeOverride,
+      not lengthened: on a 10 s fade the shaped clouds trailed the sky; `SkyState::fade_lengthened`). Tests `the_fade_curve_is_monotone_and_ends_at_0_and_1`,
       `the_fade_curve_needs_the_volume`, `reversing_a_shaped_fade_is_continuous`,
       `a_shaped_fade_ends_at_the_target`.
     - *Script-visible timing the stretch changes*: GetCurrentWeatherPercent (the fade), IsPleasant and
