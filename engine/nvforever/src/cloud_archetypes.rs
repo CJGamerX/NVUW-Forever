@@ -6398,6 +6398,7 @@ mod tests {
             let mut app = App::new();
             app.insert_resource(Graphics { volumetric_clouds: true, ..Graphics::preset(Preset::Vanilla) })
                 .insert_resource(CloudVolumeShown(drawn))
+                .insert_resource(CloudMarch::Archetype)
                 .insert_resource(sky)
                 .insert_resource(Time::<()>::default())
                 .insert_resource(CloudAtmosphereState::default())

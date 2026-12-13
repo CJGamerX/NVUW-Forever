@@ -5137,8 +5137,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     fair-to-rain fade, 13 Dec 2026, stills every 4 s: 6 s in the fair clouds were dissolving into haze,
     20 s in the whole sky was a grey rain deck, a cross-dissolve of the whole sky]. While the volumetric
     clouds are drawn (the row on and the volume shown, `sky::fade_cadence`, the condition that already
-    lets the fade move with every clock reading; either march; run wherever the sky runs, `--play` and
-    the `--explore` time-lapse alike), a faded weather change takes 90 real seconds more than the
+    lets the fade move with every clock reading, and the archetype march drawing them, `CloudMarch`;
+    run wherever the sky runs, `--play` and the `--explore` time-lapse alike), a faded weather change takes 90 real seconds more than the
     weather's record asks (`VOLUME_FADE_EXTRA_SECS`): the record's length at the TimeScale in force, as
     before, plus 90 s on screen, so 91.2 s at Trans Delta 0 and 120 s at 255 at TimeScale 30, and at
     TimeScale 5 (some mods) 270 s at 255, not twelve minutes (the 90 s are real seconds, decided
@@ -5160,7 +5160,17 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     The whole fade is lengthened, not the clouds alone: the sky colours, fog, light, wind, flat layers,
     the precipitation's and lightning's fade bytes and the clouds go together, so the light does not dim
     before the clouds have gathered. With the volume not drawn (the row off, as in every preset, indoors,
-    nothing to trace) a fade keeps the original's length bit for bit (test
+    nothing to trace), and under the refined march (Physical lighting off: without a material pack it
+    is held off, #7711, so most players), a fade keeps the original's length bit for bit [design,
+    2026-12-13: played under the refined march the stretched fade collapsed the frame rate. Read from
+    the code, the fade itself drops and rebuilds nothing there (its uniform moves about 1e-4 a frame,
+    the light volume's jump rule is 5 %; test `a_fade_neither_drops_nor_restarts_the_light_volume`); the
+    refined march's cost peaks with a broken sky in the fade's middle, where rays cross many clouds and
+    stop late, and the stretch held the sky there four times longer; at the frame rate that left, the
+    light volume's sweeps (8 frames near, 32 far, counted in frames) outlasted 3 degrees of the sun's
+    path (24 s at TimeScale 30, so under about 1.7 fps), its sets were dropped as "the light jumped" and
+    the legacy light (eight taps a sample) took over, costlier still. The decision had named the
+    archetype clouds; the refined march keeps the 30 s fade it had] (test
     `a_fade_without_the_volume_advances_as_before_bit_for_bit`), so the original's behaviour stays the
     default. A script's `SetWeatherTransitionTimeOverride` is taken as it asked, volume or not (a mod
     chose that time). The volume shown or dropped in a fade (the row switched, the player going indoors)
@@ -5170,7 +5180,7 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     left the fade running before), a load, a new worldspace's first weather. Each fade's length is logged
     at its first step, with the overrides of the same frame synced before the clock is read (main.rs),
     and again whenever it changes: `weather: the fade takes 1.0000 game hours, 120.0 s at TimeScale 30
-    (the weather's own 0.2500, lengthened by 90 real seconds while the volumetric clouds are drawn)`,
+    (the weather's own 0.2500, lengthened by 90 real seconds while the archetype clouds are drawn)`,
     `weather: the fade under way, 25 % done, now takes ...`.
     - *The rain through a stretched fade* [design, #5492]: one moment for the rain, the incoming
       weather's precipitation "begin fade in" share of the fade, where `weather_fx` starts its

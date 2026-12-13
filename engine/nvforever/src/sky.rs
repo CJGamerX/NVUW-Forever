@@ -258,7 +258,7 @@ const GAME_HOURS_PER_SECOND: f32 = 30.0 / 3600.0;
 /// [`SkyState::time_scale_now`] without a game's own.
 pub(crate) const DEFAULT_TIME_SCALE: f32 = 30.0;
 /// Real seconds a faded weather change takes on top of the weather's own
-/// (`Weather::transition_hours`, which follows game time) while the volumetric clouds are drawn
+/// (`Weather::transition_hours`, which follows game time) while the archetype clouds are drawn
 /// ([`SkyState::stretch_fade`]): a change whose record asks for L seconds at the TimeScale in
 /// force (1.2 to 30 at the default 30) takes L + 90 s on screen, 91 to 120 s at TimeScale 30, and
 /// at TimeScale 5 (some mods) 180 s + 90 s for a Trans Delta of 255, not twelve minutes [design,
@@ -280,7 +280,7 @@ pub(crate) const FADE_SKIP_HOURS: f32 = 0.05;
 /// a script's transition time `override_secs` (SetWeatherTransitionTimeOverride, real seconds
 /// at TimeScale 30) as it asked, since a mod chose that time; otherwise the weather's own, with
 /// [`VOLUME_FADE_EXTRA_SECS`] turned into game hours at `time_scale` added when `stretched` (the
-/// volumetric clouds are drawn) [design, #5492]. A TimeScale that is not a positive number adds
+/// archetype clouds are drawn, [`fade_cadence`]) [design, #5492]. A TimeScale that is not a positive number adds
 /// nothing (game time then does not move the fade at all).
 pub(crate) fn fade_length_hours(w: &Weather, override_secs: Option<f32>, stretched: bool, time_scale: f32) -> f32 {
     match override_secs {
@@ -804,8 +804,8 @@ pub struct SkyState {
     /// volumetric clouds are drawn ([`fade_cadence`]). Off, the steps' cadence.
     pub(crate) smooth_fade: bool,
     /// A faded weather change takes [`VOLUME_FADE_EXTRA_SECS`] longer: the volumetric clouds
-    /// are drawn (the same condition as [`Self::smooth_fade`], set by [`fade_cadence`]; kept
-    /// apart so that the cadence and the length are each their own). Turned on or off in a fade,
+    /// are drawn by the archetype march ([`Self::smooth_fade`]'s condition and that march, set by
+    /// [`fade_cadence`]; not under the refined march). Turned on or off in a fade,
     /// the fade keeps its fraction and only its rate changes [design, #5492].
     pub(crate) stretch_fade: bool,
     /// The game's TimeScale as `sky_follows_game` last read it (`--play`); `None`: the default
@@ -1472,7 +1472,7 @@ impl SkyState {
     fn fade_length_reason(&self) -> String {
         match (self.weather_visual_overrides.transition_seconds, self.stretch_fade) {
             (Some(_), _) => "a script's transition time".to_string(),
-            (None, true) => format!("the weather's own {:.4}, lengthened by 90 real seconds while the volumetric clouds are drawn", self.weather.transition_hours()),
+            (None, true) => format!("the weather's own {:.4}, lengthened by 90 real seconds while the archetype clouds are drawn", self.weather.transition_hours()),
             (None, false) => "the weather's own".to_string(),
         }
     }
@@ -3768,17 +3768,31 @@ pub(crate) fn apply_cell_fog_scaled(
 /// Before the sky follows the game's clock (main.rs): a weather fade moves between the sky's
 /// half-minute steps only while the volumetric clouds are on and drawn. `CloudVolumeShown` is last
 /// frame's, so the row itself is asked too: switched off, not one more reading moves the fade.
-/// The same condition lengthens a faded change ([`SkyState::stretch_fade`], #5492): a fade under
-/// way when it turns keeps its fraction, only its rate changes, and its next step logs the new
+/// A faded change is lengthened ([`SkyState::stretch_fade`], #5492) on that condition and only
+/// while the archetype march draws the clouds (`cloud_archetypes::CloudMarch::Archetype`, last
+/// frame's as `CloudVolumeShown` is: Physical lighting with its bake, the aerial LUT and some
+/// cover): the decision named the archetype clouds, and the refined march (no material pack, so
+/// Physical lighting held off, which is most players) keeps the original's lengths [design,
+/// 2026-12-13: played under the refined march the stretched fade collapsed the frame rate; its
+/// cost peaks with a broken sky in the fade's middle, which the stretch held four times longer,
+/// and at a frame rate that low the light volume's sweeps, counted in frames, outlasted the sun's
+/// 3 degrees and its sets were dropped to the legacy light, costlier still]. A fade under way when
+/// the stretch turns keeps its fraction, only its rate changes, and its next step logs the new
 /// length. Run wherever the sky runs (main.rs: before the game's clock is read under `--play`,
 /// before `update_sky` otherwise), so the time-lapse of `--explore` stretches as play does.
-pub fn fade_cadence(mut sky: ResMut<SkyState>, graphics: Option<Res<crate::graphics::Graphics>>, shown: Option<Res<crate::volumetric_clouds::CloudVolumeShown>>) {
+pub fn fade_cadence(
+    mut sky: ResMut<SkyState>,
+    graphics: Option<Res<crate::graphics::Graphics>>,
+    shown: Option<Res<crate::volumetric_clouds::CloudVolumeShown>>,
+    march: Option<Res<crate::cloud_archetypes::CloudMarch>>,
+) {
     let smooth = graphics.is_some_and(|g| g.volumetric_clouds) && shown.is_some_and(|v| v.0);
     if sky.smooth_fade != smooth {
         sky.smooth_fade = smooth;
     }
-    if sky.stretch_fade != smooth {
-        sky.stretch_fade = smooth;
+    let stretch = smooth && march.is_some_and(|m| m.archetype());
+    if sky.stretch_fade != stretch {
+        sky.stretch_fade = stretch;
     }
 }
 
@@ -4971,6 +4985,7 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(Graphics { volumetric_clouds: true, ..Graphics::preset(Preset::Vanilla) })
             .insert_resource(CloudVolumeShown(false))
+            .insert_resource(crate::cloud_archetypes::CloudMarch::Archetype)
             .insert_resource(fading_sky())
             .add_systems(Update, fade_cadence);
         let flags = |app: &App| {
@@ -4985,6 +5000,15 @@ mod tests {
         app.world_mut().resource_mut::<Graphics>().volumetric_clouds = false;
         app.update();
         assert_eq!(flags(&app), (false, false), "the row off, last frame's volume still shown");
+        // Drawn by the refined march (no material pack: Physical lighting held off): the cadence
+        // follows the volume, the fade keeps the original's length.
+        app.world_mut().resource_mut::<Graphics>().volumetric_clouds = true;
+        *app.world_mut().resource_mut::<crate::cloud_archetypes::CloudMarch>() = crate::cloud_archetypes::CloudMarch::Refined;
+        app.update();
+        assert_eq!(flags(&app), (true, false), "the refined march: smooth, not stretched");
+        app.world_mut().remove_resource::<crate::cloud_archetypes::CloudMarch>();
+        app.update();
+        assert_eq!(flags(&app), (true, false), "no archetype clouds at all (not Physical lighting): not stretched");
     }
 
     #[test]
@@ -5081,24 +5105,21 @@ mod tests {
             // As `show_volume` and the rest of the volume leave it at the frame's end.
             .add_systems(PostUpdate, |g: Res<Graphics>, mut shown: ResMut<CloudVolumeShown>| shown.0 = g.volumetric_clouds);
         let fade = |app: &App| app.world().resource::<SkyState>().fade;
-        // Drawn, the fade is also stretched to 0.25 + 0.75 game hours (#5492); not drawn, the
-        // weather's own 0.25.
         app.update();
-        assert!((fade(&app) - 0.002 / 1.0).abs() < 5e-5, "on and drawn: every reading, at the stretched rate");
+        assert!((fade(&app) - 0.002 / 0.25).abs() < 5e-5, "on and drawn: every reading");
         app.world_mut().resource_mut::<Graphics>().volumetric_clouds = false;
         app.world_mut().resource_mut::<Clock>().0 = 12.004;
         assert!(app.world().resource::<CloudVolumeShown>().0, "last frame's");
         app.update();
-        assert!((fade(&app) - 0.002 / 1.0).abs() < 5e-5, "off: {}", fade(&app));
+        assert!((fade(&app) - 0.002 / 0.25).abs() < 5e-5, "off: {}", fade(&app));
         app.world_mut().resource_mut::<Clock>().0 = 12.009;
         app.update();
-        let stepped = 0.002 / 1.0 + 0.007 / 0.25;
-        assert!((fade(&app) - stepped).abs() < 5e-5, "the step gives the rest, at the weather's own rate: {}", fade(&app));
+        assert!((fade(&app) - 0.009 / 0.25).abs() < 5e-5, "the step gives the rest");
         // On again and not drawn yet: the steps alone.
         app.world_mut().resource_mut::<Graphics>().volumetric_clouds = true;
         app.world_mut().resource_mut::<Clock>().0 = 12.011;
         app.update();
-        assert!((fade(&app) - stepped).abs() < 5e-5);
+        assert!((fade(&app) - 0.009 / 0.25).abs() < 5e-5);
         // The game's chain asks before it reads the clock.
         assert!(include_str!("main.rs").contains("sky::sync_weather_visuals, sky::fade_cadence, sky_follows_game)"));
     }
