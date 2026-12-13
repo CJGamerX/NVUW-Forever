@@ -5182,6 +5182,50 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
       stretched all stays as before: ripples from the fade's start, the lightning at its own share,
       IsRaining and IsSnowing at the fade's end (the original's). The weather fading out keeps its own
       shares (its rain and lightning to their end-fade-out bytes; IsRaining false from the fade's start).
+    - *The clouds' path through a stretched fade* [design, #5492: from stills of the 120 s
+      fair-to-rain fade, 13 Dec 2026, a frame every 8 s: by 16-32 s a pale milky haze over the whole
+      sky, mostly overcast by about 50 s, fully grey by 60 s, and the second minute changed almost
+      nothing, though the fade's own fraction read 0.20 at 24 s and 0.49 at 60 s]. Why the linear
+      path front-loads the picture: the overcast and storm deck is a thin medium over the whole sky
+      whose density is its share of the archetype weights times the deck's own
+      (cloud_archetype_march.wesl `arch_sample_density`), and the deck is optically thick, so its
+      opacity `1 - e^(-tau share)` is nearly whole by a share of 0.1 to 0.2; the weights blend by
+      smoothstep(fade) and a rainy weather's weights are 70 % storm or more at any amount (LAB
+      `rainstorm`), so the deck's share is 0.09 a fifth into the fade and 0.3 at 40 %: that is the milky
+      veil, the term that dominates. Behind it the fair and broken layers' map is cut at
+      `1 - min(amount k_loss, 0.5 + 0.5 amount)` (`shape_params`, `k_loss` 1.18 to 1.62 as the weights
+      turn broken), so their area grows 1.2 to 1.6 times faster than the amount (0.33 to 0.50 of the map
+      in the first fifth) with the vapour fringe and the thin ramp (the window, 0.3 of the map's range)
+      growing everywhere, until the cut's cap at an amount of about 0.45. So the cloud terms now take
+      a shaped path while the volume is drawn (`cloud_fade_shares`, CPU side, no shader change): the
+      cloudier weather (the larger deck share at an amount of 0.5, from the two classifications, so
+      the choice never changes in a fade) takes `c^1.5` of the amount and the exponential ease
+      `(e^(6c) - 1) / (e^6 - 1)` of the weights (deck, storm, lift, underlight, deck fog with them) at
+      its share `c` of the fade: `c` = fade when it fades in (gathering), 1 - fade when it fades out
+      (clearing: the same curve mirrored, so the deck opens early and the clouds thin after). A fade
+      turned round gives the same shares (continuous); two weathers alike in deck share stay linear.
+      The amount's target and the high layer take the shaped amount share
+      (`shaped_contributors`); while on the shaped path the eases may move 0.15 a second (the lift 900
+      units), as the ease's end asks up to 0.056 a second over 91 s. The sky colours, fog and light keep
+      the fade's own fraction. From a model of the rules (perceived cover `1 - (1 - amount (1 -
+      deck)) e^(-tau deck)`, tau 8 to 30, not measured), the share of the visible change done at 16,
+      32, 48, 64 and 96 s of the 120 s fade goes from 0.33-0.71, 0.73-0.99, 0.94-1.0, 1.0, 1.0
+      (linear) to 0.06-0.10, 0.16-0.28, 0.31-0.57, 0.53-0.86, 1.0 when gathering, and when clearing
+      from 0, 0, 0, 0-0.03, 0.07-0.45 (the deck held opaque to the end) to 0, 0-0.06, 0.05-0.35,
+      0.28-0.59, 0.82-0.90. Against the light's linear change: gathering, the clouds trail it by at
+      most 0.04-0.11 of the fade and lead it by 0.21-0.35 at the end (the deck closes before the light
+      has finished dimming; linear led by 0.54-0.74); clearing, they trail it by 0.21-0.35 (linear
+      0.54-0.74), more than a quarter for a thick deck: the light brightens ahead of the deck opening.
+      Shaping the light too (one curve for everything that follows the fade while the volume is
+      drawn) would close that, but some sixty readers take the fade's fraction for colours, fog, light,
+      wind and effects, so it is proposed, not built: the light's fraction through the clearing's
+      deck curve when clearing [proposal]. LAB
+      `fadecurve` (`NVF_CLOUD_LAB`, developer builds): 0 the linear path as before, 1 the shaped path
+      (the default, also in builds without the aids), values between a blend. Not shaped: the refined
+      march (its amount and tint shares keep the live weights) and the fallbacks used before the
+      atmosphere has run. Tests `the_fade_curve_is_monotone_and_ends_at_0_and_1`,
+      `the_fade_curve_needs_the_volume`, `reversing_a_shaped_fade_is_continuous`,
+      `a_shaped_fade_ends_at_the_target`.
     - *Script-visible timing the stretch changes*: GetCurrentWeatherPercent (the fade), IsPleasant and
       IsCloudy (the fade times the class), IsRaining and IsSnowing (the rain's moment, above), and the
       Code Mods' weather values that read the fade (codemod_weather.rs `transition`, codemod_anim.rs):
