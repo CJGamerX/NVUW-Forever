@@ -3389,6 +3389,13 @@ impl CloudAtmosphereState {
         self.last_instant = Some(inp.instant_changes);
     }
 
+    /// The last [`Self::step`] snapped to its targets (ForceWeather, an interior exit, a wait or
+    /// a fast travel, a load): the ground shadow map snaps with it (cloud_shadows.rs
+    /// `ground_compose_due`, #5492).
+    pub(crate) fn snapped(&self) -> bool {
+        self.snapped
+    }
+
     /// LAB `high`: ease [`Self::upper`] toward `target` (`None`: no cover composed, it holds) over
     /// `dt_secs` as the amount eases, snapping when the last [`Self::step`] snapped or none is held
     /// yet. An incoming weather's cover is composed some frames into its fade, and the presence of

@@ -838,21 +838,26 @@ pub(crate) enum GroundCompose {
     /// than [`GROUND_RECOMPOSE_SECS`] ago.
     Wait,
     /// Compose now on this thread: no map yet (the first, so the shadows are there with the
-    /// clouds, as before).
+    /// clouds, as before), or the clouds snapped to another key (a ForceWeather, an interior
+    /// exit, a wait or a load), so the shadows snap with them.
     Now,
     /// Start a composition on the compute pool; the map keeps its old key until it lands.
     Start,
 }
 
 /// Whether the ground map is to be composed for `want`: at once when it holds none (`last`
-/// `None`), else on the compute pool when its key differs, none is in flight and the last
+/// `None`) or when the clouds `snapped` this frame (`CloudAtmosphereState::snapped`) to a key it
+/// does not hold, else on the compute pool when its key differs, none is in flight and the last
 /// started at least [`GROUND_RECOMPOSE_SECS`] ago (`since_start` real seconds) [design, #5492:
 /// the 512x512 composition, estimated at a tenth to a quarter of a second of the main thread with
 /// the shipped lab's terms, ran synchronously at each 1/64 step of a weight or of the cover, about
-/// 180 times over a 120 s fade, and the frame rate collapsed through the fade].
-pub(crate) fn ground_compose_due(last: Option<GroundMapKey>, want: GroundMapKey, in_flight: bool, since_start: f64) -> GroundCompose {
+/// 180 times over a 120 s fade, and the frame rate collapsed through the fade. A snap is one
+/// composition, as main made it at every change: composed off the thread, the old map showed at
+/// full strength under the new clouds until it landed].
+pub(crate) fn ground_compose_due(last: Option<GroundMapKey>, want: GroundMapKey, in_flight: bool, since_start: f64, snapped: bool) -> GroundCompose {
     match last {
         None => GroundCompose::Now,
+        Some(k) if snapped && k != want => GroundCompose::Now,
         Some(k) if k == want || in_flight || since_start < GROUND_RECOMPOSE_SECS => GroundCompose::Wait,
         Some(_) => GroundCompose::Start,
     }
@@ -881,10 +886,15 @@ impl GroundSchedule {
     }
 
     /// What to do for `want` at real time `now` (seconds): [`GroundCompose::Now`] (the map holds
-    /// `want` once composed) and [`GroundCompose::Start`] (in flight) are noted as begun.
-    pub(crate) fn next(&mut self, want: GroundMapKey, now: f64) -> GroundCompose {
+    /// `want` once composed) and [`GroundCompose::Start`] (in flight) are noted as begun. When the
+    /// clouds `snapped`, a composition in flight is for a key gone by: it is forgotten (the caller
+    /// drops its job), and the map is composed at once if it does not hold `want`.
+    pub(crate) fn next(&mut self, want: GroundMapKey, now: f64, snapped: bool) -> GroundCompose {
+        if snapped {
+            self.in_flight = None;
+        }
         let since_start = self.started_at.map_or(f64::INFINITY, |t| now - t);
-        let due = ground_compose_due(self.last_key, want, self.in_flight.is_some(), since_start);
+        let due = ground_compose_due(self.last_key, want, self.in_flight.is_some(), since_start, snapped);
         match due {
             GroundCompose::Wait => {}
             GroundCompose::Now => (self.last_key, self.started_at) = (Some(want), Some(now)),
@@ -1056,7 +1066,14 @@ pub(crate) fn override_archetype_cloud_shadows(
         }
         cache.schedule.landed();
     }
-    match cache.schedule.next(key, real.elapsed_secs_f64()) {
+    // The clouds snapped this frame (ForceWeather, an interior exit, a wait, a load: the
+    // atmosphere's `step`): the shadows snap with them, at once, and a composition in flight for
+    // the old terms is dropped (#5492).
+    let snapped = atmo.as_deref().is_some_and(|s| s.initialized && s.snapped());
+    if snapped {
+        cache.job = None;
+    }
+    match cache.schedule.next(key, real.elapsed_secs_f64(), snapped) {
         GroundCompose::Wait => {}
         GroundCompose::Now => {
             let bytes = archetypes.compose_shadow_map_lab(weights, mean_cover, &ground_lab);
@@ -3147,7 +3164,7 @@ mod tests {
                 landing = None;
                 schedule.landed();
             }
-            match schedule.next(key_at((t / 120.0).min(1.0) as f32), t) {
+            match schedule.next(key_at((t / 120.0).min(1.0) as f32), t, false) {
                 GroundCompose::Wait => {}
                 GroundCompose::Now => now_n += 1,
                 GroundCompose::Start => (starts, landing) = (starts + 1, Some(t)),
@@ -3185,6 +3202,31 @@ mod tests {
         }
         let steady = key_at(0.0);
         assert_eq!(ground_schedule(|_| steady, 0.2), (1, 0, Some(steady)), "a steady sky: the first map only");
+    }
+
+    /// #5492: after a snap of the clouds (ForceWeather, an interior exit, a wait, a load) the ground
+    /// map is composed at once for the new key, not left showing the old map until a job lands; a
+    /// job in flight for the old terms is forgotten, so it cannot land over the new map. A snap to
+    /// the key the map holds composes nothing.
+    #[test]
+    fn the_ground_schedule_composes_at_once_after_a_snap() {
+        let key = |n: i32| -> GroundMapKey { ([n, 0, 0, 0], n, [0; 11]) };
+        let mut s = GroundSchedule::default();
+        assert_eq!(s.next(key(1), 0.0, false), GroundCompose::Now, "the first map");
+        assert_eq!(s.next(key(2), 1.0, false), GroundCompose::Start, "a fade's step: off the thread");
+        assert_eq!(s.next(key(3), 1.1, false), GroundCompose::Wait, "one in flight, no snap: wait");
+        assert_eq!(s.next(key(3), 1.1, true), GroundCompose::Now, "snapped to another key: at once, in flight or not");
+        assert_eq!(s.held(), Some(key(3)));
+        s.landed();
+        assert_eq!(s.held(), Some(key(3)), "the old job forgotten: its landing changes nothing");
+        assert_eq!(s.next(key(3), 1.2, false), GroundCompose::Wait);
+        assert_eq!(s.next(key(3), 2.0, true), GroundCompose::Wait, "snapped to the key held: nothing to compose");
+        assert_eq!(s.next(key(4), 2.0, false), GroundCompose::Start);
+        assert_eq!(s.next(key(3), 2.1, true), GroundCompose::Wait, "snapped back to the key held");
+        s.landed();
+        assert_eq!(s.held(), Some(key(3)), "the job for 4 was forgotten at the snap");
+        assert_eq!(ground_compose_due(Some(key(1)), key(2), true, 0.0, true), GroundCompose::Now);
+        assert_eq!(ground_compose_due(Some(key(1)), key(2), true, 0.0, false), GroundCompose::Wait);
     }
 
     /// #6078: when the archetype march stops drawing, only an output of the override's still in the
