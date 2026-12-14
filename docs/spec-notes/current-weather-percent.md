@@ -71,6 +71,34 @@ classification together. A fraction-only host report cannot inherit an old
 classification. No measurement is added to saves. Pending weather requests retain their
 existing `GetIsCurrentWeather` precedence but do not masquerade as a measured sky.
 
+## Under a stretched fade (#5492)
+
+[design, #5492] What these readers report is the sky's own fade, so where NVForever
+lengthens a fade they follow the longer one. With the Volumetric clouds row on and the
+archetype march able to draw (Physical lighting; sky.rs `fade_cadence`,
+`SkyState::stretch_fade`), a fade to a weather of the climate or of SetWeather takes 90
+real seconds more than its WTHR record asks (docs/design/graphics-enhanced.md, "The
+length of a weather fade with the volume drawn"); a script's
+`SetWeatherTransitionTimeOverride` is taken as asked and is not lengthened. Then:
+
+- `GetCurrentWeatherPercent` is that fade's fraction, so it climbs over the lengthened
+  time (about 120 s for a Trans Delta 255 weather at TimeScale 30, against 30 s).
+- `IsPleasant` and `IsCloudy` are the fraction times the destination class, as above,
+  over the same lengthened time.
+- `IsRaining` and `IsSnowing`'s "settled" turn true at the incoming weather's
+  precipitation "begin fade in" share of the fade, where its rain or snow starts to fall
+  (`SkyState::precipitation_begun`, passed as `settled` by main.rs
+  `report_script_weather`), not at the fade's end; once true they stay true to the end.
+  `IsRaining` also stays true while the outgoing weather's rain still falls, to its
+  "end fade out" share.
+- The Code Mods' weather values that read the fade (codemod_weather.rs `transition`,
+  codemod_anim.rs) follow the same fraction.
+
+So under the stretch a script sees these values depend on a graphics row. With the row
+off, as in every preset, or without the archetype march (no Physical lighting), the fade
+keeps its record's length and every reader reports exactly as described above. None of
+this is a claim about the original's timing.
+
 ## Authored controls and qualification
 
 The seven original percent controls are retained byte-for-byte as a prefix.
