@@ -3142,7 +3142,7 @@ const FADE_FOLLOW_LIFT_MAX_RATE: f32 = 900.0;
 /// weights (whose target moves with the amount and the fade together, at up to 0.03 a second) by
 /// 0.03, the lift by 255 units and the high layer by 0.003; at 9 s they trailed by 0.05, 0.23,
 /// 1,950 units and 0.026, the light dimming well before the clouds had gathered
-/// (`the_cloud_terms_move_with_a_stretched_fade`) [design, #5492]. The rate limits
+/// (`the_cloud_terms_follow_a_fade_as_long_as_a_stretched_one`) [design, #5492]. The rate limits
 /// ([`WEATHER_SLEW_MAX_RATE`], [`LIFT_SLEW_MAX_RATE`]) stay: above the stretched fade's steepest
 /// rates, they hold back a step (a cover composed late) and a script's override fade of less than
 /// about a minute, which the clouds then trail.
@@ -6824,7 +6824,9 @@ mod tests {
         );
     }
 
-    /// #5492: under a stretched fade (105 s, the volume drawn) the eased terms move with the fade:
+    /// #5492: through a fade as long as a stretched one (105 s), on the plain path (curve 0, the
+    /// fade's own fraction; the shaped path a stretch brings is `a_shaped_fade_ends_at_the_target`'s
+    /// and `reversing_a_shaped_fade_is_continuous`'s), the eased terms move with the fade:
     /// the amount, the weights, the lift and the high layer stay within a second or so of the
     /// fade's own blend all the way (never ahead of it), are within that at the fade's end, and
     /// settle on the new weather a few seconds after; not on a clock of their own. The amount's
@@ -6833,7 +6835,7 @@ mod tests {
     /// outgoing one held, `settling`), the composed mean recomposed only at each 1/64 of the
     /// fade; the target is the per-frame blend all the same, and the amount rises without pulses.
     #[test]
-    fn the_cloud_terms_move_with_a_stretched_fade() {
+    fn the_cloud_terms_follow_a_fade_as_long_as_a_stretched_one() {
         use crate::cloud_shadows::{CloudCoverOutput, WeatherCover};
         use fnv_world::sky::Weather;
         const FADE_SECS: f32 = 105.0;

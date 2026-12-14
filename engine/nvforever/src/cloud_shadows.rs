@@ -3178,11 +3178,13 @@ mod tests {
         (now_n, starts, schedule.held())
     }
 
-    /// #5492: through a 120 s fair-to-rain fade the ground map is composed on the main thread once
+    /// #5492: the ground map's schedule alone ([`GroundSchedule`], [`ground_compose_due`]; the
+    /// system's job and image are not driven here): through the keys of a 120 s fair-to-rain fade
+    /// on the shaped path the ground map is composed on the main thread once
     /// (the first map) and otherwise on the compute pool, at most four times a second, and it ends
     /// on the fade's last key; a steady sky composes it once.
     #[test]
-    fn a_fade_composes_the_ground_map_off_the_main_thread_and_at_most_four_times_a_second() {
+    fn the_ground_schedule_composes_off_the_main_thread_and_at_most_four_times_a_second() {
         use crate::cloud_archetypes::{cloud_fade_shares, lab_archetype_weights};
         let q = |v: f32| (v * 64.0).round() as i32;
         let key_at = |fade: f32| -> GroundMapKey {

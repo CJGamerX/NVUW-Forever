@@ -5136,7 +5136,7 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     0.008 in the amount (with the incoming cover's first 1.5 s held), 0.03 in the weights, 255 units in
     the lift and 0.003 in the high layer, and the amount rises by the fade's own step every frame; at the
     9 s of before they trailed by 0.05, 0.23, 1,950 units and 0.026, and the light dimmed before the
-    clouds had gathered (test `the_cloud_terms_move_with_a_stretched_fade`) [design, #5492]. Other
+    clouds had gathered (test `the_cloud_terms_follow_a_fade_as_long_as_a_stretched_one`) [design, #5492]. Other
     changes of the targets (a cover composed late, a lab key) ease at 9 s. Both are held to at most 0.045
     a second for the weights and amount and 220 units a second for the lift, so a step never shows and a
     script's override fade under about a minute is trailed. They snap at once at the start, on
@@ -5341,7 +5341,7 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     relief per texel) ran on the main thread at each 1/64 step, about 180 times over the fade, and is
     estimated at a tenth to a quarter of a second each, not measured]. The map's steps are the 1/64
     ones as before, at most 0.25 s plus a composition's time behind the clouds (test
-    `a_fade_composes_the_ground_map_off_the_main_thread_and_at_most_four_times_a_second`).
+    `the_ground_schedule_composes_off_the_main_thread_and_at_most_four_times_a_second`).
     Every consumer follows the march that draws, one decision (`CloudMarch`):
 
     | Drawn by | Light volume | Surfaces (sun_visibility, `Auto`) | Light in the air (medium_air_grid) | Shadow field, sky IBL, water mirror |
