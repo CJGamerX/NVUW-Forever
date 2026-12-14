@@ -3163,7 +3163,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if play.is_some() {
         // The overrides are synced before the clock is read, so a fade's first step (sky.rs
         // `advance_fade`) has a SetWeatherTransitionTimeOverride of the same frame (#5492).
-        app.add_systems(Update, (script_weather, worldspace::script_sky, sky::sync_weather_fog, sky::sync_weather_visuals, sky::fade_cadence, sky_follows_game).chain().before(codemod_weather::sync_and_fold).before(sky::update_sky));
+        // `fade_cadence` first: a script's fade takes the stretch with this frame's Volumetric
+        // clouds row (the row switched off in the frame of a SetWeather left a stale stretch
+        // decided, then dropped, and its rain's moment latched).
+        app.add_systems(Update, (sky::fade_cadence, script_weather, worldspace::script_sky, sky::sync_weather_fog, sky::sync_weather_visuals, sky_follows_game).chain().before(codemod_weather::sync_and_fold).before(sky::update_sky));
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         if let Some(target) = &args.preview_weather {
             weather_preview::install(&mut app, target);

@@ -3853,7 +3853,8 @@ pub(crate) fn apply_cell_fog_scaled(
 /// not turn it, since the stretch's curve moves that amount (a fade from or to a weather of
 /// almost no cover had the marches and the rate take turns). The row switched off ends a stretch
 /// in a fade, which keeps its fraction, only its rate changing, its next step logging the new
-/// length. Run wherever the sky runs (main.rs: before the game's clock is read under `--play`,
+/// length. Run wherever the sky runs (main.rs: before a script's weather and the game's clock are
+/// read under `--play`, so a fade started in the frame the row turns takes this frame's row,
 /// before `update_sky` otherwise), so the time-lapse of `--explore` stretches as play does.
 pub fn fade_cadence(
     mut sky: ResMut<SkyState>,
