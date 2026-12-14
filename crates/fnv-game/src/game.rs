@@ -2272,6 +2272,9 @@ pub struct Game<'a> {
     /// quests, so this player talks only to trade, to play and to change chips at a casino's
     /// cashier ([`Game::guest_lines`]) and no script starts a conversation with it.
     pub coop_guest: bool,
+    pub coop_no_friendly_fire: bool,
+    /// The host's roster, for hit presentation on a guest.
+    pub coop_hit_companions: std::collections::BTreeSet<FormId>,
     /// The host's "Extra co-op games" row is on for this game (`nvf_play::extra_games`),
     /// written by nvf-play each frame: the arm-wrestling table exists only while it is
     /// (`crate::armwrestle_table`). Not saved.
@@ -3924,6 +3927,8 @@ impl<'a> Game<'a> {
             coop: Vec::new(),
             coop_actors: BTreeMap::new(),
             coop_guest: false,
+            coop_no_friendly_fire: false,
+            coop_hit_companions: Default::default(),
             extra_games: false,
             arm_opponent: std::sync::OnceLock::new(),
             party: Default::default(),

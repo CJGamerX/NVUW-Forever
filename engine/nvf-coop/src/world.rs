@@ -499,6 +499,7 @@ mod tests {
         assert_eq!(check_effects(&[Effect::Sync { serial: 1, done: true }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::Games { extra: true }]), Verdict::Drop(Reason::HostOnly), "a guest cannot switch the party's extra games on");
         assert_eq!(check_effects(&[Effect::Rules { friendly_fire: true }]), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_effects(&[Effect::HitCompanion { actor: 0, last: true }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::Lobby { rows: vec![("friendly-fire".into(), "1".into())] }]), Verdict::Drop(Reason::HostOnly), "a guest cannot set the party's lobby settings");
         assert_eq!(check_effects(&[Effect::Summon { interior: 1, world: 0, pos: [0.0; 3], yaw: 0.0 }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[]), refused(why::EFFECTS_ONE));
