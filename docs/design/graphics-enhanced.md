@@ -5225,7 +5225,11 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     (which returns early and leaves the fade running, as before, in a fade not stretched), a load, a
     new worldspace's first weather. Each stretched fade's length is logged (a fade never stretched
     logs nothing, as before)
-    at its first step, with the overrides of the same frame synced before the clock is read (main.rs),
+    at its first step, with the overrides of the same frame synced before the clock is read and before a
+    script's weather is taken (main.rs `add_play_sky_chain`: a SetWeatherTransitionTimeOverride of the
+    same script pass as a SetWeather or ForceWeather keeps main's rules for that fade, test
+    `a_scripts_override_and_weather_in_one_pass_keep_mains_rules_in_the_play_chain`; with the row off
+    the order changes nothing, not for a frame, no fade being stretched),
     and again whenever it changes: `weather: the fade takes 1.0000 game hours, 120.0 s at TimeScale 30
     (the weather's own 0.2500, lengthened by 90 real seconds while the archetype clouds are drawn)`,
     `weather: the fade under way, 25 % done, now takes ...`.

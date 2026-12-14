@@ -1101,3 +1101,66 @@ fn on_cell_enter_script_updates_cell_lighting_fog_and_imagespace_live() {
     assert_eq!(fog_range(&a.world().get::<DistanceFog>(cam).unwrap().falloff), (180.0, 3600.0));
     assert_eq!(far(&a), 14000.0);
 }
+
+/// The play loop's own sky chain (main.rs `add_play_sky_chain`) on the fixture's world, its
+/// game and a sky showing OwnedWeatherA at noon, with the Volumetric clouds row on and the
+/// archetype march ready (so a fade is stretched), the clock held (`--still-sky`).
+fn play_sky_chain_app() -> App {
+    use crate::cloud_archetypes::CloudArchetypeReady;
+    use crate::graphics::{Graphics, Preset};
+    use crate::volumetric_clouds::CloudVolumeShown;
+    use clap::Parser;
+    let (world, play, forms, refs) = fixture(WRLD_EXT, None);
+    let (script, sim) = runtime(play, forms, refs);
+    let mut sky = authored_session_sky();
+    sky.weather = fnv_world::sky::weather(world.lo, world.schema, WTHR_A).unwrap();
+    sky.hour = 12.0;
+    let mut args = crate::Args::parse_from(["nvforever"]);
+    args.still_sky = true;
+    let mut a = App::new();
+    a.insert_resource(world)
+        .insert_resource(PlayWorld(play))
+        .insert_resource(script)
+        .insert_resource(sim)
+        .insert_resource(sky)
+        .insert_resource(args)
+        .insert_resource(Graphics { volumetric_clouds: true, ..Graphics::preset(Preset::Vanilla) })
+        .insert_resource(CloudVolumeShown(true))
+        .insert_resource(CloudArchetypeReady(true));
+    crate::add_play_sky_chain(&mut a);
+    a.update();
+    assert!(a.world().resource::<SkyState>().stretch_ready, "the row on and the march ready: a fade would be stretched");
+    a
+}
+
+/// #5492: a script's SetWeatherTransitionTimeOverride and its SetWeather in one script pass,
+/// through the play loop's chain: the override is in the sky before the weather is taken, so the
+/// fade, stretched by the row, keeps main's rules for a fade of a script's length (taken as
+/// asked, `fade_lengthened` false): its rain's moment is not latched at the fade's start though
+/// the weather's precipitation begins at a share of 0. Then, in a stretched fade of the weather's
+/// own length, an override and a ForceWeather to the weather fading in in one pass: the fade goes
+/// on, as main's rule for that ForceWeather (read a frame late, the override let it end the fade).
+#[test]
+fn a_scripts_override_and_weather_in_one_pass_keep_mains_rules_in_the_play_chain() {
+    let mut a = play_sky_chain_app();
+    source(&mut a, "SetWeatherTransitionTimeOverride 10\nSetWeather OwnedWeatherB 1");
+    a.update();
+    {
+        let sky = a.world().resource::<SkyState>();
+        assert_eq!((sky.weather.form_id, sky.prev.as_ref().map(|p| p.form_id)), (WTHR_B, Some(WTHR_A)), "SetWeather fades");
+        assert_eq!(sky.weather_visual_overrides.transition_seconds, Some(10.0), "the override of the same pass is in");
+        assert_eq!(sky.weather.precipitation_fade.0, 0, "a begin share of 0");
+        assert!(sky.stretch_fade && !sky.fade_lengthened(), "stretched by the row, the script's length taken as asked");
+        assert!(!sky.precipitation_begun(), "not latched at the fade's start: main's rule (at its end)");
+    }
+
+    let mut a = play_sky_chain_app();
+    source(&mut a, "SetWeather OwnedWeatherB 1");
+    a.update();
+    assert!(a.world().resource::<SkyState>().fade_lengthened(), "no override: the weather's own length, lengthened");
+    source(&mut a, "SetWeatherTransitionTimeOverride 10\nForceWeather OwnedWeatherB 1");
+    a.update();
+    let sky = a.world().resource::<SkyState>();
+    assert_eq!(sky.weather_visual_overrides.transition_seconds, Some(10.0));
+    assert!(sky.prev.is_some() && !sky.fade_lengthened(), "ForceWeather to the weather fading in, with a script's length: the fade goes on");
+}

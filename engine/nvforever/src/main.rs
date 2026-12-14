@@ -3246,12 +3246,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
     room_beam_census::install(&mut app);
     if play.is_some() {
-        // The overrides are synced before the clock is read, so a fade's first step (sky.rs
-        // `advance_fade`) has a SetWeatherTransitionTimeOverride of the same frame (#5492).
-        // `fade_cadence` first: a script's fade takes the stretch with this frame's Volumetric
-        // clouds row (the row switched off in the frame of a SetWeather left a stale stretch
-        // decided, then dropped, and its rain's moment latched).
-        app.add_systems(Update, (sky::fade_cadence, script_weather, worldspace::script_sky, sky::sync_weather_fog, sky::sync_weather_visuals, sky_follows_game).chain().before(codemod_weather::sync_and_fold).before(sky::update_sky));
+        add_play_sky_chain(&mut app);
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         if let Some(target) = &args.preview_weather {
             weather_preview::install(&mut app, target);
@@ -4076,6 +4071,32 @@ fn keys(
             Err(e) => warn!("screenshot not taken: {e}"),
         }
     }
+}
+
+/// The sky's part of the play loop (`--play`): one chain, before the code mods' weather fold and
+/// `update_sky`, in this order [design, #5492]:
+/// - `fade_cadence` first: a script's fade takes the stretch with this frame's Volumetric clouds
+///   row (the row switched off in the frame of a SetWeather left a stale stretch decided, then
+///   dropped, and its rain's moment latched).
+/// - The scripts' weather overrides next (`sync_weather_fog`, `sync_weather_visuals`), so a
+///   SetWeatherTransitionTimeOverride of the same script pass as a SetWeather or ForceWeather is
+///   in the sky when `script_weather` takes the weather: a fade of a script's length keeps main's
+///   rules (`SkyState::fade_lengthened`), its rain's moment not latched at the fade's start and a
+///   ForceWeather to the weather fading in leaving the fade going; read a frame late, the override
+///   let both happen. The fade's first step (sky.rs `advance_fade`, in `update_sky`) has it too.
+///   Nothing after needs them later: they read only the game's overrides, never the sky's
+///   weather, and a sky `script_sky` makes again carries them (worldspace.rs `carry_sky`).
+/// - Then the scripts' weather and sky, and the game's clock last (`sky_follows_game`).
+///
+/// With the Volumetric clouds row off (every preset), or without the archetype march, this order
+/// changes nothing, not even for a frame: no fade is stretched, so nothing in `script_weather` or
+/// `script_sky` reads an override, and the colours, fog, image-space adapters and transition time
+/// are read by `update_sky` and later, after the whole chain, as before.
+pub(crate) fn add_play_sky_chain(app: &mut App) {
+    app.add_systems(
+        Update,
+        (sky::fade_cadence, sky::sync_weather_fog, sky::sync_weather_visuals, script_weather, worldspace::script_sky, sky_follows_game).chain().before(codemod_weather::sync_and_fold).before(sky::update_sky),
+    );
 }
 
 /// The lab's frame document: where the image is and how it was made.

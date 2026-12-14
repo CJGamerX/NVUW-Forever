@@ -210,8 +210,9 @@ and Luau (`weather`, `vfx`, `audio`) strictly when `api = "0.2"`:
 - **`weather-sky` (`weather.write`):**
   - `set-weather-layer(spec, patch)`, `clear-weather-layer(name)`, `get-weather-state()`,
     `trigger-lightning(pos, intensity, color)`.
-  - Layers fold deterministically onto `SkyState` after `weather_region` +
-    `script_weather -> sky_follows_game -> sync_weather_visuals` and before `update_sky`,
+  - Layers fold deterministically onto `SkyState` after `weather_region` + the play sky chain
+    (main.rs `add_play_sky_chain`: `fade_cadence -> sync_weather_fog -> sync_weather_visuals ->
+    script_weather -> script_sky -> sky_follows_game`) and before `update_sky`,
     `update_clouds`, `FogWriters`, and `reflection_sky` (`rtgi_tint` and
     `rtgi_bounce_multiplier` are folded onto `SkyState::codemod_override` for RTGI
     consumers).
