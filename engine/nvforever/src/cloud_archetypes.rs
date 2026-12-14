@@ -3712,7 +3712,11 @@ fn update_cloud_archetype_uniform(
         .unwrap_or(0.0);
     let lab15 = day_deal_terms(day_t, day_edges.dayvar);
     let (high_terms, high_l20) = high_layer_terms(&day_edges, upper, amount, lab15, cloud_secs);
-    let lab19 = day_edges.uniform_height() + Vec4::new(0.0, high_terms.x, high_terms.y, high_terms.z);
+    // The high layer and the cirrus veil fade out with the clouds over the amounts just above the
+    // march's cut ([`drawn_share`], #5492): the march stops there, and the refined march that
+    // takes over draws neither, so unfaded they went (or came) in one frame. 1 from 0.02 up.
+    let share = drawn_share(amount);
+    let lab19 = day_edges.uniform_height() + Vec4::new(0.0, high_terms.x * share, high_terms.y, high_terms.z);
     // LAB deckfog in lab20.w (0 at the off value).
     let lab20 = high_l20 + Vec4::new(0.0, 0.0, 0.0, day_edges.uniform_deck_fog());
     // LAB high: the day's form (0 with the layer off); underlight in y by the storm weight
@@ -3733,9 +3737,9 @@ fn update_cloud_archetype_uniform(
         light_dir: light_dir.extend(twilight_vis),
         sun_color: sun_rgb.extend(boil_clock),
         sky_upper: sky_upper.extend(1.0),
-        sky_horizon: sky_horizon.extend(cirrus_strength),
+        sky_horizon: sky_horizon.extend(cirrus_strength * share),
         // Faded in over the amounts just above the march's cut ([`drawn_share`], #5492).
-        ground_bounce: ground_bounce.extend(density_mult * day_dens * drawn_share(amount)),
+        ground_bounce: ground_bounce.extend(density_mult * day_dens * share),
         flash: flash_rgb.extend(cloud_lab().overcast),
         flash_pos,
         wind: archetype_wind_at(c.drift, cloud_secs, day_world).extend(cloud_lab().detmip).extend(cloud_lab().sunset),

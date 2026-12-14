@@ -5264,7 +5264,9 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
       picture no longer thins (`shape_params` floors the amount there and the uniform's threshold is
       clamped at 0.98), and at 0.002 the archetype march stops in one frame (`MIN_DRAWN_AMOUNT`); the
       clouds' density (the uniform's `ground_bounce.w`, which the march, cloud_ibl.wesl and the shadow
-      field all scale by) and the published ground shadow's strength are now times `drawn_share`, a
+      field all scale by), the cirrus veil's strength (`sky_horizon.w`), the high layer's amount
+      (`lab19.y`; the refined march that takes over draws neither) and the published ground shadow's
+      strength are now times `drawn_share`, a
       smoothstep from 0 at 0.002 to 1 at 0.02 (`HANDOVER_AMOUNT`), so the cut is invisible [design,
       #5492; this changes the picture only at amounts under 0.02: a weather whose own cover is that
       thin draws fainter clouds than before] (test `the_archetype_clouds_fade_out_before_the_march_stops`).
