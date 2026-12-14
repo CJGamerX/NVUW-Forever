@@ -13,16 +13,16 @@
 //!   host's actors there where the host's AI has them (`Residents::simulated_undrawn`,
 //!   sent on the actor stream as the drawn ones are, `share_npcs`).
 //!
-//! A guest in the host's drawn cells adds nothing. Doors and fast travel move only the
+//! A guest adds only simulation outside the host's drawn cells. Doors and fast travel move only the
 //! one who uses them; a script moving the host's player takes everyone (`leash`).
 
 use super::*;
 use fnv_nav::Space;
 use std::collections::BTreeSet;
 
-/// Exterior cells simulated each way from a guest's cell (5 x 5, the script cells of
-/// `Game::cells_around`).
-const AROUND: i32 = 2;
+/// Exterior cells simulated each way from a guest's cell. Three cells cover the actor
+/// stream's 9000 units even when the guest stands at the edge of its cell.
+const AROUND: i32 = 3;
 /// How often the areas' cost is logged, seconds.
 const LOG_EVERY: f32 = 10.0;
 
@@ -69,14 +69,19 @@ pub(super) fn coop_areas(
                 cells.insert(FormId(c));
             }
             Place::Exterior(w) => {
-                // In the host's drawn cells: simulated there already.
-                if here == s.place && w == world.world && streamer.interior.is_none() && streamer.loaded.contains_key(&centre) {
+                let same_world = here == s.place && w == world.world && streamer.interior.is_none();
+                let grid = (-AROUND..=AROUND).flat_map(|dx| (-AROUND..=AROUND).map(move |dy| (centre.0 + dx, centre.1 + dy)));
+                // The drawn cells are already high process. Keep the rest even when the
+                // guest's centre cell is drawn, since its neighbours may be outside.
+                let around: BTreeSet<_> = grid.filter(|c| !same_world || !streamer.loaded.contains_key(c)).collect();
+                if around.is_empty() {
                     continue;
                 }
-                let around = (-AROUND..=AROUND).flat_map(|dx| (-AROUND..=AROUND).map(move |dy| (centre.0 + dx, centre.1 + dy))).collect();
                 areas.push(fnv_ai::LoadedArea { space: Space::World(w), cells: around });
-                if let Some(c) = game.world.placed.world_grid.get(&FormId(w)).and_then(|g| g.get(&centre)) {
-                    cells.insert(*c);
+                if !same_world || !streamer.loaded.contains_key(&centre) {
+                    if let Some(c) = game.world.placed.world_grid.get(&FormId(w)).and_then(|g| g.get(&centre)) {
+                        cells.insert(*c);
+                    }
                 }
             }
         }
