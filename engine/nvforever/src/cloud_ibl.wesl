@@ -405,6 +405,11 @@ fn arch_deck_gain(w_deck: f32) -> f32 {
     return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);
 }
 
+// A layer of the deck is read while its share of the deck's weight is over ARCH_DECK_LAYER_CUT:
+// cloud_archetype_march.wesl's gate, the same value (a layer a weather change leaves behind is no
+// longer read once it cannot matter; the cover moves by less than the gate when it goes).
+const ARCH_DECK_LAYER_CUT: f32 = 0.005;
+
 // Fast macro cloud density + height fraction matching `cloud_shadow_field.wesl::shadow_macro_sigma`
 // (2D archetype maps + height LUT only — exact at 32x32 cubemap angular resolution).
 fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
@@ -490,11 +495,11 @@ fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
         let uv_d = base_uv + lean_uv;
         let cov_gain = mix(0.76, 1.18, smoothstep(0.08, 0.90, vc_arch.map_xform.w));
         var m = vec3<f32>(0.0);
-        if w.z > 0.0 {
+        if w.z > ARCH_DECK_LAYER_CUT * w_deck {
             let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_d, 2, 2.0).rgb;
             m += (w.z / w_deck) * vec3<f32>(clamp(d.r * cov_gain, 0.0, 1.0), d.g, d.b);
         }
-        if w.w > 0.0 {
+        if w.w > ARCH_DECK_LAYER_CUT * w_deck {
             let a = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_d, 3, 2.0).rgb;
             m += (w.w / w_deck) * vec3<f32>(clamp(a.r * cov_gain, 0.0, 1.0), a.g, a.b);
         }
@@ -644,6 +649,12 @@ fn ibl_trace_clouds(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
                     * mix(0.45, 0.14, smoothstep(0.55, 1.0, sunup));
                 let ground_amb = vc_arch.ground_bounce.rgb * (0.05 * (1.0 - h_norm));
                 let amb_gain = mix(2.2 * pow(0.13, sunup), 1.35, night_w) * vc_arch.lab1.y;
+                // Known limit: cloud_archetype_march.wesl's cells take their sky light times
+                // exp(-ambk tau) (lab5.y, shipped 0.18) and the ground bounce times `ground`
+                // (lab4.z, shipped 1.4) by 0.5..1; this light takes neither (no shade from below,
+                // a fixed 0.60 for the bounce) [code], so the scene's light from cloud bases is
+                // presumably somewhat brighter than the clouds drawn [hypothesis: not measured].
+                // Not matched: that would change the scene's lighting, not yet looked at [design].
                 let cell_lit = direct + (zenith_amb * 1.15 + ring_amb * 0.90 + ground_amb * 0.60) * amb_gain;
                 let ov_sky = mix(vc_arch.sky_horizon.rgb, vc_arch.sky_upper.rgb, 0.45 + 0.30 * h_norm);
                 let ov_occ = mix(0.28, 1.0, exp(-0.44 * tau_sun * 0.72)) * mix(0.42, 1.0, sky_ao);

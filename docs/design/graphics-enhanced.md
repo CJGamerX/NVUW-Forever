@@ -113,7 +113,7 @@ contract identifies which newly visible assets a distance edit must await. That 
 of #1820 remains open; this change does not fully close the issue. Runtime compilation
 timing and the two smoke setups remain unverified until run. State tests use synthetic
 settings and controlled gate samples; smoke scenarios are `settings-resume-pipelines`
-and `settings-resume-unchanged` in `tools/smoke/scenarios.toml`.
+and `settings-resume-unchanged` in `tools/smoke/scenarios/`.
 
 The ambient occlusion runs between the depth prepass and the main pass, which reads it inside the lighting (§3.1.2; its picture placement, `NVF_PLAY_DEBUG_AO=post`, comes after tonemapping, or before FSR or DLSS under them, §3.1).
 Pass order after the main pass: tonemapping → (the ambient occlusion's picture placement) → temporal anti-aliasing, FXAA or
@@ -2838,6 +2838,19 @@ culls, extracts and queues every face view every frame.
       Marked when the cell is drawn (world.rs `spawn_model`); every casting light skips it.
     - A small shape (a bounding sphere up to 128 units) that a light sits in or within 16
       units of is skipped by that light too: a bulb or shade of another name.
+    - A flat shape of any size (thinnest side up to 64 units and a quarter of its longest)
+      that a light hangs edge-on beside, within its thickness and no more than 32 units
+      outside its box, is skipped by that light too (`edge_on_slab`, #6060). The Lucky 38
+      casino's kicker `BasementLightKickerWarm` 0011DA0E (red by its emittance) hangs 28
+      units off the rim of the ceiling ring `NVLucky38CenterpieceRing` (55 units thick,
+      1,380 across), at the ring's height [observed: `fnvtool world refs`, `nif decode`];
+      a ray test from the light to the elevator wall it lights found the ring in the way of
+      all 128 rays (a 16 x 8 grid over the wall), so the wall was black but for the patch
+      where light found a gap in the ring: two identical wall fixtures, one in a red pool
+      and one in the dark (player report, #6060). The game casts no shadows of placed
+      lights, so there nothing shades the wall from it [hypothesis: the original's frame is
+      asked for in `docs/handoff/observer-checks/6060-lucky38-elevator-wall.md`]. A wall or ceiling the light faces (the light
+      outside its thickness) keeps casting.
     - Taken out of the shapes Bevy culled for the maps, after its culling, only on the
       frames a light draws.
     - Test aid `NVF_LIGHT_SHADOW_FIXTURES=1` logs, once a light, the shapes it skips and
@@ -5009,8 +5022,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     [design: tuned by eye, lab t4, w1]), and the result maps to extinction exponentially (`2^(-stops (1 -
     s))`), so a ramp that is even in space is even in optical depth and the outer part of a cloud is
     see-through. The share of that ramp over which a tuft reaches the core's extinction runs from 0.85
-    on small detached pieces to 0.72 at the base and 0.24 at the crown of thick bodies (`edgebot`,
-    `edgetop`); `ARCH_EDGE`, 0.45, is the ramp when those two are off [design: tuned by eye, lab f1 and
+    on small detached pieces to 0.62 at the base and 0.24 at the crown of thick bodies (`edgebot`,
+    `edgetop`; the base 0.72 until 14 Dec 2026, see the depth from below below); `ARCH_EDGE`, 0.45, is the ramp when those two are off [design: tuned by eye, lab f1 and
     f2]. The fair core's mean free path is `1 / 0.00190`, about 530 units. The tops lean downwind by up to 4,200 units
     over the layer and a slow curl field moves the map's lookup sideways with height (bulges and
     overhangs). The overcast and storm deck uses the same volumes with a wider edge where the cover is
@@ -5025,14 +5038,29 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
   - *The light* [design, starting values; the octave form documented: Bauer 2019, slides 28-30, as cited
     in cloud_archetype_march.wesl]: two octaves of direct light, the first by the full optical depth toward
     the light with Draine's phase for 10 um droplets (Jendersie and d'Eon's fit, as the code cites it),
-    the second by 0.24 of the depth with a Henyey-Greenstein lobe of g 0.22 and weight 0.45 [design:
-    tuned by eye, lab w1, w2], a lobe peak capped at 12, a back-scatter floor of 0.55 on dense cloud, and a
+    the second by 0.30 of the depth with a Henyey-Greenstein lobe of g 0.22 and weight 0.385 [design:
+    tuned by eye, lab w1, w2; 0.24 and 0.45 until 14 Dec 2026], a lobe peak capped at 12, a back-scatter floor of 0.55 on dense cloud, and a
     third isotropic octave of weight 0.06 at 0.08 of the depth that keeps thick bellies from going black.
     The depth toward the light is two short local taps (480 and 1,400 units along the light, the second
     without the detail lookup) plus the blurred shadow field read past them [documented: Bauer 2019,
     slides 33-36, as cited]. The sky's light is three lobes the uniform carries: the zenith under what the
     shadow field leaves open above, the horizon's ring under the crowns, a little of the ground's bounce
-    (a fixed warm albedo 0.36, 0.27, 0.19). The sky's share grows from about 24 degrees of sun elevation
+    (a fixed warm albedo 0.36, 0.27, 0.19; on the fair cells its gain `ground` 1.4, 2.0 until 14 Dec
+    2026), the fair cells' three lobes times `exp(-0.18 tau)` of the depth toward the sun (`ambk`,
+    0 until 14 Dec 2026). *Depth from below at half strength* [design: chosen from stills and in
+    game, 14 Dec 2026, cloud_archetypes.rs `CloudLab::shipped`]: `att` 0.30, `w1` 0.385, `ambk`
+    0.18, `ground` 1.4, `edgebot` 0.62 give less sunlight through a cloud's body, a base shaded from
+    the sky and ground light and a tighter base; the clouds' shapes are unchanged. `att` and `w1`
+    also light the overcast and storm deck and the cloud image-based light, `ambk` and `ground` the
+    storm deck's share lit by the cells' model (0.65 of it), `edgebot` the fair and broken cells
+    only. Known limit: the cloud image-based light (cloud_ibl.wesl, the light the clouds give the
+    scene) reads `att` and `w1` but neither `ambk` nor `ground`: its cells' sky light has no
+    `exp(-0.18 tau)` and its ground bounce a fixed 0.60 where the march takes `ground` (1.4) times
+    0.5..1 [code]. The missing shade from below should make the light from cloud bases somewhat
+    brighter than the clouds drawn, the smaller bounce (at most a twentieth of the bounce colour)
+    a little darker [hypothesis: read from the shaders, not measured]; left as it is, since
+    matching it would change the scene's lighting, which nobody has looked at under these values
+    [design]. The sky's share grows from about 24 degrees of sun elevation
     down [design: tuned by eye, lab g2, g4]; the light left under the thickest cloud is 0.22 with a high
     sun, 0.50 low, 0.42 at night, 0.20 in the deck [design: tuned by eye, lab c1, k3, d2, n1]. The light's
     colours come from the sky model (`physical_cloud_light`, the sun's transmittance taken at cloud height
@@ -5343,6 +5371,10 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     | `thinfade`, `thinstart` | 0.6, 0.5 | thin columns let the sky through: a column keeps 0.4 of its extinction at a cloud's outline, all of it from half a coverage window above the threshold; the shadow field, the cloud IBL and the ground shadows take it |
     | `varsize`, `tufts`, `varflat`, `fragments` | 0.7, 0.35, 0.6, 0.5 | each cloud's footprint grows or shrinks by up to 0.35 of the window; about a third of the sky's clouds, by a slow 70,000-unit field, shrink to small tufts while the rest merge (the cover about kept); clouds are flattened toward wide, low forms; small detached pieces stand in a ring outside the outlines (one more map read there) |
     | `varheight` | 1 | the clouds' base is raised by a smooth 70,000-unit field, up to 0.14 of the slab, less under a deck; no cloud is cut (at most 551 units of base change across 5,000 units of ground) |
+    | `fringe` | 1 | the full edge fill: in the outer edge band of fair and broken clouds (below 0.28 of the ramp, full at the cut) the detail's thin wisp sheets are replaced by a read 1.5 levels coarser, wisp and billow half and half about their own means, and the curl displacement is damped to 0.45 there, so the curled wisps ("hooked tufts") and small round beads at cloud edges seen from below give way to torn, uneven, translucent edges; the far-off mean is kept. One more detail read in the band's inner part only; in its outer part (at or under the cut where the billow share is 0: thin, wispy pieces) the fine read is weighed by 0 and skipped, so the coarse read replaces it (cloud_archetype_march.wesl `arch_density_cells`; the counts under Cost below). Chosen from stills and in game, 14 Dec 2026 |
+    | `softshade` | 0 | kept as a lab key; shipped 0: no visible difference in from-below sweeps [observed: stills of 13 Dec 2026, softshade 0 against 0.45]. At 1 the medium-scale sun-ward light tap (1,400 units) reads the clouds at a footprint as wide as its distance instead of a point, so the light inside a cloud turns from lit to shaded over about that distance (cloud_archetype_march.wesl `arch_light_tap_dist`; by the fair and broken share, so a full overcast or storm deck keeps the point tap) |
+    | `overhaze` | 0 | kept as a lab key, not shipped: overhead clouds take the weather's distance fog of only the stretch of their ray in `deckfog`'s low layer (below), faded in from a ray's rise of 0.22 (sine, about 12.7 degrees) to full from 0.55 (about 33.4 degrees), so high fair clouds keep their contrast; rays at or under 0.22 are as without it. It takes the larger of its relief and `deckfog`'s, never both: a deck whose own relief (`deckfog` times the deck's share of the sky) is at least the overhaze's is unchanged, a partial deck's sky above 0.22 takes the overhaze's where that is the larger (medium_trace.wesl `medium_apply_aerial`) |
+    | `highbreak` | 0 | kept as a lab key, not shipped: makes the high layer's cell patches airy, which seen from below were overlapping round discs of one size on a continuous pale haze. At a patch's margin the erosion takes 0.6 of the coarser cells (tufts of mixed sizes that join) over a wider window (0.06..0.94, so a tuft thins out instead of ending at a rim) and the squaring drops toward 0.15. In its interior the fine term moves 0.8 of the way to the overlap of the two fine cell layers (`min`: smaller irregular flakes where both are high, a disc of one layer alone fades), the fill threshold's lower edge rises by 0.08 (sky between the flakes) and the haze under them keeps 0.45 of its density. All of it scales with how well the cells are resolved, so cells too far to resolve (the horizon) are as without it; no extra read (cloud_archetype_march.wesl `arch_high_cell_density_soft`) |
     | `high`, `highscale`, `highwisp` | 1, 1, 0.5 | a thin high layer well above the slab, drawn by the march's own pass: cirrocumulus cells, cirrus fibres or both (the cells round dapples kept at constant 1.10 and 1.05 stretch along the wind under a 600 by 150-unit warp at every form so mixed days never divide large drifted coordinates by a spatially varying stretch [design]; the fibres under a purely along-strand 1,500-unit shear and 1,200-unit per-strand stagger applied after fanning with zero across-strand warp, their three scales 3.75, 5.5 and 4.25 times as long along the wind as across — half the original 7.5, 11 and 8.5, after 5.0, 7.3 and 5.7 still read slightly stretched — and their single-octave 12-cell Worley fine scales un-squared and gated by incommensurate broad scales so no regular comb shows [design]; a day between the two blending them; a day's own form is spread evenly over 0..1, so about one shown day in seven has a form of 0.85 or more, and patches reach the fibre end on other days too by the sky's variation), its amount from the weather's upper cloud layer and cloud amount times the day's cover, its form from the day; capped at 0.35 opacity, no ground shadow; the shipped cirrus veil fades out as it comes in. It drifts on its own (`high_drift`), from half of a 2^23-unit wrap; it reads its noise along turned axes, so no wrap length is whole in all its periods and the pattern moves at a wrap: the first comes after about 60,000 seconds of the cloud clock (some 17 hours of play at real time, sooner after long waits), a known limit |
 
     The lattice's cells are a constant (13). Known limits: the skies for a given save and
@@ -5362,7 +5394,13 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     values (4 each for the edge, body, shapemix and form sets, the tufts' field and the raise; twice
     that between 21:00 and midnight), one more shape-volume read where `shapemix` has a share and one
     more map read in the fragments' ring; each lit sample takes two more density samples (its light
-    taps). Under the overcast and storm deck each deck density sample reads the curl map once more
+    taps). Detail-volume reads per detailed density sample (the primary sample and the near light
+    tap, where the detail is read at all), with `fringe` at 1 as shipped [code]: the cloud body
+    (`raw1` at or over 0.28) 1, as without the key; the band's inner part (`raw1` under 0.28 and
+    over 0, or at or under 0 with a billow share) 2, the fine read and the coarse one; the band's
+    outer part (`raw1` at or under 0 and no billow share, `f_bil` 0) 1, the coarse read alone (2
+    until the fine read, weighed by 0 there, was skipped). With `fringe` between 0 and 1 the whole
+    band takes 2; at 0 every sample takes 1. Under the overcast and storm deck each deck density sample reads the curl map once more
     for its domain warp (below), the light taps too, so a lit step takes 3 more curl reads, 6 in the
     scud's band (its own warp); the light taps must see the same deck as the one drawn, so they
     keep the warp. Empty air ahead of the form's hashes returns early where no shift can reach a cloud. The CPU ground shadow
@@ -5385,6 +5423,18 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     | `deckfog` | 1 | the clouds take the weather's distance fog of only the stretch of their ray in a low layer a twentieth of the fog's range deep, so the deck keeps its contrast overhead and still fades into the fog toward the horizon (medium_trace.wesl `medium_apply_aerial`); weighted by the deck's share of the sky, so a fair sky takes its fog as before, and faded in over the lowest 0.02 of the ray's rise (about 1.1 degrees) so the horizon line seen from high ground shows no step; land, the cloud IBL and the reflections keep their fog |
     | `underlight` | 1 (the rule's gain) | the deck's underside gets the diffuse light that comes through it: the sky's colour times what a thick layer lets through by the column above (held to 0.3..1.6 against a column of 20), plus a tenth of the horizon's colour; the deck's share takes the larger of it and its own light |
 
+    The deck's share of the clouds' extinction is its weight (overcast plus storm) eased to 0
+    over weights 0.005..0.02, the weight itself from 0.02 up (`arch_deck_gain` in the march, the
+    shadow field and the cloud IBL, `deck_gain` for the ground shadow map; #5492) [design]: under
+    0.005 the deck is not traced, and its share was the weight itself down to that cut, so the
+    last 0.005 of an optically thick deck, a pale veil over the whole sky, went in one frame late
+    in a fade from rain to clear. Each of its two layers is read while its share of the deck's
+    weight is over 0.005 (`ARCH_DECK_LAYER_CUT`; the ground map's layers by the same rule,
+    `ground_deck_weights`): the weights are eased and never reach 0, so a layer a weather change
+    leaves behind (the storm's after storm to overcast) would otherwise be read on every deck sample
+    for good; it stops just after a 30 s change ends, the weights following a fade closely (some
+    35 s after it with the 9 s ease alone; test `the_deck_fades_out_at_its_cut`),
+    and the deck's normalised cover moves by less than 0.005 when it goes [design].
     The deck's billows and base undulation (the shape volume read at 0.82 of its frequency, a
     39,960-unit repeat) and its detail carving (19,980) are read through a slow domain warp, the curl
     map over 230,000 units moving both lookups, so the deck's lower edge near the horizon shows no
@@ -6320,6 +6370,77 @@ that turn RTGI on; no player's game reaches it until RTGI gets its row.
   1.15 ms; Goodsprings at noon, 3840 x 2160, FSR Quality 6.73 -> 1.36 ms (GPU wall 12.08 ->
   6.49 ms). The trace was 87-89 % of the cost before, 60-65 % after.
 - **Screenshots**: before and after, posted on #4264.
+
+### 3.28 Thin surface buffer (#6151; no row, a developer aid in slice S1)
+
+[design, #6151] An addition of NVForever's own, not a fact about the original. Extra colour
+targets that the world camera's main opaque pass writes beside the picture, for screen-space
+passes that need what the depth alone cannot give. The first reader is to be a screen-space
+reflection pass (a later slice); none reads the buffer yet. The plan and its milestone 0
+(method (a), extra targets on the opaque pass) are on #6151.
+
+**Slice S1, the plumbing** (`surface_buffer.rs`; vendored `bevy_core_pipeline` and
+`bevy_pbr`, engine/vendor/README.md):
+
+- **One list of targets**: bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS`, today one
+  `Rgb10a2Unorm` target (`nvf_surface_0`, 4 bytes a pixel: 8.3 MB at 1920 x 1080), at fragment
+  location 1. A later slice adds a target there and a member in `FragmentOutput`; the test
+  `the_targets_match_forward_io` holds the two together.
+- **Attached** by the main opaque pass, cleared to 0 ("no data") each frame, on a view with
+  `NvfSurfaceBuffer`: the world camera's view, HDR and perspective, inserted at extraction
+  while the developer aid `NVF_PLAY_DEBUG_SURFACE_BUFFER=1` is set (builds with `dev-aids`,
+  §3.23). Under an upscaler the buffer is the main texture's size and written inside the main
+  pass's rectangle alone.
+- **Single-sample and multisampled views alike** [design]: a played game starts with 4x
+  multisampling whatever the look (`--msaa`'s default, main.rs), so an effect that worked on
+  single-sample views alone would be hidden from most players. Every colour attachment of a pass shares its sample count, so on a view with N
+  samples each target is drawn with N samples and resolved at the end of the opaque pass into a
+  single-sample texture; on a single-sample view the target is that texture. A reader binds
+  `NvfSurfaceBuffer::reader_view` and does not see which case it is in. A view whose sample
+  count a target's format cannot take on the adapter (8x is not guaranteed for every format),
+  or cannot resolve, stays off and says so.
+- **The resolve** is chosen in one place, the target's `NvfSurfaceResolve` in the list. In S1
+  every target uses `Average`, the pass's own attachment resolve (the samples are averaged and
+  then discarded), which is right for a colour and costs no pass of its own. It is wrong for an
+  encoded value: an octahedral normal or packed fields averaged across an edge give a value no
+  surface had. Such a target needs another variant, with its samples stored and a small pass
+  after the opaque pass that keeps one of them (sample 0), added by the slice whose writers
+  encode them.
+- **One key bit**, `MeshPipelineKey::NVF_SURFACE_BUFFER` (35), whatever the number of targets:
+  with it a mesh pipeline gets the targets after the main one and the def
+  `NVF_SURFACE_BUFFER`, under which `FragmentOutput` gains its `nvf_surface_<n>` members. The
+  bit is taken off every draw the transmissive or transparent pass makes (water, refraction,
+  blended shapes, the sky, clouds, distant lights), by the queue's own phase rule, so only the
+  opaque and alpha-tested draws carry it; prepass, shadow and wireframe pipelines never do.
+- **Writers**: none of its own yet. A shader that returns `FragmentOutput` writes zero there (a
+  WGSL `var` is zero-initialised; nvf-shader-tests `surface_buffer` checks what Naga writes on
+  SPIR-V, HLSL and MSL). The first-person shapes' entry point returns its own struct, so their
+  pipelines keep the targets with their writes off (`nvf_surface_buffer_writes_off`): the
+  pixels under the arms and weapon keep what the world wrote there, which the first writing
+  slice has to settle.
+- **Memory** [design: arithmetic; 1 MB = 10^6 bytes; allocations, before any compression a
+  driver does]: an `Rgb10a2Unorm` and an `Rgba8Unorm` target both take 4 bytes a sample. A
+  multisampled target holds N samples a pixel plus its single-sample resolve texture.
+
+  | One 4-byte target (`Rgb10a2Unorm` or `Rgba8Unorm`) | 1920 x 1080 | 3840 x 2160 |
+  |---|---|---|
+  | 1x (the target is what readers bind) | 8.3 MB | 33.2 MB |
+  | 4x: samples + resolve | 33.2 + 8.3 = 41.5 MB | 132.7 + 33.2 = 165.9 MB |
+  | 8x: samples + resolve | 66.4 + 8.3 = 74.6 MB | 265.4 + 33.2 = 298.6 MB |
+
+  S1 has one target. Two (an `Rgb10a2Unorm` and an `Rgba8Unorm`, as the reflection slice
+  plans) double each figure: 82.9 MB at 1080p with 4x, 597.2 MB at 2160p with 8x. The start
+  line gives the figure for the running view.
+- **Off is main**: without the aid (every release build) one start line,
+  `surface buffer: off: no reader`, and nothing else: no system, component, key bit, def, target
+  or texture; every world material composes to the text it had before (nvf-shader-tests
+  `no_def_composes_as_main`). With the aid, one line says on and which case
+  (`on (single-sample; ...` or `on (MSAA 4x with resolve; ...`, with the targets and their
+  memory) or off and why (`off: its formats cannot take 8x multisampling on this adapter`,
+  `off: the view is not HDR`, `off: the view is not perspective`), again when that or the sample
+  count changes, as when multisampling is switched while playing.
+- **Cost**: it sits inside the `main_opaque_pass_3d` span; not measured yet. Smoke:
+  `surface-buffer-off`, `surface-buffer-on-single-sample`, `surface-buffer-on-msaa`.
 
 ## 4. Tried and dropped
 

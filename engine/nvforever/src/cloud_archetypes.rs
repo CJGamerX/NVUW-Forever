@@ -923,7 +923,10 @@ pub struct CloudArchetypeUniform {
     pub lab11: Vec4,
     /// LAB per-cloud range ([`EdgeLab`]): x `varsoft`; yzw unused (0).
     pub lab12: Vec4,
-    /// Unused (0): the slot is kept so the slots after it keep their places.
+    /// LAB x `softshade` ([`EdgeLab::uniform_soft_shade`]), y `fringe`
+    /// ([`EdgeLab::uniform_fringe`]), z `overhaze` ([`EdgeLab::uniform_over_haze`], read by
+    /// medium_trace.wesl), w `highbreak` ([`EdgeLab::uniform_high_break`]). The slot keeps the
+    /// slots after it in their places.
     pub pad13: Vec4,
     /// LAB per-cloud body ([`EdgeLab::uniform_cloud`]): x the depth of the thinning (`vardens`),
     /// y `varcarve`, z `varwarp`, w `varmix`.
@@ -958,8 +961,9 @@ pub struct CloudArchetypeUniform {
 /// `shapemix`, `shapescale`, and the per-cloud keys `varsoft`, `vardens`, `varcarve`, `varwarp`,
 /// `varmix`, the day keys `dayvar`, `daylayout`, `thinfade`, `thinstart`, `varsize`, `tufts`,
 /// `varflat`, `fragments`, and the deck's `relief`, `deckshade`, `storm`, `rainstorm` and
-/// `lidcap`, `varheight`, the high layer's `high`, `highscale` and `highwisp`, `deckfog`,
-/// `underlight`, the gain on [`under_light_rule`]) replace a value; at their off values
+/// `lidcap`, `varheight`, the high layer's `high`, `highscale`, `highwisp` and `highbreak`,
+/// `softshade`, `deckfog`, `underlight` (the gain on [`under_light_rule`]), `fringe` and
+/// `overhaze`) replace a value; at their off values
 /// ([`EdgeLab::OFF`]) the clouds are drawn as without them, at the shipped ones
 /// ([`EdgeLab::SHIPPED`], the defaults) with the look that ships.
 ///
@@ -1159,6 +1163,14 @@ pub struct EdgeLab {
     /// or anisotropic cirrus fibres along the upper wind (1). 0.5 the day's own. Read only with
     /// `high`.
     pub highwisp: f32,
+    /// `softshade`, 0..1: how wide a footprint the medium-scale sun-ward light tap (1,400 units)
+    /// reads the clouds at: 0 a point at the view's level of detail, as before, whose crossing of a
+    /// smooth lobe was taken to draw a crisp lit-to-shaded curve inside a cloud seen from below
+    /// [hypothesis]; 1 a footprint as wide as the tap's distance (cloud_archetype_march.wesl
+    /// `arch_light_tap_dist`), so the light turns over about that distance [design]. 0 off. Kept
+    /// as a lab key; shipped 0: no visible difference in from-below sweeps [observed: stills of
+    /// 13 Dec 2026, softshade 0 against 0.45].
+    pub softshade: f32,
     /// `deckfog`, 0..1: how much less of the weather's distance fog the clouds take. The weather's
     /// fog stands for the low air: at 1 a cloud takes the fog of only the stretch of its ray that
     /// lies in a layer a twentieth of the fog's range deep (that depth over the ray's rise, read on
@@ -1179,6 +1191,31 @@ pub struct EdgeLab {
     /// 1 as designed; the cloud IBL and the ground keep their light (cloud_archetype_march.wesl
     /// `arch_under_light`). 0 off.
     pub underlight: f32,
+    /// `fringe`, 0..1: in the outer edge band of fair and broken clouds (`raw1` below 0.28, full at
+    /// or below 0), replaces the mip-0 wisp channels' thin `|perlin|` zero-crossing sheets with a
+    /// coarser-mip (`+1.5`) 50/50 mix of the detail volume's wisp and billow channels centred on
+    /// their own means and re-centred on `carve.y` at contrast 1.35 (preserving the far-mip mean
+    /// while averaging out both fine sheets and 12-cell Worley beads), and damps curl toward 0.45
+    /// so edges read torn, uneven and translucent without hooks or popcorn beads
+    /// (cloud_archetype_march.wesl `arch_density_cells`). What it is for: the curled wisps
+    /// ("hooked tufts") at cloud edges seen from below. Shipped 1, "full edge fill" (chosen from
+    /// stills and in game, 13-14 Dec 2026: no hooked wisps, no beads) [design]. 0 off.
+    pub fringe: f32,
+    /// `overhaze`, 0..1: overhead aerial-haze relief for high clouds (medium_trace.wesl
+    /// `medium_apply_aerial`, `OVER_HAZE_LO`..`OVER_HAZE_HI`). Reuses `deckfog`'s low-air path
+    /// length (`DECK_FOG_DEPTH`) scaled by `smoothstep(0.22, 0.55, dir.y)` and combined via `max`
+    /// with `deckfog`'s relief, so horizon rays (`dir.y <= 0.22`) are unchanged, and so is a deck
+    /// whose own relief (`deckfog` times the deck's share of the sky) is at least `over_w`; a
+    /// partial deck's rays above 0.22 take the overhaze's relief where it is the larger. 0 off.
+    pub overhaze: f32,
+    /// `highbreak`, 0..1: makes the high layer's cell patches airy, where seen from below they
+    /// were overlapping round discs of one size on a continuous pale haze (a procedural look)
+    /// (cloud_archetype_march.wesl `arch_eval_high`, `arch_high_cell_density_soft`). At a patch's
+    /// margin the tufts come in mixed sizes, join and thin out instead of ending at a rim; in its
+    /// interior the cells become smaller irregular flakes (where both fine layers are high) with
+    /// sky between them (a wider gap, less haze). Cells too far to resolve (the horizon) are
+    /// unchanged; no extra read. 0 off.
+    pub highbreak: f32,
 }
 
 impl EdgeLab {
@@ -1215,8 +1252,12 @@ impl EdgeLab {
         high: 0.0,
         highscale: 1.0,
         highwisp: 0.5,
+        softshade: 0.0,
         deckfog: 0.0,
         underlight: 0.0,
+        fringe: 0.0,
+        overhaze: 0.0,
+        highbreak: 0.0,
     };
 
     /// The look that ships [design: tuned by eye from stills, 13 Dec 2026, with `NVF_CLOUD_LAB`]: the fair and broken skies' edges, per-cloud and
@@ -1253,6 +1294,7 @@ impl EdgeLab {
         lidcap: 1.0,
         deckfog: 1.0,
         underlight: 1.0,
+        fringe: 1.0,
         ..EdgeLab::OFF
     };
 
@@ -1312,6 +1354,29 @@ impl EdgeLab {
     /// no lattice read).
     pub fn uniform_height(&self) -> Vec4 {
         Vec4::new(self.varheight.clamp(0.0, 1.0), 0.0, 0.0, 0.0)
+    }
+
+    /// `pad13.x` of the uniform: `softshade` held to 0..1. 0 at the off value (the light tap a point).
+    pub fn uniform_soft_shade(&self) -> f32 {
+        self.softshade.clamp(0.0, 1.0)
+    }
+
+    /// `pad13.y` of the uniform: `fringe` held to 0..1. 0 at the off value (the outer edge band
+    /// uses the wisp channels and full curl displacement, bit for bit as before).
+    pub fn uniform_fringe(&self) -> f32 {
+        self.fringe.clamp(0.0, 1.0)
+    }
+
+    /// `pad13.z` of the uniform: `overhaze` held to 0..1. 0 at the off value (the clouds' aerial
+    /// perspective is untouched, bit for bit as before).
+    pub fn uniform_over_haze(&self) -> f32 {
+        self.overhaze.clamp(0.0, 1.0)
+    }
+
+    /// `pad13.w` of the uniform: `highbreak` held to 0..1. 0 at the off value (the high layer's
+    /// cells use the old function, bit for bit as before).
+    pub fn uniform_high_break(&self) -> f32 {
+        self.highbreak.clamp(0.0, 1.0)
     }
 
     /// `lab20.w` of the uniform: `deckfog` held to 0..1. 0 at the off value (the clouds' aerial
@@ -1745,6 +1810,37 @@ pub fn deck_relief(l18: Vec4, uv: Vec2) -> f32 {
     0.65 * value2(r, Vec2::new(6.0, 15.0), 5) + 0.35 * value2(r2, Vec2::new(14.0, 33.0), 6)
 }
 
+/// The overcast and storm deck's cut and full weights and its layers' cut (the shaders'
+/// ARCH_DECK_CUT, ARCH_DECK_FULL and ARCH_DECK_LAYER_CUT): under the cut the deck is not traced,
+/// from the full weight up its share is its weight, and a layer is read while its share of the
+/// deck's weight is over the layer cut.
+const DECK_CUT: f32 = 0.005;
+const DECK_FULL: f32 = 0.02;
+const DECK_LAYER_CUT: f32 = 0.005;
+
+/// The deck's share of the clouds' extinction at its weight `w_deck` (cloud_archetype_march.wesl,
+/// cloud_shadow_field.wesl and cloud_ibl.wesl `arch_deck_gain`): the weight eased to 0 over
+/// DECK_CUT..DECK_FULL, the weight itself from DECK_FULL up [design, #5492].
+fn deck_gain(w_deck: f32) -> f32 {
+    w_deck * smoothstep(DECK_CUT, DECK_FULL, w_deck)
+}
+
+/// The overcast and storm layers' weights the CPU ground shadow map takes, by the rule the shaders
+/// take the deck with (cloud_shadow_field.wesl `shadow_macro_sigma`): none at or under DECK_CUT,
+/// the deck's share [`deck_gain`] of its weight above it, and a layer only while its share of the
+/// deck is over DECK_LAYER_CUT. From DECK_FULL up the weights themselves, bit for bit (the scale is
+/// `w_deck / w_deck`, exactly 1), so a steady deck's ground shade is as before; under it the ground
+/// loses the deck as the sky does instead of keeping it down to a weight of 1e-4.
+fn ground_deck_weights(weights: [f32; 4]) -> [f32; 2] {
+    let w_deck = (weights[2] + weights[3]).clamp(0.0, 1.0);
+    if w_deck <= DECK_CUT {
+        return [0.0; 2];
+    }
+    let scale = deck_gain(w_deck) / w_deck;
+    let layer = |w: f32| if w > DECK_LAYER_CUT * w_deck { w * scale } else { 0.0 };
+    [layer(weights[2]), layer(weights[3])]
+}
+
 /// LAB deck terms at the relief `rel` and the cloud amount `amount` (cloud_archetype_march.wesl
 /// `arch_deck_terms`): how far the deck's profile is read higher (world units), its top's factor,
 /// its cover's factor. 0, 1 and 1 with `relief` and `lidcap` at 0.
@@ -1981,6 +2077,9 @@ pub fn cloud_body_terms(l11: Vec4, l14: Vec4, cw: [f32; 3], cmix: f32) -> [f32; 
 /// `rescale` `lab5.z`, `cv` the cloud's own values, `cw` its second set (density, carve, warp),
 /// `dens` the global density the floor of `vardens` is set for. The result includes the cloud's
 /// density multiplier (`vardens`). The CPU mirror of the shader's arithmetic, for the tests.
+/// `fringe` (`pad13.y`) is left out: the mirror takes `detail` as the one fine read the shader
+/// takes with `fringe` at 0, so at the shipped `fringe` 1 it is not the edge band's arithmetic
+/// (test `fringe_replaces_outer_wisps_without_moving_body_or_mean` covers that band).
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn cell_extinction_share(
@@ -2033,20 +2132,32 @@ pub fn cell_extinction_share(
 
 impl CloudLab {
     /// The values the clouds are drawn with when no lab is set (a release build always).
+    ///
+    /// Depth from below at half strength [design: chosen from stills and in game, 14 Dec 2026, run
+    /// as `att=0.30,w1=0.385,ambk=0.18,ground=1.4,edgebot=0.62` on the shipped look; the values
+    /// before in brackets]: less sunlight through a cloud's body (the second octave of direct light
+    /// attenuated by 0.30 of the depth toward the sun [0.24] and weighted 0.385 [0.45]); the base
+    /// shaded from the sky and ground light (the fair cells' sky and ground light times
+    /// `exp(-0.18 tau)` of that depth [0, none], the ground's bounce gain 1.4 [2.0]); a tighter
+    /// base (the edge ramp at the base of thick bodies 0.62 of the profile [0.72], so the density
+    /// reaches the core over a shorter stretch). The clouds' shapes (outlines, heaps, heights) are
+    /// unchanged. `att` and `w1` also light the overcast and storm deck and the cloud image-based
+    /// light; `ambk` and `ground` the storm deck's share that takes the cells' light (0.65 of it);
+    /// `edgebot` the fair and broken cells only (the march and the shadow field).
     pub fn shipped() -> CloudLab {
         CloudLab {
             dens: 1.0,
             stops: None,
             window: None,
             carve: None,
-            lab0: [2.0, 0.0, 1.0, 0.24],
+            lab0: [2.0, 0.0, 1.0, 0.30],
             lab1: [1.0, 0.80, 1.25, 0.30],
             lab2: [0.55, 1.0, 0.45, -1.0],
-            lab3: [0.80, 0.22, 0.45, 12.0],
-            lab4: [1.0, 0.90, 2.0, 1.0],
-            lab5: [0.6, 0.0, 0.70, 1.0],
+            lab3: [0.80, 0.22, 0.385, 12.0],
+            lab4: [1.0, 0.90, 1.4, 1.0],
+            lab5: [0.6, 0.18, 0.70, 1.0],
             lab6: [0.0, 1.0, 1.0, 2.4],
-            lab7: [0.08, 0.06, 0.24, 0.72],
+            lab7: [0.08, 0.06, 0.24, 0.62],
             lab8: [1.4, 0.85, 1.0, 0.25],
             thr: 0.0,
             bodywarp: 0.06,
@@ -2145,8 +2256,12 @@ impl CloudLab {
                 "high" => lab.edges.high = v,
                 "highscale" => lab.edges.highscale = v,
                 "highwisp" => lab.edges.highwisp = v,
+                "softshade" => lab.edges.softshade = v,
                 "deckfog" => lab.edges.deckfog = v,
                 "underlight" => lab.edges.underlight = v,
+                "fringe" => lab.edges.fringe = v,
+                "overhaze" => lab.edges.overhaze = v,
+                "highbreak" => lab.edges.highbreak = v,
                 _ => {}
             }
         }
@@ -2541,6 +2656,7 @@ impl CloudArchetypeCpuMaps {
         let tau = 3.55 - 0.90 * overcast;
         let shape = shape_params(weights, mean_cover);
         let cells_w: f32 = weights[..2].iter().filter(|w| **w > 1e-4).sum();
+        let deck_w = ground_deck_weights(weights);
         let mut raw = vec![1.0f32; n];
         let mut hist = [0u32; 256];
         for (i, slot) in raw.iter_mut().enumerate() {
@@ -2641,9 +2757,10 @@ impl CloudArchetypeCpuMaps {
             } else {
                 [1.0, 1.0]
             };
-            // Overcast and storm: the baked optical thickness `cov * (0.35 + 0.65 * height)`.
-            for (k, &w) in weights.iter().enumerate().skip(2) {
-                if w > 1e-4 {
+            // Overcast and storm: the baked optical thickness `cov * (0.35 + 0.65 * height)`, each
+            // by its weight as the shaders take the deck ([`ground_deck_weights`]).
+            for (k, &w) in deck_w.iter().enumerate().map(|(j, w)| (j + 2, w)) {
+                if w > 0.0 {
                     let [r, g] = self.rg[k][i];
                     let mut cov = f32::from(r) * (1.0 / 255.0);
                     let mut h = f32::from(g) * (1.0 / 255.0);
@@ -3769,7 +3886,12 @@ fn update_cloud_archetype_uniform(
         lab10: edges[1],
         lab11: edges[2],
         lab12: edges[3],
-        pad13: Vec4::ZERO,
+        pad13: Vec4::new(
+            day_edges.uniform_soft_shade(),
+            day_edges.uniform_fringe(),
+            day_edges.uniform_over_haze(),
+            day_edges.uniform_high_break(),
+        ),
         lab14: day_edges.uniform_cloud(day_dens),
         lab15,
         lab16: day_edges.uniform_thin(),
@@ -4280,6 +4402,8 @@ mod tests {
             high: 1.0,
             highscale: 1.0,
             highwisp: 0.5,
+            // A lab key only: no visible difference in from-below sweeps, 13 Dec 2026.
+            softshade: 0.0,
             // The rain and overcast deck.
             relief: 1.0,
             deckshade: 1.0,
@@ -4288,6 +4412,11 @@ mod tests {
             lidcap: 1.0,
             deckfog: 1.0,
             underlight: 1.0,
+            // The fair and broken edge fill against the hooked tufts seen from below ("full edge
+            // fill", 14 Dec 2026).
+            fringe: 1.0,
+            overhaze: 0.0,
+            highbreak: 0.0,
         };
         assert_eq!(EdgeLab::SHIPPED, approved);
         let o = EdgeLab::OFF;
@@ -4409,14 +4538,20 @@ mod tests {
         assert_eq!((lab.dens, lab.stops, lab.window, lab.carve, lab.thr), (1.0, None, None, None, 0.0));
         assert_eq!((lab.bodywarp, lab.detmip, lab.sunset, lab.night, lab.overcast, lab.flash), (0.06, -1.0, 1.0, 1.0, 1.0, 0.0));
         assert_eq!(lab.fadecurve, 1.0, "the shaped weather fade (#5492)");
-        assert_eq!(lab.lab0, [2.0, 0.0, 1.0, 0.24]);
+        assert_eq!(lab.lab0, [2.0, 0.0, 1.0, 0.30]);
         assert_eq!(lab.lab1, [1.0, 0.80, 1.25, 0.30]);
         assert_eq!(lab.lab2, [0.55, 1.0, 0.45, -1.0]);
-        assert_eq!(lab.lab3, [0.80, 0.22, 0.45, 12.0]);
-        assert_eq!(lab.lab4, [1.0, 0.90, 2.0, 1.0]);
-        assert_eq!(lab.lab5, [0.6, 0.0, 0.70, 1.0]);
+        assert_eq!(lab.lab3, [0.80, 0.22, 0.385, 12.0]);
+        assert_eq!(lab.lab4, [1.0, 0.90, 1.4, 1.0]);
+        assert_eq!(lab.lab5, [0.6, 0.18, 0.70, 1.0]);
         assert_eq!(lab.lab6, [0.0, 1.0, 1.0, 2.4]);
-        assert_eq!(lab.lab7, [0.08, 0.06, 0.24, 0.72]);
+        assert_eq!(lab.lab7, [0.08, 0.06, 0.24, 0.62]);
+        // Depth from below at half strength (14 Dec 2026): the look before it with the lab string
+        // it was chosen as is the shipped look now, value for value.
+        let mut before = CloudLab::shipped();
+        (before.lab0[3], before.lab3[2], before.lab5[1], before.lab4[2], before.lab7[3]) = (0.24, 0.45, 0.0, 2.0, 0.72);
+        before.apply("att=0.30,w1=0.385,ambk=0.18,ground=1.4,edgebot=0.62");
+        assert_eq!(before, CloudLab::shipped());
         assert_eq!(lab.lab8, [1.4, 0.85, 1.0, 0.25]);
         // The composed uniform slots: every term off, the toe the shader's old 0.10, every
         // per-cloud range 0 (the shaders then skip the hash and read the centre values).
@@ -4516,8 +4651,12 @@ mod tests {
             ("high", |l| Some(l.edges.high)),
             ("highscale", |l| Some(l.edges.highscale)),
             ("highwisp", |l| Some(l.edges.highwisp)),
+            ("softshade", |l| Some(l.edges.softshade)),
             ("deckfog", |l| Some(l.edges.deckfog)),
             ("underlight", |l| Some(l.edges.underlight)),
+            ("fringe", |l| Some(l.edges.fringe)),
+            ("overhaze", |l| Some(l.edges.overhaze)),
+            ("highbreak", |l| Some(l.edges.highbreak)),
         ];
         let arms = include_str!("cloud_archetypes.rs").matches(&["\" => ", "lab."].concat()).count();
         assert_eq!(keys.len(), arms, "every arm of CloudLab::apply is in the table");
@@ -4572,6 +4711,34 @@ mod tests {
         assert_eq!(under.edges.uniform_under_light(1.0), 2.0);
         under.apply("underlight=0");
         assert_eq!(under.edges.uniform_under_light(1.0), 0.0);
+        // fringe: read, held to 0..1 in the uniform, 0 at off, 1 shipped.
+        let mut fr = CloudLab::shipped();
+        assert_eq!(fr.edges.uniform_fringe(), 1.0);
+        assert_eq!(EdgeLab::OFF.uniform_fringe(), 0.0);
+        fr.apply("fringe=0.6");
+        assert_eq!(fr.edges.uniform_fringe(), 0.6);
+        fr.apply("fringe=3");
+        assert_eq!(fr.edges.uniform_fringe(), 1.0);
+        fr.apply("fringe=-1");
+        assert_eq!(fr.edges.uniform_fringe(), 0.0);
+        // overhaze: read, held to 0..1 in the uniform, 0 at off and shipped.
+        let mut oh = CloudLab::shipped();
+        assert_eq!(oh.edges.uniform_over_haze(), EdgeLab::OFF.uniform_over_haze());
+        oh.apply("overhaze=0.6");
+        assert_eq!(oh.edges.uniform_over_haze(), 0.6);
+        oh.apply("overhaze=3");
+        assert_eq!(oh.edges.uniform_over_haze(), 1.0);
+        oh.apply("overhaze=-1");
+        assert_eq!(oh.edges.uniform_over_haze(), 0.0);
+        // highbreak: read, held to 0..1 in the uniform, 0 at off and shipped.
+        let mut hb = CloudLab::shipped();
+        assert_eq!(hb.edges.uniform_high_break(), EdgeLab::OFF.uniform_high_break());
+        hb.apply("highbreak=0.6");
+        assert_eq!(hb.edges.uniform_high_break(), 0.6);
+        hb.apply("highbreak=3");
+        assert_eq!(hb.edges.uniform_high_break(), 1.0);
+        hb.apply("highbreak=-1");
+        assert_eq!(hb.edges.uniform_high_break(), 0.0);
     }
 
     /// The arithmetic of steps 3 to 5 of `arch_density_cells` as it was before the edge lab, for
@@ -4696,6 +4863,14 @@ mod tests {
         // underlight at 0: the deck's light as the model gives it, behind its switch, at any
         // storm weight.
         assert!([0.0f32, 0.5, 1.0].iter().all(|&w| s.uniform_under_light(w) == 0.0));
+        // fringe at 0: the outer edge band as it was, behind its switch.
+        assert_eq!(s.uniform_fringe(), 0.0);
+        // overhaze at 0: overhead clouds' aerial perspective as it was, behind its switch.
+        assert_eq!(s.uniform_over_haze(), 0.0);
+        // softshade at 0: the light tap a point, returned before the cone (`arch_light_tap_dist`).
+        assert_eq!(s.uniform_soft_shade(), 0.0);
+        // highbreak at 0: the high layer's cells by the old function, behind its switch.
+        assert_eq!(s.uniform_high_break(), 0.0);
         // The rain shafts, the horizon band and the in-cloud glow are not shipped: gone from the
         // march, the uniform's lab21.zw unused and no lab22. The six edge keys left out of the look
         // are gone too, and the lattice's cells are a constant.
@@ -4816,6 +4991,441 @@ mod tests {
         ] {
             assert!(march.contains(line), "high layer: {line}");
         }
+    }
+
+    /// softshade: the medium-scale sun-ward light tap (1,400 units) reads the clouds at a footprint
+    /// at least as wide as its own distance at 1, so its density, and the light it gives, cannot
+    /// step within a few hundred units (the crisp lit-to-shaded curves inside a cloud seen from
+    /// below); at 0, the shipped value (a lab key: no visible difference in from-below sweeps, 13
+    /// Dec 2026), it is the point tap it was. The near detailed tap is untouched, and so
+    /// is a full overcast or storm deck (the footprint goes by the fair and broken share).
+    #[test]
+    fn soft_shade_reads_the_light_tap_wide() {
+        // Mirrors of cloud_archetype_march.wesl's level of detail: a footprint of `dist` times
+        // ARCH_FOOT_PER_UNIT, the shape volume's texel ARCH_SHAPE_TEXEL, the maps' level from 220,000.
+        let (foot_per_unit, shape_texel, cone) = (0.0032f32, 256.0f32, 1.0f32);
+        let tap_dist = |dist: f32, sd: f32, soft: f32| {
+            let c = cone * sd / foot_per_unit;
+            (dist + sd) + ((dist + sd).max(c) - (dist + sd)) * soft
+        };
+        let march = include_str!("cloud_archetype_march.wesl").replace('\r', "");
+        for line in [
+            "const ARCH_SHAPE_TEXEL: f32 = 256.0;",
+            "const ARCH_FOOT_PER_UNIT: f32 = 0.0032;",
+            "const ARCH_TAP_CONE: f32 = 1.0;",
+            "fn arch_light_tap_dist(dist: f32, sd: f32) -> f32 {",
+            "    if vc_arch.pad13.x <= 0.0 {\n        return dist + sd;\n    }\n    let cone = ARCH_TAP_CONE * sd / ARCH_FOOT_PER_UNIT;",
+            "return mix(dist + sd, max(dist + sd, cone), clamp(vc_arch.pad13.x, 0.0, 1.0) * (1.0 - arch_deck_share()));",
+            "arch_sample_density(pos + ldir * sd1, cam_xz, arch_light_tap_dist(dist, sd1), false,",
+            "arch_sample_density(pos + ldir * sd0, cam_xz, dist + sd0, true,",
+        ] {
+            assert!(march.contains(line), "{line}");
+        }
+        // Off (0, shipped): the early return above gives the point tap at the view's own level,
+        // `dist + sd`, without working out the cone.
+        assert_eq!(EdgeLab::SHIPPED.uniform_soft_shade(), 0.0);
+        assert_eq!(EdgeLab::OFF.uniform_soft_shade(), 0.0);
+        for dist in [0.0f32, 2_000.0, 20_000.0, 80_000.0, 300_000.0, 600_000.0] {
+            // At 1: a footprint at least the tap's distance, so the shape volume is read at
+            // texels of 1,400 units or more and the maps a level coarser, near or far.
+            let foot = tap_dist(dist, 1_400.0, 1.0) * foot_per_unit;
+            assert!(foot >= 1_400.0 - 1e-2, "{dist}: {foot}");
+            assert!((foot / shape_texel).log2() >= 2.45 - 1e-3, "{dist}");
+            assert!((tap_dist(dist, 1_400.0, 1.0) / 220_000.0).log2() >= 0.99, "{dist}");
+            // Never finer than the view's own level.
+            assert!(tap_dist(dist, 1_400.0, 1.0) >= dist + 1_400.0);
+        }
+    }
+
+    /// fringe: shipped at 1 (the full edge fill against the hooked tufts seen from below), off at 0
+    /// (the old path: `fringe_w` stays 0 and the old line runs, matching OFF's uniform packing),
+    /// active in the outer edge band (`raw1` below 0.28, full at or below 0), not in the cloud body
+    /// (`raw1 >= 0.28`: `fringe_w` is 0 there). In the band the wisp share of the fine read is
+    /// replaced by a read 1.5 levels coarser (wisp and billow 50/50 about their means, contrast
+    /// 1.35, curl kept at 0.45), so no mip-0 wisp sheet enters where the band is full; the fine
+    /// read's billow still enters at the `f_bil` share (`live = mix(w_use, b_raw, f_bil)`), and
+    /// where the band is full and `f_bil` is 0 the fine read is skipped. The far-mip mean is kept
+    /// (`e == e_c == at_means`); the key clamps to 0..1 in `pad13.y`. The Rust mirror below is
+    /// tied to the shader by the lines that carry its maths.
+    #[test]
+    fn fringe_replaces_outer_wisps_without_moving_body_or_mean() {
+        let mut lab = CloudLab::shipped();
+        assert_eq!(lab.edges.fringe, 1.0);
+        assert_eq!(lab.edges.uniform_fringe(), 1.0);
+        assert_eq!(EdgeLab::OFF.uniform_fringe(), 0.0);
+        assert_eq!(EdgeLab::SHIPPED.uniform_fringe(), 1.0);
+        let pad13_off = Vec4::new(EdgeLab::OFF.uniform_soft_shade(), EdgeLab::OFF.uniform_fringe(), 0.0, 0.0);
+        assert_eq!(pad13_off, Vec4::ZERO);
+        lab.apply("fringe=0.5");
+        assert_eq!(lab.edges.fringe, 0.5);
+        assert_eq!(lab.edges.uniform_fringe(), 0.5);
+        lab.apply("fringe=2.5");
+        assert_eq!(lab.edges.uniform_fringe(), 1.0);
+        lab.apply("fringe=-0.5");
+        assert_eq!(lab.edges.uniform_fringe(), 0.0);
+        let march = include_str!("cloud_archetype_march.wesl").replace('\r', "");
+        for line in [
+            "const ARCH_DETAIL_WISP_MIX: f32 = 0.45;",
+            "const ARCH_DETAIL_BILLOW_MIX: f32 = 0.40;",
+            "const ARCH_FRINGE_LO: f32 = 0.0;",
+            "const ARCH_FRINGE_HI: f32 = 0.28;",
+            "const ARCH_FRINGE_MIP: f32 = 1.5;",
+            "const ARCH_FRINGE_BILLOW: f32 = 0.50;",
+            "const ARCH_FRINGE_CONTRAST: f32 = 1.35;",
+            "const ARCH_FRINGE_CURL_KEEP: f32 = 0.45;",
+            "let fringe: f32 = clamp(vc_arch.pad13.y, 0.0, 1.0);",
+            // Off: `fringe_w` stays 0, the curl keeps its weight and the old line runs.
+            "var fringe_w: f32 = 0.0;\n            if fringe > 0.0 {\n                fringe_w = fringe * (1.0 - smoothstep(ARCH_FRINGE_LO, ARCH_FRINGE_HI, raw1));\n                if fringe_w > 0.0 {\n                    body_keep = body_keep * mix(1.0, ARCH_FRINGE_CURL_KEEP, fringe_w);\n                }\n            }",
+            "} else {\n                let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod);\n                live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);\n            }",
+            // The band: the mirror's maths, line by line.
+            "if fringe_w > 0.0 {\n                let e_c: vec4<f32> = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod + ARCH_FRINGE_MIP);",
+            "let w_c: f32 = mix(e_c.r, e_c.g, ARCH_DETAIL_WISP_MIX);",
+            "let b_c: f32 = mix(e_c.b, e_c.a, ARCH_DETAIL_BILLOW_MIX);",
+            "let delta_c: f32 = mix(w_c - vc_arch.carve.y, b_c - vc_arch.carve.z, ARCH_FRINGE_BILLOW);",
+            "let w_fringe: f32 = clamp(vc_arch.carve.y + delta_c * ARCH_FRINGE_CONTRAST, 0.0, 1.0);",
+            "if fringe_w >= 1.0 && f_bil <= 0.0 {\n                    live = w_fringe;\n                } else {\n                    let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod);",
+            "let w_raw: f32 = mix(e.r, e.g, ARCH_DETAIL_WISP_MIX);",
+            "let b_raw: f32 = mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX);",
+            "let w_use: f32 = mix(w_raw, w_fringe, fringe_w);",
+            "live = mix(w_use, b_raw, f_bil);",
+        ] {
+            assert!(march.contains(line), "{line}");
+        }
+        // The fine detail read: twice in the march's cells (the band's and the old path's), never
+        // where the band is full and the billow share 0.
+        assert_eq!(march.matches("pd * ARCH_INV_DETAIL, detail_lod);").count(), 2);
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        // `live` and the curl's weight, as `arch_density_cells` forms them (the lines above), with
+        // `means` the carve's wisp and billow means (carve.y, carve.z). The mirror takes the fine
+        // read everywhere: where the shader skips it, the formula does not depend on it (below).
+        let eval = |fringe: f32, raw1: f32, f_bil: f32, e: [f32; 4], e_c: [f32; 4], means: [f32; 2]| -> (f32, f32) {
+            let fr = fringe.clamp(0.0, 1.0);
+            let fw = if fr > 0.0 { fr * (1.0 - smoothstep(0.0, 0.28, raw1)) } else { 0.0 };
+            let curl_k = if fw > 0.0 { lerp(1.0, 0.45, fw) } else { 1.0 };
+            let live = if fw > 0.0 {
+                let w_c = lerp(e_c[0], e_c[1], 0.45);
+                let b_c = lerp(e_c[2], e_c[3], 0.40);
+                let delta_c = lerp(w_c - means[0], b_c - means[1], 0.50);
+                let w_fringe = (means[0] + delta_c * 1.35).clamp(0.0, 1.0);
+                let w_raw = lerp(e[0], e[1], 0.45);
+                let b_raw = lerp(e[2], e[3], 0.40);
+                let w_use = lerp(w_raw, w_fringe, fw);
+                lerp(w_use, b_raw, f_bil)
+            } else {
+                lerp(lerp(e[0], e[1], 0.45), lerp(e[2], e[3], 0.40), f_bil)
+            };
+            (live, curl_k)
+        };
+        let means = [0.30f32, 0.52];
+        let sample_a = [0.02f32, 0.05, 0.14, 0.08];
+        let sample_b = [0.85f32, 0.90, 0.84, 0.92];
+        let coarse_a = [0.22f32, 0.28, 0.44, 0.48];
+        let coarse_w_shift = [0.38f32, 0.34, 0.44, 0.48];
+        let coarse_b_shift = [0.22f32, 0.28, 0.62, 0.58];
+        // Where the band is full (raw1 <= 0) at fringe 1: no fine wisp enters, the curl damps to
+        // 0.45, and both coarse fields move the edge (neither pure billow nor pure wisp). At f_bil 0
+        // nothing of the fine read enters (so the shader skips it there); at a billow share its
+        // billow does, by that share.
+        for raw1 in [-0.25f32, -0.10, 0.0] {
+            let (la, ca) = eval(1.0, raw1, 0.0, sample_a, coarse_a, means);
+            let (lb, cb) = eval(1.0, raw1, 0.0, sample_b, coarse_a, means);
+            assert!((la - lb).abs() < 1e-6, "no fine read at f_bil 0, raw1 {raw1}: {la} vs {lb}");
+            assert!((ca - 0.45).abs() < 1e-6 && (cb - 0.45).abs() < 1e-6);
+            let (lw, _) = eval(1.0, raw1, 0.0, sample_a, coarse_w_shift, means);
+            let (lbi, _) = eval(1.0, raw1, 0.0, sample_a, coarse_b_shift, means);
+            assert!(lw > la + 0.01 && lbi > la + 0.01, "both coarse fields move fringe: {la} -> {lw}, {lbi}");
+            let (pa, _) = eval(1.0, raw1, 0.4, sample_a, coarse_a, means);
+            let (pb, _) = eval(1.0, raw1, 0.4, sample_b, coarse_a, means);
+            let billow_moved = 0.4 * (lerp(sample_b[2], sample_b[3], 0.40) - lerp(sample_a[2], sample_a[3], 0.40));
+            assert!(((pb - pa) - billow_moved).abs() < 1e-5, "the fine billow by its share, raw1 {raw1}: {}", pb - pa);
+        }
+        // Far-mip limit (horizon view: detail averages to its means): exact mean preservation.
+        let at_means = [means[0], means[0], means[1], means[1]];
+        for raw1 in [-0.20f32, 0.0, 0.14, 0.40] {
+            for f_bil in [0.0f32, 0.35, 1.0] {
+                let (l1, _) = eval(1.0, raw1, f_bil, at_means, at_means, means);
+                let (l0, _) = eval(0.0, raw1, f_bil, at_means, at_means, means);
+                assert!((l1 - l0).abs() < 1e-6, "mean preserved at raw1 {raw1} f_bil {f_bil}: {l1} vs {l0}");
+            }
+        }
+        // Intermediate fringe=0.5 blends smoothly between 0 and 1.
+        let (l0, c0) = eval(0.0, -0.10, 0.0, sample_a, coarse_a, means);
+        let (l5, c5) = eval(0.5, -0.10, 0.0, sample_a, coarse_a, means);
+        let (l1, c1) = eval(1.0, -0.10, 0.0, sample_a, coarse_a, means);
+        assert!((l5 - 0.5 * (l0 + l1)).abs() < 1e-6 && (c5 - 0.5 * (c0 + c1)).abs() < 1e-6);
+    }
+
+    /// overhaze: off at 0 (matching OFF's uniform packing in `pad13.z`), skipped for rays at or
+    /// below `dir.y == 0.22` at every overhaze value (the gate line), taking the larger of its
+    /// relief and `deckfog`'s (`max`, no stacking), so a deck whose own relief is at least
+    /// `over_w` is unchanged while a partial deck's (deckfog is weighted by the deck's share)
+    /// takes the overhaze's; reusing `DECK_FOG_DEPTH` to shorten overhead fair clouds' aerial
+    /// distance from `dir.y` 0.22..0.55. The mirror is tied to medium_trace.wesl by its lines.
+    #[test]
+    fn overhaze_relieves_high_clouds_without_touching_horizon_or_decks() {
+        let mut lab = CloudLab::shipped();
+        assert_eq!(lab.edges.overhaze, 0.0);
+        assert_eq!(lab.edges.uniform_over_haze(), EdgeLab::OFF.uniform_over_haze());
+        assert_eq!(EdgeLab::OFF.uniform_over_haze(), 0.0);
+        assert_eq!(EdgeLab::SHIPPED.uniform_over_haze(), 0.0);
+        let pad13_off = Vec4::new(
+            EdgeLab::OFF.uniform_soft_shade(),
+            EdgeLab::OFF.uniform_fringe(),
+            EdgeLab::OFF.uniform_over_haze(),
+            0.0,
+        );
+        assert_eq!(pad13_off, Vec4::ZERO);
+        lab.apply("overhaze=0.5");
+        assert_eq!(lab.edges.overhaze, 0.5);
+        assert_eq!(lab.edges.uniform_over_haze(), 0.5);
+        lab.apply("overhaze=2.5");
+        assert_eq!(lab.edges.uniform_over_haze(), 1.0);
+        lab.apply("overhaze=-0.5");
+        assert_eq!(lab.edges.uniform_over_haze(), 0.0);
+
+        let march = include_str!("cloud_archetype_march.wesl");
+        for line in [
+            "fn nvf_archetype_over_haze() -> f32 {",
+            "return clamp(vc_arch.pad13.z, 0.0, 1.0);",
+        ] {
+            assert!(march.contains(line), "march: {line}");
+        }
+        let trace = include_str!("medium_trace.wesl").replace('\r', "");
+        for line in [
+            "const DECK_FOG_DEPTH: f32 = 0.05;",
+            "const OVER_HAZE_LO: f32 = 0.22;",
+            "const OVER_HAZE_HI: f32 = 0.55;",
+            // Off, or at or below OVER_HAZE_LO: `over_w` stays 0 and the old path runs.
+            "var over_w: f32 = 0.0;\n    if over_haze > 0.0 && dir.y > OVER_HAZE_LO {",
+            "over_w = over_haze * smoothstep(OVER_HAZE_LO, OVER_HAZE_HI, dir.y);",
+            "let has_deck: bool = deck_fog > 0.0 && dir.y > 0.0;\n    if has_deck || over_w > 0.0 {",
+            "let low_air: f32 = max(DECK_FOG_DEPTH * (fog_far - fog_near), 1.0);",
+            "let d_low: f32 = min(s.hit_distance, low_air / max(dir.y, 0.02));",
+            "relief = deck_fog * smoothstep(0.0, 0.02, dir.y);",
+            "if over_w > 0.0 {\n            relief = max(relief, over_w);\n        }",
+            "d_air = mix(s.hit_distance, d_low, relief);",
+        ] {
+            assert!(trace.contains(line), "trace: {line}");
+        }
+        assert_eq!(trace.matches("select(0.0, nvf_archetype_over_haze(), used_arch)").count(), 2);
+
+        let eval_d_air = |hit_dist: f32, dir_y: f32, deck_fog: f32, over_haze: f32, fog_near: f32, fog_far: f32| -> f32 {
+            let mut d_air = hit_dist;
+            let mut over_w = 0.0f32;
+            if over_haze > 0.0 && dir_y > 0.22 {
+                over_w = over_haze * smoothstep(0.22, 0.55, dir_y);
+            }
+            let has_deck = deck_fog > 0.0 && dir_y > 0.0;
+            if has_deck || over_w > 0.0 {
+                let near = fog_near.max(0.0);
+                let far = fog_far.max(near + 1.0);
+                let low_air = (0.05 * (far - near)).max(1.0);
+                let d_low = hit_dist.min(low_air / dir_y.max(0.02));
+                let mut relief = 0.0f32;
+                if has_deck {
+                    relief = deck_fog * smoothstep(0.0, 0.02, dir_y);
+                }
+                if over_w > 0.0 {
+                    relief = relief.max(over_w);
+                }
+                d_air = hit_dist + (d_low - hit_dist) * relief;
+            }
+            d_air
+        };
+        let fair_base = crate::cloud_shadows::PLANE_ABOVE_GROUND + FAIR_ALTITUDE_LIFT;
+        // A full deck (deck_fog 1.0, its relief 1 from dir.y 0.02 up): unchanged and no stacking.
+        for dir_y in [0.05f32, 0.22, 0.35, 0.55, 0.85, 1.0] {
+            let hit = fair_base / dir_y;
+            let base = eval_d_air(hit, dir_y, 1.0, 0.0, 1_000.0, 55_000.0);
+            let with = eval_d_air(hit, dir_y, 1.0, 1.0, 1_000.0, 55_000.0);
+            assert_eq!(with.to_bits(), base.to_bits(), "full deck at dir_y {dir_y}");
+            assert!(with > 0.0 && with <= hit);
+        }
+        // A partial deck (deck_fog 0.3: deckfog weighted by a deck share of 0.3) is not unchanged:
+        // above OVER_HAZE_LO its relief is the larger, the overhaze's.
+        for dir_y in [0.35f32, 0.55, 1.0] {
+            let hit = fair_base / dir_y;
+            let base = eval_d_air(hit, dir_y, 0.3, 0.0, 1_000.0, 55_000.0);
+            let with = eval_d_air(hit, dir_y, 0.3, 1.0, 1_000.0, 55_000.0);
+            assert!(with < base, "partial deck at dir_y {dir_y}: {base} -> {with}");
+        }
+        // Overhead fair clouds (35, 55, 90 deg) under both reference fog curves: relief lowers d_air
+        // to d_low at overhaze=1 and blends linearly at overhaze=0.5.
+        for (near, far, power) in [(-10.0f32, 200_000.0f32, 0.60f32), (1_000.0f32, 55_000.0f32, 0.55f32)] {
+            let curve = |d: f32| ((d - near) / (far - near)).clamp(0.0, 1.0).powf(power);
+            for deg in [35.0f32, 55.0, 90.0] {
+                let y = deg.to_radians().sin();
+                let hit = fair_base / y;
+                let d0 = eval_d_air(hit, y, 0.0, 0.0, near, far);
+                let d5 = eval_d_air(hit, y, 0.0, 0.5, near, far);
+                let d1 = eval_d_air(hit, y, 0.0, 1.0, near, far);
+                assert_eq!(d0.to_bits(), hit.to_bits());
+                assert!((d5 - 0.5 * (d0 + d1)).abs() < 1e-3, "{deg}: {d5} vs {d0}..{d1}");
+                assert!(d1 > 0.0 && d1 < d0 && curve(d1) < curve(d0), "{deg}: {} -> {}", curve(d0), curve(d1));
+            }
+        }
+    }
+
+    /// highbreak: off at 0 (the old function, matching OFF's uniform packing in `pad13.w`); at 1
+    /// cells too far to resolve are the old function's exactly, at a margin and in the interior;
+    /// in a resolved interior a flake stands where both fine layers are high, a disc of one layer
+    /// alone fades and the haze between flakes thins; at a resolved margin a lone fine cell is
+    /// fainter and the discs' contrast drops. The soft function is the old one but for its
+    /// `flake`, `fine_use`, `raw_cell`, `c_soft`, `square`, `c_puff`, `erode_*`, `margin_erode` and
+    /// `veil_base` lines (checked on the shader text), and the mirror below carries those lines.
+    #[test]
+    fn highbreak_makes_the_high_cells_airy_when_resolved_and_nothing_when_not() {
+        let mut lab = CloudLab::shipped();
+        assert_eq!(lab.edges.highbreak, 0.0);
+        assert_eq!(lab.edges.uniform_high_break(), EdgeLab::OFF.uniform_high_break());
+        assert_eq!(EdgeLab::OFF.uniform_high_break(), 0.0);
+        assert_eq!(EdgeLab::SHIPPED.uniform_high_break(), 0.0);
+        let pad13_off = Vec4::new(
+            EdgeLab::OFF.uniform_soft_shade(),
+            EdgeLab::OFF.uniform_fringe(),
+            EdgeLab::OFF.uniform_over_haze(),
+            EdgeLab::OFF.uniform_high_break(),
+        );
+        assert_eq!(pad13_off, Vec4::ZERO);
+        lab.apply("highbreak=0.5");
+        assert_eq!(lab.edges.highbreak, 0.5);
+        assert_eq!(lab.edges.uniform_high_break(), 0.5);
+        lab.apply("highbreak=2.5");
+        assert_eq!(lab.edges.uniform_high_break(), 1.0);
+        lab.apply("highbreak=-0.5");
+        assert_eq!(lab.edges.uniform_high_break(), 0.0);
+
+        let march = include_str!("cloud_archetype_march.wesl").replace('\r', "");
+        for line in [
+            "const ARCH_HIGH_SOFT_ERODE_COARSE: f32 = 0.6;",
+            "const ARCH_HIGH_SOFT_ERODE_LO: f32 = 0.06;",
+            "const ARCH_HIGH_SOFT_ERODE_HI: f32 = 0.94;",
+            "const ARCH_HIGH_SOFT_SQUARE: f32 = 0.15;",
+            "const ARCH_HIGH_SOFT_FLAKE: f32 = 0.8;",
+            "const ARCH_HIGH_SOFT_GAP: f32 = 0.08;",
+            "const ARCH_HIGH_SOFT_VEIL: f32 = 0.45;",
+            "fn arch_high_cell_density_soft(",
+            "let high_break: f32 = clamp(vc_arch.pad13.w, 0.0, 1.0);",
+            "if high_break > 0.0 {",
+            "cell_out = mix(cell_d, soft_d, high_break);",
+        ] {
+            assert!(march.contains(line), "march: {line}");
+        }
+        for src in [include_str!("cloud_shadow_field.wesl"), include_str!("cloud_ibl.wesl")] {
+            assert!(!src.contains("pad13.w"));
+        }
+        // The two functions' bodies, line by line with the soft one's type annotations dropped:
+        // the same lines in the same order but for the margin's softening and the interior's flakes.
+        let body = |name: &str| -> Vec<String> {
+            let rest = &march[march.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name}"))..];
+            let open = rest.find(") -> f32 {\n").expect("its body") + ") -> f32 {\n".len();
+            let end = rest.find("\n}\n").expect("its end");
+            rest[open..end].lines().map(|l| l.trim().replace(": f32 =", " =")).filter(|l| !l.is_empty()).collect()
+        };
+        let (old_fn, soft_fn) = (body("arch_high_cell_density"), body("arch_high_cell_density_soft"));
+        let only = |a: &[String], b: &[String]| -> Vec<String> { a.iter().filter(|l| !b.contains(l)).cloned().collect() };
+        assert_eq!(
+            only(&old_fn, &soft_fn),
+            [
+                "let raw_cell = mix(coarse_c, fine_c, 0.22 + 0.56 * size_mod);",
+                "let c_soft = smoothstep(0.16, 0.84, raw_cell + fill_shift);",
+                "let c_puff = mix(c_soft, c_soft * c_soft, 0.30 + 0.55 * margin);",
+                "let fine_erode_raw = smoothstep(0.16, 0.80, 0.55 * c_fine + 0.45 * c_mid);",
+                "let margin_erode = mix(1.0, fine_erode_raw, margin * 0.82 * keep_fine);",
+                "let veil_base = env * env * mix(0.52, 0.12, tex_contrast);",
+            ]
+        );
+        assert_eq!(
+            only(&soft_fn, &old_fn),
+            [
+                "let flake = min(c_mid, c_fine);",
+                "let fine_use = mix(fine_c, flake, ARCH_HIGH_SOFT_FLAKE * keep_fine);",
+                "let raw_cell = mix(coarse_c, fine_use, 0.22 + 0.56 * size_mod);",
+                "let c_soft = smoothstep(0.16 + ARCH_HIGH_SOFT_GAP * keep_fine, 0.84, raw_cell + fill_shift);",
+                "let square = 0.30 + margin * mix(0.55, ARCH_HIGH_SOFT_SQUARE, keep_fine);",
+                "let c_puff = mix(c_soft, c_soft * c_soft, square);",
+                "let erode_fine = 0.55 * c_fine + 0.45 * c_mid;",
+                "let erode_src = mix(erode_fine, coarse_c, ARCH_HIGH_SOFT_ERODE_COARSE);",
+                "let erode_raw = smoothstep(ARCH_HIGH_SOFT_ERODE_LO, ARCH_HIGH_SOFT_ERODE_HI, erode_src);",
+                "let margin_erode = mix(1.0, erode_raw, margin * 0.82 * keep_fine);",
+                "let veil_base = env * env * mix(0.52, 0.12, tex_contrast) * mix(1.0, ARCH_HIGH_SOFT_VEIL, keep_fine);",
+            ]
+        );
+        assert_eq!(only(&old_fn, &only(&old_fn, &soft_fn)), only(&soft_fn, &only(&soft_fn, &old_fn)), "the shared lines in order");
+
+        // The two shader functions, in the shader's own order of operations.
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let eval = |soft: bool, env: f32, cells: [f32; 4], size_n: f32, cluster_n: f32, contrast_n: f32, foot_h: f32, scale: f32| -> f32 {
+            let keep_fine = 1.0 - smoothstep(320.0 * scale, 1050.0 * scale, foot_h);
+            let keep_coarse = 1.0 - smoothstep(900.0 * scale, 2600.0 * scale, foot_h);
+            let c_big = lerp(0.5, cells[0], keep_coarse);
+            let c_med2 = lerp(0.5, cells[2], keep_coarse);
+            let c_mid = lerp(0.5, cells[1], keep_fine);
+            let c_fine = lerp(0.5, cells[3], keep_fine);
+            let size_mod = smoothstep(0.18, 0.82, size_n);
+            let group_mix = 0.35 + 0.35 * smoothstep(0.20, 0.80, cluster_n);
+            let coarse_c = lerp(c_med2, c_big, group_mix);
+            let fine_c = lerp(c_fine, c_mid, group_mix);
+            let fine_use = if soft { lerp(fine_c, c_mid.min(c_fine), 0.8 * keep_fine) } else { fine_c };
+            let raw_cell = lerp(coarse_c, fine_use, 0.22 + 0.56 * size_mod);
+            let fill_shift = (cluster_n - 0.5) * 0.14;
+            let gap_lo = if soft { 0.16 + 0.08 * keep_fine } else { 0.16 };
+            let c_soft = smoothstep(gap_lo, 0.84, raw_cell + fill_shift);
+            let margin = 1.0 - smoothstep(0.14, 0.72, env);
+            let square = if soft { 0.30 + margin * lerp(0.55, 0.15, keep_fine) } else { 0.30 + 0.55 * margin };
+            let c_puff = lerp(c_soft, c_soft * c_soft, square);
+            let erode_fine = 0.55 * c_fine + 0.45 * c_mid;
+            let erode_raw = if soft { smoothstep(0.06, 0.94, lerp(erode_fine, coarse_c, 0.6)) } else { smoothstep(0.16, 0.80, erode_fine) };
+            let margin_erode = lerp(1.0, erode_raw, margin * 0.82 * keep_fine);
+            let tufts = c_puff * margin_erode;
+            let tex_contrast = lerp(0.28, 0.94, smoothstep(0.18, 0.82, contrast_n)) * (0.25 + 0.75 * keep_coarse);
+            let veil_keep = if soft { lerp(1.0, 0.45, keep_fine) } else { 1.0 };
+            let veil_base = env * env * lerp(0.52, 0.12, tex_contrast) * veil_keep;
+            let clump_gain = lerp(0.45, 0.96, tex_contrast) * (0.68 + 0.52 * cluster_n);
+            (veil_base + env * clump_gain * tufts).clamp(0.0, 1.0)
+        };
+        // [big, mid, med2, fine]
+        let lone_fine = [0.20f32, 0.90, 0.20, 0.90]; // a fine cell with no coarse cell under it
+        let fine_gap = [0.85f32, 0.12, 0.85, 0.12]; // a fine gap inside a coarse clump
+        let both_fine = [0.5f32, 0.9, 0.5, 0.9]; // both fine layers high: a flake
+        let mid_only = [0.5f32, 0.9, 0.5, 0.15]; // one fine layer high, the other low: a disc of one
+        let fine_only = [0.5f32, 0.15, 0.5, 0.9];
+        let haze = [0.2f32, 0.15, 0.2, 0.15]; // all four low: between the flakes
+        let pair = |env: f32, cells: [f32; 4], foot_h: f32| {
+            (eval(false, env, cells, 0.6, 0.5, 0.7, foot_h, 1.0), eval(true, env, cells, 0.6, 0.5, 0.7, foot_h, 1.0))
+        };
+        // Cells too far to resolve (footprint 1,100: keep_fine 0): the old value, at a margin
+        // (env 0.3) and in a patch's interior (env 1).
+        for cells in [lone_fine, fine_gap, both_fine, mid_only, fine_only, haze, [0.5; 4]] {
+            for env in [0.3f32, 1.0] {
+                let (old, new) = pair(env, cells, 1100.0);
+                assert!((old - new).abs() < 1e-6, "unresolved, env {env}: {old} {new}");
+            }
+        }
+        // A resolved interior (env 1, footprint 200). Where both fine layers are high the flake
+        // stands (within 0.15 of the old value: about 0.96 -> 0.86).
+        let (old_both, new_both) = pair(1.0, both_fine, 200.0);
+        assert!(new_both > old_both - 0.15, "the flake stays: {old_both} {new_both}");
+        // A disc of one fine layer alone no longer stands: under half its old value (about
+        // 0.58 -> 0.11 and 0.53 -> 0.11), and far under the flake.
+        for cells in [mid_only, fine_only] {
+            let (old, new) = pair(1.0, cells, 200.0);
+            assert!(new < 0.5 * old, "a disc of one layer fades: {old} {new}");
+            assert!(new_both > 4.0 * new, "the flake stands over it: {new_both} {new}");
+        }
+        // The haze between flakes thins, so sky shows (about 0.17 -> 0.08).
+        let (old_haze, new_haze) = pair(1.0, haze, 200.0);
+        assert!(new_haze < 0.6 * old_haze, "sky between the flakes: {old_haze} {new_haze}");
+        // A resolved margin (env 0.3, footprint 200): the lone fine cell is fainter (about
+        // 0.18 -> 0.11). The fine gap inside a coarse clump is no emptier (about 0.0255 ->
+        // 0.0260): the margin's erosion still fills it a little more than the wider gap and the
+        // thinner haze take away. (With the margin's change alone it rose by over 0.01.)
+        let (old_lone, new_lone) = pair(0.3, lone_fine, 200.0);
+        assert!(new_lone < old_lone - 0.01, "a lone fine cell fades: {old_lone} {new_lone}");
+        let (old_gap, new_gap) = pair(0.3, fine_gap, 200.0);
+        assert!(new_gap >= old_gap, "a fine gap in a coarse clump is no emptier: {old_gap} {new_gap}");
+        // The contrast between the two cases drops: the discs' rim against their gaps.
+        assert!((new_lone - new_gap).abs() < (old_lone - old_gap).abs(), "less disc contrast at the margin");
     }
 
     /// Per-cloud body terms: `vardens` thins clouds by their own value and never under 0.6 of the
@@ -5944,8 +6554,9 @@ mod tests {
     }
 
     /// #7797: a sky rebuilt in the other half of the day (a worldspace door, a script's
-    /// climate: worldspace.rs `carry_sky`) moves the clouds' clock by nothing, and a sky made
-    /// afresh that notes the same calendar reads the same clock: it hangs on no session.
+    /// climate: worldspace.rs `carry_sky`) keeps the clouds' clock and its source, so it moves
+    /// the clock by nothing and a fast travel through a rebuild still counts as a jump; a sky
+    /// made afresh that notes the same calendar reads the same clock: it hangs on no session.
     #[test]
     fn played_clock_holds_over_sky_rebuilds() {
         use fnv_sim::clock::FineClock;
@@ -5978,14 +6589,27 @@ mod tests {
                 instant_changes: 0,
                 curve: 0.0,
             };
+            s.follow_clock_source(sky.clock_source());
             s.step(base);
             let mut carried = fresh_played_sky(&later);
             crate::worldspace::carry_climate_sky(&sky, &mut carried, |_| None);
             assert_eq!(carried.clock_hours(), sky.clock_hours(), "carried as it stood");
+            assert_eq!(carried.clock_source(), sky.clock_source(), "and its source with it");
             note_played_clock(&mut carried, &later);
             assert_eq!(carried.clock_hours(), sky.clock_hours(), "the next note moves nothing");
+            s.follow_clock_source(carried.clock_source());
             s.step(AtmosphereInput { real_secs: 0.016, game_hours: carried.clock_hours(), ..base });
             assert_eq!(s.jump_offset_secs, 0.0, "a rebuild is no time jump");
+            // A 6-hour fast travel into another worldspace: the sky is rebuilt there and the
+            // clouds count the hours as a jump, no re-seed hiding them.
+            let arrived = FineClock::default().advance(later, 6.0);
+            let mut there = fresh_played_sky(&arrived);
+            crate::worldspace::carry_climate_sky(&carried, &mut there, |_| None);
+            note_played_clock(&mut there, &arrived);
+            assert!((there.clock_hours() - carried.clock_hours() - 6.0).abs() < 1e-3);
+            s.follow_clock_source(there.clock_source());
+            s.step(AtmosphereInput { real_secs: 0.032, game_hours: there.clock_hours(), ..base });
+            assert!((s.jump_offset_secs - 6.0 * GAME_HOUR_TO_CLOUD_SECS).abs() < 0.5, "a fast travel through a rebuild moves the drift: {}", s.jump_offset_secs);
             let mut fresh = fresh_played_sky(&later);
             note_played_clock(&mut fresh, &later);
             assert_eq!(fresh.clock_hours(), carried.clock_hours(), "a fresh sky noting the same calendar reads the same clock");
@@ -6375,18 +6999,26 @@ mod tests {
     /// #5492: the overcast and storm deck's share of the clouds' extinction (the shaders'
     /// `arch_deck_gain`) fades to 0 at the weight under which the march, the shadow field and the
     /// IBL skip the deck. Before, the share was the weight itself down to that cut, 0.005 of an
-    /// optically thick deck: a pale veil over the whole sky that went in one frame about 80 % into a
-    /// stretched fade from rain to clear (run 5, 13 Dec 2026). From 0.02 up it is the weight, as
-    /// before, so a steady deck is unchanged. Driven through the real clearing path
-    /// ([`fade_weights_target`] on the shaped curve), the share moves by next to nothing per step
-    /// where the old one stepped by the cut; the three shaders hold the same function and read the
-    /// deck's maps at any weight above 0 (a cut per layer let the deck's normalised cover drop to
-    /// nothing while the deck's weight was still above the cut).
+    /// optically thick deck: a pale veil over the whole sky that went in one frame late in a fade
+    /// from rain to clear (run 5, 13 Dec 2026). From 0.02 up it is the weight, as before, so a
+    /// steady deck is unchanged. Driven through this branch's clearing path
+    /// ([`CloudAtmosphereState::step`], a 30 s fade from rainy to pleasant at 60 frames a second and
+    /// the clear sky after it), the share moves by next to nothing per frame where the weight
+    /// passes the cut while the old share stepped by the cut; the three shaders hold the same
+    /// function and read each of the deck's layers while its share of the deck is over
+    /// ARCH_DECK_LAYER_CUT (an absolute cut per layer let the deck's normalised cover drop to
+    /// nothing while the deck's weight was still above the cut; a gate at `> 0.0` read a layer a
+    /// weather change left behind for good, the eased weights never reaching 0). After a 30 s
+    /// change from storm to overcast the storm layer's gate closes within 70 s of its start. The
+    /// CPU ground shadow map, the fourth consumer, takes the deck by the same function and gates
+    /// ([`deck_gain`], [`ground_deck_weights`]). The shaped path (#5492: [`fade_weights_target`] on
+    /// the curve a stretched fade takes) clears the deck late in the fade, and the share glides
+    /// there too, where the old one stepped by the cut.
     #[test]
     fn the_deck_fades_out_at_its_cut() {
-        const CUT: f32 = 0.005;
-        const FULL: f32 = 0.02;
-        let gain = |w: f32| w * smoothstep(CUT, FULL, w);
+        const CUT: f32 = DECK_CUT;
+        const FULL: f32 = DECK_FULL;
+        let gain = deck_gain;
         let old = |w: f32| if w > CUT { w } else { 0.0 };
         assert_eq!(gain(0.0), 0.0);
         assert_eq!(gain(CUT), 0.0);
@@ -6407,6 +7039,90 @@ mod tests {
             (last, last_old) = (g, o);
         }
         assert!(old_step >= CUT - 1e-4, "the old share stepped: {old_step}");
+        // This branch's clearing path: rain (rainy, 0.88) to clear (pleasant, 0.29) over a 30 s fade,
+        // the weights eased by `step`, then the clear sky until the deck is gone. Where the deck's
+        // weight is in the eased band (under 0.02) the share moves under 0.001 a frame (the old one
+        // stepped by the weight itself, more than the cut, where the weight passed it).
+        let dt = 1.0f32 / 60.0;
+        let rain = AtmosphereInput {
+            real_secs: 0.0,
+            dt_secs: dt,
+            frozen_phase: None,
+            game_hours: 15.0,
+            interior: false,
+            weather_id: 10,
+            prev_id: None,
+            fade: 1.0,
+            cur_classification: 4,
+            prev_classification: None,
+            target_amount: 0.88,
+            instant_changes: 0,
+            // The plain path (no stretch, the fade's own fraction).
+            curve: 0.0,
+        };
+        let mut s = CloudAtmosphereState::default();
+        s.step(rain);
+        let deck = |s: &CloudAtmosphereState| s.weights[2] + s.weights[3];
+        assert!(deck(&s) > 0.5, "starts under the deck: {:?}", s.weights);
+        let (mut crossed, mut max_new) = (None, 0.0f32);
+        let mut prev = deck(&s);
+        for frame in 1..=(240 * 60) {
+            let t = frame as f32 * dt;
+            let fade = (t / 30.0).min(1.0);
+            s.step(AtmosphereInput {
+                real_secs: f64::from(t),
+                weather_id: 20,
+                prev_id: if fade < 1.0 { Some(10) } else { None },
+                fade,
+                cur_classification: 1,
+                prev_classification: if fade < 1.0 { Some(4) } else { None },
+                target_amount: 0.88 + (0.29 - 0.88) * fade,
+                ..rain
+            });
+            let now = deck(&s);
+            if prev > CUT && now <= CUT {
+                crossed = Some(t);
+            }
+            if prev.min(now) < FULL {
+                max_new = max_new.max((gain(prev) - gain(now)).abs());
+            }
+            prev = now;
+        }
+        let at = crossed.expect("the deck weight passes the cut as the sky clears");
+        assert!(at > 1.0, "not at the start: {at}");
+        assert!(max_new < 1e-3, "the share glides: {max_new}");
+        // A layer a weather change leaves behind: a storm (rainy, 0.88: the storm layer alone at
+        // the shipped rainstorm) turning overcast (cloudy, 0.88) over 30 s. The deck stays whole;
+        // the storm's weight, eased, never reaches 0, so a gate at `> 0.0` read its map on every
+        // deck sample for good. Gated on its share of the deck it closes just after the fade ends
+        // (about 30.2 s in an f64 model of `step`, which follows a fade at FADE_FOLLOW_TAU_SECS; 65 s
+        // with the 9 s ease alone); dropping it then moves the deck's normalised cover
+        // by its share times a map value in 0..1, so by less than the gate.
+        const LAYER_CUT: f32 = 0.005;
+        let mut s = CloudAtmosphereState::default();
+        s.step(rain);
+        assert!(s.weights[3] > 0.9, "a storm deck: {:?}", s.weights);
+        let mut closed = None;
+        for frame in 1..=(240 * 60) {
+            let t = frame as f32 * dt;
+            let fade = (t / 30.0).min(1.0);
+            s.step(AtmosphereInput {
+                real_secs: f64::from(t),
+                weather_id: 30,
+                prev_id: if fade < 1.0 { Some(10) } else { None },
+                fade,
+                cur_classification: 2,
+                prev_classification: if fade < 1.0 { Some(4) } else { None },
+                ..rain
+            });
+            assert!(deck(&s) > 0.9, "the deck stays at {t}: {:?}", s.weights);
+            if closed.is_none() && s.weights[3] <= LAYER_CUT * deck(&s) {
+                closed = Some(t);
+            }
+        }
+        let closed = closed.expect("the storm layer's gate closes");
+        assert!(closed > 30.0 && closed < 70.0, "the storm layer's gate closes at {closed} s");
+        assert!(s.weights[3] > 0.0, "the eased storm weight is not 0 after 240 s: {:?}", s.weights);
         // The real clearing path, rain (rainy) to clear (pleasant), the amount from 0.88 to 0.29 on
         // its shaped share: the deck weight passes the cut late in the fade, and the share glides.
         let (rain_cls, clear_cls) = (4u8, 1u8);
@@ -6431,10 +7147,15 @@ mod tests {
         assert!((0.6..0.95).contains(&at), "late in the fade: {at}");
         assert!(max_old >= CUT - 1e-3, "the old share stepped there: {max_old}");
         assert!(max_new < 1e-3, "the share glides: {max_new}");
-        // The three shaders: the same function and cut, the deck's share through it, and the deck's
-        // layers read at any weight above 0.
+        // The three shaders: the same function and cut, the deck's share through it, and each of the
+        // deck's layers read while its share of the deck is over the layer cut.
         let clean = |src: &'static str| src.replace('\r', "");
-        let fn_text = "const ARCH_DECK_CUT: f32 = 0.005;\nconst ARCH_DECK_FULL: f32 = 0.02;\n\nfn arch_deck_gain(w_deck: f32) -> f32 {\n    return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);\n}\n";
+        // The shaders' constants are the CPU's (`deck_gain`, `ground_deck_weights`): `{:?}` of an
+        // f32 is its shortest exact form, 0.005 and 0.02.
+        let fn_text = format!(
+            "const ARCH_DECK_CUT: f32 = {DECK_CUT:?};\nconst ARCH_DECK_FULL: f32 = {DECK_FULL:?};\n\nfn arch_deck_gain(w_deck: f32) -> f32 {{\n    return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);\n}}\n"
+        );
+        let layer_cut = format!("const ARCH_DECK_LAYER_CUT: f32 = {DECK_LAYER_CUT:?};");
         let (march, field, ibl) =
             (clean(include_str!("cloud_archetype_march.wesl")), clean(include_str!("cloud_shadow_field.wesl")), clean(include_str!("cloud_ibl.wesl")));
         for (name, src, share, cut, layers) in [
@@ -6442,16 +7163,47 @@ mod tests {
             ("field", &field, "(1.0 - w_deck) * sigma_cells + arch_deck_gain(w_deck) * sigma_deck;", "if w_deck > ARCH_DECK_CUT {", "d_uv, 2, 1.0"),
             ("ibl", &ibl, "(1.0 - w_deck) * sigma_cells + arch_deck_gain(w_deck) * sigma_deck, h_norm);", "if w_deck > ARCH_DECK_CUT {", "uv_d, 2, 2.0"),
         ] {
-            assert!(src.contains(fn_text) && src.contains(share) && src.contains(cut), "{name}");
+            assert!(src.contains(&fn_text) && src.contains(share) && src.contains(cut), "{name}");
+            assert!(src.contains(&layer_cut), "{name}: the layer cut");
             let at = src.find(layers).unwrap_or_else(|| panic!("{name}: {layers}"));
             let before = &src[..at];
             assert!(before.trim_end().ends_with("let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler,"), "{name}");
             let gate = &before[before.rfind("if w.z").unwrap_or_else(|| panic!("{name}: the overcast gate"))..];
-            assert!(gate.starts_with("if w.z > 0.0 {"), "{name}: {gate}");
+            assert!(gate.starts_with("if w.z > ARCH_DECK_LAYER_CUT * w_deck {"), "{name}: {gate}");
             let storm = &src[at..];
             let gate = &storm[storm.find("if w.w").unwrap_or_else(|| panic!("{name}: the storm gate"))..];
-            assert!(gate.starts_with("if w.w > 0.0 {"), "{name}: {gate}");
+            assert!(gate.starts_with("if w.w > ARCH_DECK_LAYER_CUT * w_deck {"), "{name}: {gate}");
         }
+        // The fourth consumer, the CPU ground shadow map: its deck layers' weights by the same rule.
+        // None at or under the cut (before, a layer kept its shade down to a weight of 1e-4).
+        for w in [[0.996f32, 0.0, 0.004, 0.0], [0.996, 0.0, 0.002, 0.002], [0.99, 0.006, 0.0, 0.004]] {
+            assert_eq!(ground_deck_weights(w), [0.0; 2], "{w:?}");
+        }
+        for i in 0..=200 {
+            let w_deck = 0.005 + 0.995 * i as f32 / 200.0;
+            for storm in [0.0f32, 0.3, 1.0] {
+                let w = [1.0 - w_deck, 0.0, w_deck * (1.0 - storm), w_deck * storm];
+                let g = ground_deck_weights(w);
+                // The deck's share as the shaders take it (`arch_deck_gain`), across both layers.
+                assert!((g[0] + g[1] - gain(w[2] + w[3])).abs() <= 1e-6, "{w:?}: {g:?}");
+                // From the full weight up, the weights themselves bit for bit: a steady deck's
+                // ground shade as before.
+                if w[2] + w[3] >= FULL {
+                    assert_eq!(g, [w[2], w[3]], "{w:?}");
+                }
+            }
+        }
+        // A layer under its share of the deck is dropped, the other kept, as the shaders' gates.
+        assert_eq!(ground_deck_weights([0.0, 0.0, 0.004, 0.996]), [0.0, 0.996]);
+        assert_eq!(ground_deck_weights([0.0, 0.0, 0.996, 0.004]), [0.996, 0.0]);
+        assert_eq!(ground_deck_weights([0.0, 0.0, 0.006, 0.994]), [0.006, 0.994]);
+        // The ground map's deck loop takes those weights, not the raw ones.
+        let rs = clean(include_str!("cloud_archetypes.rs"));
+        let body = &rs[rs.find("pub fn compose_shadow_map_lab(").expect("compose_shadow_map_lab")..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        assert!(body.contains("let deck_w = ground_deck_weights(weights);"), "the ground map's deck weights");
+        assert!(body.contains("for (k, &w) in deck_w.iter().enumerate().map(|(j, w)| (j + 2, w)) {"), "its deck loop");
+        assert!(!body.contains(".skip(2)"), "no raw deck weights");
     }
 
     /// #5492: the shaped path only while the volume is drawn; otherwise the cloud terms take the

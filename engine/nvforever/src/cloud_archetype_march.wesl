@@ -93,7 +93,10 @@ struct CloudArchetypeUniform {
     lab11: vec4<f32>,
     // LAB per-cloud range (0 every cloud alike): x varsoft; yzw unused (0).
     lab12: vec4<f32>,
-    // Unused (0): its slot is kept so the slots after it keep their places.
+    // x LAB softshade (`arch_light_tap_dist`), y LAB fringe (`arch_density_cells`),
+    // z LAB overhaze (`nvf_archetype_over_haze` -> medium_trace.wesl `medium_apply_aerial`),
+    // w LAB highbreak (`arch_eval_high` / `arch_high_cell_density_soft`). The slot keeps the
+    // slots after it in their places.
     pad13: vec4<f32>,
     // LAB per-cloud body (0 every cloud alike, no second lattice): x the depth of the thinning
     // (vardens), y the carve's own share (varcarve), z varwarp, w varmix.
@@ -168,6 +171,12 @@ fn nvf_archetype_horizon_colour(sky_preset: vec2<f32>) -> vec3<f32> {
 // the rain and overcast deck at 1].
 fn nvf_archetype_deck_fog() -> f32 {
     return clamp(vc_arch.lab20.w, 0.0, 1.0) * arch_deck_share();
+}
+
+// LAB overhaze (pad13.z; 0 off): overhead aerial-haze relief for high clouds (medium_trace.wesl
+// `medium_apply_aerial`), 0..1; 0 leaves the old path untouched.
+fn nvf_archetype_over_haze() -> f32 {
+    return clamp(vc_arch.pad13.z, 0.0, 1.0);
 }
 
 // Bent spherical shell height above the cloud base (`y_above`), matching NVForever's horizon bend.
@@ -334,11 +343,11 @@ fn arch_density_deck(
     let uv = (pos.xz + lean + bulge * (2200.0 * smoothstep(0.0, 0.25, h_norm))) * vc_arch.map_xform.z + vc_arch.map_xform.xy;
     let cov_gain = mix(0.76, 1.18, smoothstep(0.08, 0.90, vc_arch.map_xform.w));
     var m = vec3<f32>(0.0);
-    if w.z > 0.0 {
+    if w.z > ARCH_DECK_LAYER_CUT * w_deck {
         let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv, 2, map_mip).rgb;
         m += (w.z / w_deck) * vec3<f32>(clamp(d.r * cov_gain, 0.0, 1.0), d.g, d.b);
     }
-    if w.w > 0.0 {
+    if w.w > ARCH_DECK_LAYER_CUT * w_deck {
         let a = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv, 3, map_mip).rgb;
         m += (w.w / w_deck) * vec3<f32>(clamp(a.r * cov_gain, 0.0, 1.0), a.g, a.b);
     }
@@ -523,6 +532,28 @@ const ARCH_RAMP_FLOOR: f32 = 0.15;
 // The share of the profile D over which the LAB vapour fades in from the profile's contour [design:
 // a tenth, narrower than the vapour's own reach of about 0.2 of D at the shipped 0.3].
 const ARCH_VAPOUR_FADE: f32 = 0.1;
+// LAB fringe (pad13.y; 0 off, 1 shipped: "full edge fill", against the curled wisps, hooked tufts,
+// at cloud edges seen from below) [design]: in the outer edge band (`raw1` below `ARCH_FRINGE_HI`,
+// full at or below `ARCH_FRINGE_LO`) replace the mip-0 wisp channels' thin |perlin| sheets with a
+// coarser-mip (`+ ARCH_FRINGE_MIP`) mix of the detail volume's wisp and billow channels
+// (`ARCH_FRINGE_BILLOW` billow share), each centred on its own mean (`carve.y`, `carve.z`) and
+// re-centred on `carve.y` at contrast `ARCH_FRINGE_CONTRAST`. Sampling coarser merges the 12-cell
+// Worley spheres (A) that beaded into detached popcorn and blurs away the fine zero-crossing
+// sheets (G) that curled into hooks, while keeping irregular 4-cell Perlin + merged billow breakup
+// with softer effective variance (so detached outliers fade out through the vapour/toe falloff
+// instead of clamping to 0 as firm balls) and preserving the far-mip mean. Curl is kept at
+// `ARCH_FRINGE_CURL_KEEP` to shear the coarse clumps into torn shreds without hooking. Detail
+// reads per detailed sample [code]: the body (`fringe_w` 0) 1, the old read; the band
+// (`fringe_w > 0`) 2, the fine read and the coarse one, except where the band is full
+// (`fringe_w` 1: fringe 1, `raw1` at or under the cut) and the billow share `f_bil` is 0, where
+// the fine read is weighed by 0 and skipped: 1, the coarse read alone. Zero extra reads and exact
+// old float ops when `fringe == 0`.
+const ARCH_FRINGE_LO: f32 = 0.0;
+const ARCH_FRINGE_HI: f32 = 0.28;
+const ARCH_FRINGE_MIP: f32 = 1.5;
+const ARCH_FRINGE_BILLOW: f32 = 0.50;
+const ARCH_FRINGE_CONTRAST: f32 = 1.35;
+const ARCH_FRINGE_CURL_KEEP: f32 = 0.45;
 
 // LAB per-cloud values [design]: value noise on a lattice of ARCH_CLOUD_CELLS cells across the
 // archetype maps' repeat (13: about 21,500 units, a cloud's size), read in the maps' own drifting coordinates
@@ -998,10 +1029,44 @@ fn arch_density_cells(
             let curl_mip = clamp(log2(foot / ARCH_CURL_TEXEL) + 0.5, 0.0, 6.0);
             let c_xz = textureSampleLevel(vc_curl_map, vc_repeat_sampler, (pd.xz + pos.y * vec2<f32>(0.55, 0.45)) * ARCH_INV_CURL, curl_mip).rg * 2.0 - 1.0;
             let c_xy = textureSampleLevel(vc_curl_map, vc_repeat_sampler, vec2<f32>(pd.x + pd.z * 0.5, pd.y) * ARCH_INV_CURL, curl_mip).rg * 2.0 - 1.0;
-            let body_keep = max(mix(vc_arch.shape.w, 1.0, wisp) * (1.0 - 0.55 * s1 * (1.0 - wisp)), 0.0);
+            var body_keep: f32 = max(mix(vc_arch.shape.w, 1.0, wisp) * (1.0 - 0.55 * s1 * (1.0 - wisp)), 0.0);
+            let fringe: f32 = clamp(vc_arch.pad13.y, 0.0, 1.0);
+            var fringe_w: f32 = 0.0;
+            if fringe > 0.0 {
+                fringe_w = fringe * (1.0 - smoothstep(ARCH_FRINGE_LO, ARCH_FRINGE_HI, raw1));
+                if fringe_w > 0.0 {
+                    body_keep = body_keep * mix(1.0, ARCH_FRINGE_CURL_KEEP, fringe_w);
+                }
+            }
             pd += vec3<f32>(c_xz.x + 0.5 * c_xy.x, 0.25 * c_xy.y, c_xz.y) * (ARCH_WISP_AMP * vc_arch.lab2.z * body_keep);
-            let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, max(detail_mip, 0.0));
-            let live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);
+            let detail_lod: f32 = max(detail_mip, 0.0);
+            var live: f32 = 0.0;
+            if fringe_w > 0.0 {
+                let e_c: vec4<f32> = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod + ARCH_FRINGE_MIP);
+                let w_c: f32 = mix(e_c.r, e_c.g, ARCH_DETAIL_WISP_MIX);
+                let b_c: f32 = mix(e_c.b, e_c.a, ARCH_DETAIL_BILLOW_MIX);
+                let delta_c: f32 = mix(w_c - vc_arch.carve.y, b_c - vc_arch.carve.z, ARCH_FRINGE_BILLOW);
+                let w_fringe: f32 = clamp(vc_arch.carve.y + delta_c * ARCH_FRINGE_CONTRAST, 0.0, 1.0);
+                // The fine read enters `live` by (1 - fringe_w) (its wisp, through `w_use`) and by
+                // f_bil (its billow): with the band full (fringe 1, raw1 at or under the cut) and no
+                // billow share (f_bil 0: there wisp 5/12 or more) both are 0 and the read is
+                // skipped, so the band's outer part takes the one coarse read. `live` is then
+                // `w_fringe`: what mix(mix(w_raw, w_fringe, 1.0), b_raw, 0.0) gives by WGSL's
+                // `x * (1 - t) + y * t` [code]; a backend that forms mix as `x + t * (y - x)` may
+                // have rounded it to within one ulp of it [hypothesis].
+                if fringe_w >= 1.0 && f_bil <= 0.0 {
+                    live = w_fringe;
+                } else {
+                    let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod);
+                    let w_raw: f32 = mix(e.r, e.g, ARCH_DETAIL_WISP_MIX);
+                    let b_raw: f32 = mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX);
+                    let w_use: f32 = mix(w_raw, w_fringe, fringe_w);
+                    live = mix(w_use, b_raw, f_bil);
+                }
+            } else {
+                let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod);
+                live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);
+            }
             n_d = mix(live, n_d, smoothstep(3.0, 4.5, detail_mip));
         }
         n_d_billow = n_d;
@@ -1063,6 +1128,19 @@ const ARCH_DECK_FULL: f32 = 0.02;
 fn arch_deck_gain(w_deck: f32) -> f32 {
     return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);
 }
+
+// A layer of the deck (overcast `w.z`, storm `w.w`) is read while its share of the deck's weight
+// is over ARCH_DECK_LAYER_CUT. The CPU eases the weights exponentially (`slew_toward`), so a layer a
+// weather change leaves behind never reaches exactly 0: gated at `> 0.0` it was read on every deck
+// sample for good. The deck's cover is the layers' maps weighted by their shares (`w.z / w_deck`,
+// `w.w / w_deck`) and each map value is in 0..1, so dropping a layer under the gate moves the
+// normalised cover (and its other two channels) by less than the gate: no visible step [hypothesis].
+// Anything the old absolute gate (`w.z > 0.005`) read is still read (`w_deck <= 1`). After a 30 s
+// change from storm to overcast the storm layer's gate closes just after the fade ends, the weights
+// following a fade closely (about 65 s after it began with the 9 s ease alone; cloud_archetypes.rs
+// `the_deck_fades_out_at_its_cut`) [design]. The same gate in
+// cloud_shadow_field.wesl and cloud_ibl.wesl.
+const ARCH_DECK_LAYER_CUT: f32 = 0.005;
 
 // Returns vec3(extinction_density, local_h_norm, ambient_height_lift): the cell path and the
 // deck path mixed by the deck's share of the weights; the height and the lift are those of
@@ -1149,6 +1227,32 @@ fn arch_under_light(tau_above: f32, sky_top: vec3<f32>) -> vec3<f32> {
     return clamp(vc_arch.lab21.y, 0.0, 2.0) * (sky_top * clamp(t_rel, 0.30, 1.6) + arch_sky_horizon * 0.10);
 }
 
+// LAB softshade (pad13.x; 0 the point tap as before, and shipped: no visible difference in
+// from-below sweeps [observed: stills of 13 Dec 2026, softshade 0 against 0.45]): the footprint the
+// medium-scale sun-ward light tap reads the clouds at. That tap stands for the light coming
+// through about ARCH_TAP_CONE of its 1,400 units of cloud, but read at the view's own level of
+// detail it is a point. The cause the key was made for [hypothesis: read from the shader, not
+// isolated in a capture]: where the tap crosses a smooth lobe's surface (its shape alone, no
+// detail) the light steps from lit to fully shaded (its optical depth, times the billow gain,
+// takes the light to a few percent), and the step traces the lobe's surface as a long crisp curve
+// inside a cloud seen from below. Read at a footprint as wide as the tap's own distance (the shape volume a
+// level of about 2.5 coarser at 1,400 units, the maps' a level coarser), the tap's density changes
+// over about its own distance, so the terminator turns over some 1,400 units instead of a few
+// hundred. The detailed near tap (480 units) is not changed: it carries the fine billow relief.
+// The fair and broken skies only: the overcast and storm deck (approved with the point tap) keeps
+// it, by the deck's share of the sky.
+const ARCH_TAP_CONE: f32 = 1.0;
+
+fn arch_light_tap_dist(dist: f32, sd: f32) -> f32 {
+    // Off (pad13.x at or under 0, as shipped): the mix's weight below is 0 and it gives `dist + sd`
+    // exactly (`x * (1 - 0) + y * 0`, or `x + 0 * (y - x)`), so the cone is not worked out.
+    if vc_arch.pad13.x <= 0.0 {
+        return dist + sd;
+    }
+    let cone = ARCH_TAP_CONE * sd / ARCH_FOOT_PER_UNIT;
+    return mix(dist + sd, max(dist + sd, cone), clamp(vc_arch.pad13.x, 0.0, 1.0) * (1.0 - arch_deck_share()));
+}
+
 // 6-step exponentially-spaced sun shadow march (tight near taps catch individual 3D Worley
 // cauliflower billows and protruding edge tufts!) + 3-octave Bauer multi-scattering lighting.
 fn arch_eval_light(
@@ -1189,7 +1293,7 @@ fn arch_eval_light(
             // Medium-scale puff-on-puff shadow uses `detailed = false` (128^3 shape volume only),
             // skipping 2x curl + 64^3 detail fetches while keeping crisp sculpted billow contrast.
             let sd1 = 1400.0;
-            let s1 = arch_sample_density(pos + ldir * sd1, cam_xz, dist + sd1, false, noise_base, noise_sampler, noise_erosion).x;
+            let s1 = arch_sample_density(pos + ldir * sd1, cam_xz, arch_light_tap_dist(dist, sd1), false, noise_base, noise_sampler, noise_erosion).x;
             tau_local += s1 * 1250.0;
             handoff = 2200.0;
         }
@@ -1570,6 +1674,28 @@ const ARCH_HIGH_CELL_SHEAR_ACROSS: f32 = 150.0;
 const ARCH_HIGH_CELL_ROUND_COARSE: f32 = 1.10;
 const ARCH_HIGH_CELL_ROUND_FINE: f32 = 1.05;
 const ARCH_HIGH_ALPHA_MAX: f32 = 0.35;
+// LAB highbreak (pad13.w; 0 off, the old path bit for bit, no extra read at any value) [design]:
+// seen from below, the patches of the high layer's cells were overlapping round discs of one size
+// (each from one fine cell layer, eroded at the margin into a tuft of its own and squared to a
+// firm rim) on a continuous pale haze, which read as procedural noise. `arch_high_cell_density_soft`
+// changes two things. The margin: the erosion field takes `ARCH_HIGH_SOFT_ERODE_COARSE` of the
+// coarser cells, so the tufts at a patch's margin come in mixed sizes and join; its window is
+// wider (`ARCH_HIGH_SOFT_ERODE_LO`..`HI`), so a tuft thins out instead of ending at a rim; and the
+// squaring at the margin drops to `ARCH_HIGH_SOFT_SQUARE`. The interior: the fine term moves
+// `ARCH_HIGH_SOFT_FLAKE` of the way to the overlap of the two fine layers (`min(c_mid, c_fine)`:
+// two inverted Worley reads at non-harmonic scales, rotated against each other), so a flake
+// stands where both are high, smaller and irregular, and a disc of one layer alone no longer
+// does; the fill threshold's lower edge rises by `ARCH_HIGH_SOFT_GAP`, so sky shows between the
+// flakes; and the haze under them keeps `ARCH_HIGH_SOFT_VEIL` of its density. Every term is
+// scaled by `keep_fine`: with `keep_fine` 0 (cells too far to resolve, the horizon) the function
+// equals the shipped one, at the margin and in the interior alike. No texture read is added.
+const ARCH_HIGH_SOFT_ERODE_COARSE: f32 = 0.6;
+const ARCH_HIGH_SOFT_ERODE_LO: f32 = 0.06;
+const ARCH_HIGH_SOFT_ERODE_HI: f32 = 0.94;
+const ARCH_HIGH_SOFT_SQUARE: f32 = 0.15;
+const ARCH_HIGH_SOFT_FLAKE: f32 = 0.8;
+const ARCH_HIGH_SOFT_GAP: f32 = 0.08;
+const ARCH_HIGH_SOFT_VEIL: f32 = 0.45;
 
 // The high layer's shell hit along the ray, or -1 (looking down, or beyond 420,000 units).
 fn arch_high_hit(origin: vec3<f32>, dir: vec3<f32>) -> f32 {
@@ -1647,6 +1773,55 @@ fn arch_high_cell_density(
     let tex_contrast = mix(0.28, 0.94, smoothstep(0.18, 0.82, contrast_noise)) * (0.25 + 0.75 * keep_coarse);
     let veil_base = env * env * mix(0.52, 0.12, tex_contrast);
     let clump_gain = mix(0.45, 0.96, tex_contrast) * (0.68 + 0.52 * cluster_noise);
+    return clamp(veil_base + env * clump_gain * tufts, 0.0, 1.0);
+}
+
+// The cells' density made airy (`highbreak`, pad13.w): `arch_high_cell_density` with the margin
+// softened (scaled by the margin) and the interior broken into flakes with sky between them, all
+// scaled by `keep_fine` (see ARCH_HIGH_SOFT_* above). Where the cells are not resolved it returns
+// the shipped value [design].
+fn arch_high_cell_density_soft(
+    env: f32,
+    cell_big: f32,
+    cell_mid: f32,
+    cell_med2: f32,
+    cell_fine: f32,
+    size_noise: f32,
+    cluster_noise: f32,
+    contrast_noise: f32,
+    foot_h: f32,
+    scale: f32,
+) -> f32 {
+    let keep_fine: f32 = 1.0 - smoothstep(320.0 * scale, 1050.0 * scale, foot_h);
+    let keep_coarse: f32 = 1.0 - smoothstep(900.0 * scale, 2600.0 * scale, foot_h);
+    let c_big: f32 = mix(0.5, cell_big, keep_coarse);
+    let c_med2: f32 = mix(0.5, cell_med2, keep_coarse);
+    let c_mid: f32 = mix(0.5, cell_mid, keep_fine);
+    let c_fine: f32 = mix(0.5, cell_fine, keep_fine);
+
+    let size_mod: f32 = smoothstep(0.18, 0.82, size_noise);
+    let group_mix: f32 = 0.35 + 0.35 * smoothstep(0.20, 0.80, cluster_noise);
+    let coarse_c: f32 = mix(c_med2, c_big, group_mix);
+    let fine_c: f32 = mix(c_fine, c_mid, group_mix);
+    let flake: f32 = min(c_mid, c_fine);
+    let fine_use: f32 = mix(fine_c, flake, ARCH_HIGH_SOFT_FLAKE * keep_fine);
+    let raw_cell: f32 = mix(coarse_c, fine_use, 0.22 + 0.56 * size_mod);
+
+    let fill_shift: f32 = (cluster_noise - 0.5) * 0.14;
+    let c_soft: f32 = smoothstep(0.16 + ARCH_HIGH_SOFT_GAP * keep_fine, 0.84, raw_cell + fill_shift);
+    let margin: f32 = 1.0 - smoothstep(0.14, 0.72, env);
+    let square: f32 = 0.30 + margin * mix(0.55, ARCH_HIGH_SOFT_SQUARE, keep_fine);
+    let c_puff: f32 = mix(c_soft, c_soft * c_soft, square);
+
+    let erode_fine: f32 = 0.55 * c_fine + 0.45 * c_mid;
+    let erode_src: f32 = mix(erode_fine, coarse_c, ARCH_HIGH_SOFT_ERODE_COARSE);
+    let erode_raw: f32 = smoothstep(ARCH_HIGH_SOFT_ERODE_LO, ARCH_HIGH_SOFT_ERODE_HI, erode_src);
+    let margin_erode: f32 = mix(1.0, erode_raw, margin * 0.82 * keep_fine);
+    let tufts: f32 = c_puff * margin_erode;
+
+    let tex_contrast: f32 = mix(0.28, 0.94, smoothstep(0.18, 0.82, contrast_noise)) * (0.25 + 0.75 * keep_coarse);
+    let veil_base: f32 = env * env * mix(0.52, 0.12, tex_contrast) * mix(1.0, ARCH_HIGH_SOFT_VEIL, keep_fine);
+    let clump_gain: f32 = mix(0.45, 0.96, tex_contrast) * (0.68 + 0.52 * cluster_noise);
     return clamp(veil_base + env * clump_gain * tufts, 0.0, 1.0);
 }
 
@@ -1806,7 +1981,24 @@ fn arch_eval_high(origin: vec3<f32>, dir: vec3<f32>, t: f32, cos_t: f32, noise_s
             foot_h,
             scale,
         );
-        shape += w_cell * cell_d;
+        var cell_out: f32 = cell_d;
+        let high_break: f32 = clamp(vc_arch.pad13.w, 0.0, 1.0);
+        if high_break > 0.0 {
+            let soft_d: f32 = arch_high_cell_density_soft(
+                env,
+                1.0 - e_c1.b,
+                1.0 - e_c1.a,
+                1.0 - e_c2.b,
+                1.0 - e_c2.a,
+                wm.a,
+                wm.b,
+                contrast_noise,
+                foot_h,
+                scale,
+            );
+            cell_out = mix(cell_d, soft_d, high_break);
+        }
+        shape += w_cell * cell_out;
     }
     // 4. Anisotropic cirrus fibres: three fanned, non-harmonic wind-stretched noise scales plus
     // an upwind mid-scale head read for denser generating heads tapering downwind. Rotate into each
