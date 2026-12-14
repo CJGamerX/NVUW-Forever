@@ -303,6 +303,18 @@ pub(crate) fn fade_length_hours(w: &Weather, override_secs: Option<f32>, stretch
     }
 }
 
+/// The log's words for the real time a fade of `length` game hours takes at `time_scale` (game
+/// seconds per real second): its seconds, or with the game's clock stopped (TimeScale 0, which
+/// the game allows) that it waits for the clock, not an infinite or not-a-number count of seconds
+/// (`fade_length_hours` holds the length itself finite there) [design, #5492].
+fn fade_length_words(length: f32, time_scale: f32) -> String {
+    if time_scale.is_finite() && time_scale > 0.0 {
+        format!("{:.1} s at TimeScale {time_scale:.0}", length * 3600.0 / time_scale)
+    } else {
+        "waiting while the game's clock is stopped (TimeScale not above 0)".to_string()
+    }
+}
+
 /// Transparent sky parts are drawn before everything else. Bevy sorts transparent meshes
 /// by view-space z plus depth bias, ascending, and that value grows towards the camera
 /// [documented: bevy_core_pipeline 0.19 Transparent3d], so a large negative bias draws the
@@ -1849,15 +1861,10 @@ impl SkyState {
         }
         let length = self.fade_length_hours();
         if self.fade_length_logged != Some(length) && (self.stretch_fade || self.fade_length_logged.is_some()) {
-            let seconds = length * 3600.0 / self.time_scale_now();
+            let real = fade_length_words(length, self.time_scale_now());
             match self.fade_length_logged {
-                None => info!("weather: the fade takes {length:.4} game hours, {seconds:.1} s at TimeScale {:.0} ({})", self.time_scale_now(), self.fade_length_reason()),
-                Some(_) => info!(
-                    "weather: the fade under way, {:.0} % done, now takes {length:.4} game hours, {seconds:.1} s at TimeScale {:.0} ({})",
-                    self.fade * 100.0,
-                    self.time_scale_now(),
-                    self.fade_length_reason()
-                ),
+                None => info!("weather: the fade takes {length:.4} game hours, {real} ({})", self.fade_length_reason()),
+                Some(_) => info!("weather: the fade under way, {:.0} % done, now takes {length:.4} game hours, {real} ({})", self.fade * 100.0, self.fade_length_reason()),
             }
             self.fade_length_logged = Some(length);
         }
@@ -5194,6 +5201,17 @@ mod tests {
             assert_eq!((sky.raining(), sky.rain_on_water()), (stretched, stretched), "half way (the rain to 200 / 255), stretched {stretched}");
             sky.advance_fade(0.4 * length);
             assert!(!sky.raining() && !sky.rain_on_water(), "past the share: {}", sky.fade);
+        }
+    }
+
+    /// #5492: the fade's length in the log reads as seconds at a running TimeScale (the smoke
+    /// scenario's words) and never as an infinite or not-a-number count with the clock stopped.
+    #[test]
+    fn the_fade_length_words_hold_at_timescale_0() {
+        assert_eq!(fade_length_words(1.0, 30.0), "120.0 s at TimeScale 30");
+        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let words = fade_length_words(1.0, scale);
+            assert!(!words.contains("inf") && !words.contains(" s at") && words.contains("stopped"), "{scale}: {words}");
         }
     }
 
