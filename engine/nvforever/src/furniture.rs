@@ -336,9 +336,10 @@ impl Furnishings {
 
     /// Decide how `who`, standing at `from` (game space), uses `furniture`. `game`
     /// answers the idle conditions that are about the game's state ([`game_value`]).
-    fn plan(&mut self, world: &WorldData, ctx: &mut ActorCtx, furniture: u32, from: [f32; 3], who: Who, game: furn::World) -> Result<Plan, PlanError> {
+    #[allow(clippy::too_many_arguments)]
+    fn plan(&mut self, world: &WorldData, sim: Option<&nvf_play::sim::SimState>, ctx: &mut ActorCtx, furniture: u32, from: [f32; 3], who: Who, game: furn::World) -> Result<Plan, PlanError> {
         let missing = |what: &str| refused(Refusal::MissingContent, what);
-        let placed = world.index.placement(world.lo, world.schema, furniture).ok_or_else(|| missing("no such reference"))?;
+        let placed = placed_at(world, sim, furniture).ok_or_else(|| missing("no such reference"))?;
         let base = placed.base.ok_or_else(|| missing("no base"))?;
         let record = self.bases.get(&base).ok_or_else(|| missing("not furniture"))?.clone();
         let model = record.model.clone().ok_or_else(|| missing("the furniture has no model"))?;
@@ -378,8 +379,8 @@ impl Furnishings {
 
     /// Whether `furniture` is a bed by its base's marker flags (bit 31, "sleep":
     /// furniture.md §1) that nobody but `who` uses.
-    fn free_bed(&self, world: &WorldData, furniture: u32, who: u32) -> bool {
-        let Some(base) = world.index.placement(world.lo, world.schema, furniture).and_then(|p| p.base) else { return false };
+    fn free_bed(&self, world: &WorldData, sim: Option<&nvf_play::sim::SimState>, furniture: u32, who: u32) -> bool {
+        let Some(base) = placed_at(world, sim, furniture).and_then(|p| p.base) else { return false };
         self.bases.get(&base).is_some_and(Furniture::sleep) && self.users.get(&furniture).is_none_or(|us| us.iter().all(|(_, u)| *u == who))
     }
 
@@ -416,6 +417,31 @@ impl Furnishings {
             }
         }
     }
+}
+
+/// Where `furniture` stands: its placement in the plugins, else, for a reference the game
+/// made at run time (the arm-wrestling table's chairs, `nvf_play::armwrestle`), the
+/// simulation's own pose and base [design: created furniture is used as placed].
+fn placed_at(world: &WorldData, sim: Option<&nvf_play::sim::SimState>, furniture: u32) -> Option<fnv_world::placed::Placement> {
+    if let Some(p) = world.index.placement(world.lo, world.schema, furniture) {
+        return Some(p);
+    }
+    let s = sim?.world.peek(FormId(furniture))?;
+    Some(fnv_world::placed::Placement {
+        form_id: furniture,
+        sig: *b"REFR",
+        flags: 0,
+        base: Some(s.base.0),
+        position: s.pos,
+        rotation: s.rot,
+        scale: s.scale.unwrap_or(1.0),
+        enable_parent: None,
+        open_by_default: false,
+        teleport: false,
+        emittance: None,
+        imposter: false,
+        primitive: false,
+    })
 }
 
 pub fn log_startup(mut f: ResMut<Furnishings>) {
@@ -570,6 +596,16 @@ impl OnFurniture {
         matches!(self.stage, Stage::Using(_))
     }
 
+    /// On it, neither getting on nor getting off.
+    pub fn on(&self) -> bool {
+        matches!(&self.stage, Stage::Using(u) if u.state() == state::ON)
+    }
+
+    /// Getting off it (its getting-off clip playing).
+    pub fn getting_off(&self) -> bool {
+        matches!(&self.stage, Stage::Using(u) if u.state() == state::GETTING_OFF)
+    }
+
     /// Getting off it, or asked to while still getting on.
     pub fn leaving(&self) -> bool {
         matches!(&self.stage, Stage::Using(u) if u.phase == Phase::GettingOff || u.leave_wanted)
@@ -682,7 +718,7 @@ pub fn drive_actors(
     fallen: Query<(), Fallen>,
 ) {
     let dt = time.delta_secs().min(0.1);
-    let mut place_actor = |script: &mut Option<ResMut<ScriptState>>, residents: &mut Option<ResMut<crate::residents::Residents>>, reference, t: &mut Mut<Transform>, origin: Vec3, frame: Frame| {
+    let place_actor = |script: &mut Option<ResMut<ScriptState>>, sim: &mut Option<ResMut<SimState>>, residents: &mut Option<ResMut<crate::residents::Residents>>, reference, t: &mut Mut<Transform>, origin: Vec3, frame: Frame| {
         let translation = Vec3::from_array(frame.pos) - origin;
         let rotation = rotation(frame.heading);
         if t.translation != translation || t.rotation != rotation {
@@ -721,7 +757,7 @@ pub fn drive_actors(
         let female = actor_world.as_deref().and_then(|w| w.actors.npcs.get(&FormId(rig.base))).is_some_and(|n| n.female);
         let who = Who { reference: rig.reference, base: rig.base, female };
         let game = GameAnswers::new(&mut script, who.reference);
-        let plan = f.plan(&world, &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game.value(func, p)).and_then(|p| {
+        let plan = f.plan(&world, sim.as_deref(), &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game.value(func, p)).and_then(|p| {
             // A clip that does not fit is refused here rather than posed wrongly, before
             // the furniture is taken: anything that gets past the AI's choice
             // (`fnv_ai::furniture`), and `--npc-sit`.
@@ -762,7 +798,7 @@ pub fn drive_actors(
                 // update has the actor on, in the loop (scripts are told as for any use).
                 let (stage, pose) = if at_once {
                     tell_scripts(&mut script, rig.reference, Some((&plan, state::GETTING_ON)));
-                    place_actor(&mut script, &mut residents, rig.reference, &mut t, origin, plan.seated_frame());
+                    place_actor(&mut script, &mut sim, &mut residents, rig.reference, &mut t, origin, plan.seated_frame());
                     (Stage::Using(Use::begin(FormId(plan.furniture), FormId(plan.base), plan.entry, 0.0)), Some((get_on.clone(), 0.999)))
                 } else {
                     (Stage::Approach(Approach::new(from, Frame { pos: plan.entry.pos, heading: plan.entry.heading })), None)
@@ -969,7 +1005,7 @@ pub fn drive_actors(
             }
         }
         if let Some(frame) = placed {
-            place_actor(&mut script, &mut residents, on.who.reference, &mut t, on.origin, frame);
+            place_actor(&mut script, &mut sim, &mut residents, on.who.reference, &mut t, on.origin, frame);
         }
     }
 }
@@ -1046,6 +1082,7 @@ pub fn drive_player(
     mut models: ModelCtx,
     mut script: Option<ResMut<ScriptState>>,
     (mut hud, mut rest, lie_down): (ResMut<nvf_play::activate::HudMessage>, MessageWriter<nvf_play::wait::OpenWait>, Res<nvf_play::furniture::LieDownInBeds>),
+    sim: Option<Res<nvf_play::sim::SimState>>,
 ) {
     let Some(mut f) = f else { return };
     let dt = time.delta_secs().min(0.1);
@@ -1061,11 +1098,11 @@ pub fn drive_player(
             Some(_) => {}
             // Lie Down in Beds off: the Sleep menu opens at once (#7423). A bed someone
             // else is in falls through to the plan, which refuses it as in use.
-            None if !lie_down.0 && f.free_bed(&world, reference, who.reference) => {
+            None if !lie_down.0 && f.free_bed(&world, sim.as_deref(), reference, who.reference) => {
                 info!("furniture: the player activated the bed {reference:08X}; the Sleep menu opens without lying down (Lie Down in Beds off)");
                 rest.write(nvf_play::wait::OpenWait { bed: Some(reference), ..Default::default() });
             }
-            None => match f.plan(&world, &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p)) {
+            None => match f.plan(&world, sim.as_deref(), &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p)) {
                 // Beds as seats (Lie Down in Beds on): the player lies down as a sleeping
                 // actor does [owner request 2026-10-10]; the Sleep menu opens once lying.
                 Ok(plan) => {
