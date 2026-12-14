@@ -659,7 +659,7 @@ fn gather(
         quest_door_cache.sync_serial((sim.world.lock_serial(), sim.world.presence_serial()));
         for c in st.marked_targets() {
             let graph = graph.get_or_insert_with(|| DoorGraph::build(sim.refs));
-            let Some((pos, door)) = quest_mark_at(&sim, loc, graph, &mut quest_door_cache.routes, c.target, c.ignores_locks) else { continue };
+            let Some((pos, door)) = quest_mark_at(&sim, loc, graph, &mut quest_door_cache.routes, c.target, c.at, c.ignores_locks) else { continue };
             let itself = door.is_none();
             // The player's tweak: quest targets past this far are left off [design: docs/design/tweaks.md].
             if quest_reach > 0.0 && (pos[0] - feet[0]).hypot(pos[1] - feet[1]) > quest_reach {
@@ -684,7 +684,7 @@ fn gather(
                 shown += 1;
             }
             // A target that walks is followed by its body; a door stays.
-            let body = (itself && bodies.contains_key(&c.target.0)).then_some(c.target.0);
+            let body = (itself && c.at.is_none() && bodies.contains_key(&c.target.0)).then_some(c.target.0);
             let rise = if quest_height { rise_of(pos[2] - feet[2]) } else { 0 };
             found_near.push(Near { mark: Mark::Quest, at: [pos[0], pos[1]], body, rise });
         }
@@ -703,7 +703,7 @@ fn gather(
                         fnv_codemod::phase2c1::ObjectiveTarget::RefTarget(raw_ref) => {
                             let resolved = p2c.as_deref().map(|b| b.resolve_world_ref(raw_ref)).unwrap_or(raw_ref);
                             let graph = graph.get_or_insert_with(|| DoorGraph::build(sim.refs));
-                            quest_mark_at(&sim, loc, graph, &mut quest_door_cache.routes, FormId(resolved), false)
+                            quest_mark_at(&sim, loc, graph, &mut quest_door_cache.routes, FormId(resolved), None, false)
                                 .map(|(p, door)| (p, door.is_none().then_some(resolved).filter(|id| bodies.contains_key(id))))
                         }
                     };
@@ -841,16 +841,14 @@ fn quest_mark_at(
     graph: &DoorGraph,
     routes: &mut std::collections::HashMap<(QuestPlace, QuestPlace, bool), Option<FormId>>,
     target: FormId,
+    at: Option<(FormId, [f32; 3])>,
     ignores_locks: bool,
 ) -> Option<([f32; 3], Option<FormId>)> {
     let refs = sim.refs;
-    let (cell, pos) = match sim.world.peek(target) {
-        Some(s) => (s.cell?, s.pos),
-        None => {
-            let p = refs.get(target)?;
-            (p.cell?, p.pos)
-        }
-    };
+    let (cell, pos) = at.or_else(|| match sim.world.peek(target) {
+        Some(s) => Some((s.cell?, s.pos)),
+        None => refs.get(target).and_then(|p| Some((p.cell?, p.pos))),
+    })?;
     let here = match loc.interior {
         Some(c) => QuestPlace::Interior(FormId(c)),
         None => QuestPlace::World(FormId(loc.world)),
