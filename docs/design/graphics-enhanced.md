@@ -5220,7 +5220,11 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     row switched off ends a stretch in a fade, which keeps its fraction and changes only its rate (test
     `turning_the_stretch_in_a_fade_keeps_its_fraction`); the volume shown or dropped, the player going
     indoors, the cover gone change nothing; a sky made again in a fade (a door, a climate
-    change) carries the stretch, the TimeScale and the count of instant changes. What snapped before still
+    change) carries the stretch, the TimeScale and the count of instant changes. A sky made again that
+    does not carry the fade (the weather system's, not a script's) takes no stretch and counts the
+    fade's end as a change at once, so the clouds snap with it; so do the clock set at once ending a
+    fade to the climate's pick, and the pilot's restore of its start sky (test
+    `a_fade_ended_at_once_is_counted_and_leaves_no_stretch`). What snapped before still
     snaps: ForceWeather, also in a fade, and in a stretched fade also to the weather already fading in
     (which returns early and leaves the fade running, as before, in a fade not stretched), a load, a
     new worldspace's first weather. Each stretched fade's length is logged (a fade never stretched

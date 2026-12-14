@@ -1143,10 +1143,11 @@ impl SkyState {
         if self.hour == from.real_hour() {
             (self.clock_ahead, self.fade_given) = (from.clock_ahead, from.fade_given);
         }
-        // What the renderer and the game's clock are doing goes on too: the fade's cadence and
-        // length (the volume is still drawn: no false turn of the stretch), the TimeScale, and
-        // the count of instant changes (a new count would snap the clouds) [design, #5492].
-        (self.smooth_fade, self.stretch_fade, self.stretch_ready, self.game_time_scale, self.instant_changes) = (from.smooth_fade, from.stretch_fade, from.stretch_ready, from.game_time_scale, from.instant_changes);
+        // What the renderer and the game's clock are doing goes on too: the fade's cadence (the
+        // volume is still drawn: no false turn of the stretch), the TimeScale, and the count of
+        // instant changes (a new count would snap the clouds) [design, #5492]. The fade's stretch
+        // goes on with the fade, below.
+        (self.smooth_fade, self.stretch_ready, self.game_time_scale, self.instant_changes) = (from.smooth_fade, from.stretch_ready, from.game_time_scale, from.instant_changes);
         // A script's weather not held is the weather system's to change: into a worldspace
         // of another climate it does not come (#6097: Lonesome Road's forced weather
         // went on into the Mojave, whose volatility of 0 never rolls it away) [hypothesis].
@@ -1155,8 +1156,16 @@ impl SkyState {
             info!("weather: {} ({:08X}), a script's and not held, stays behind in the other climate", from.weather.edid.as_deref().unwrap_or("?"), from.weather.form_id);
         }
         if (from.script.is_none() && !from.pinned) || unheld_elsewhere {
+            // A fade under way is not carried: this sky shows its own weather at once, so the change
+            // is counted as one at once and the clouds snap with it (a weather of the same FormID
+            // as the fade's target would otherwise leave them easing from the fade's blend), and no
+            // stretch is left on a sky that is not fading [design, #5492].
+            if from.prev.is_some() {
+                self.instant_changes = from.instant_changes.wrapping_add(1);
+            }
             return;
         }
+        self.stretch_fade = from.stretch_fade;
         self.pinned = from.pinned;
         self.resume = from.resume;
         self.script = from.script.map(|sw| ScriptWeather { roll: self.rolls, ..sw });
@@ -1218,6 +1227,10 @@ impl SkyState {
         if let Some(saved) = saved {
             fresh.restore_saved(saved);
         }
+        // A cold load starts the clouds afresh; this sky replaces the live one in place, so its
+        // change is counted as one at once and the clouds snap to it (`CloudAtmosphereState`
+        // goes on) [design, #5492].
+        fresh.instant_changes = self.instant_changes.wrapping_add(1);
         *self = fresh;
     }
 
@@ -1406,7 +1419,9 @@ impl SkyState {
         let pick = self.pick;
         if pick == self.weather.form_id {
             if instant {
-                self.prev = None;
+                // A fade to the pick ended at once is counted as a change at once, so the clouds
+                // snap with the sky ([`Self::finish_fade`], #5492).
+                self.finish_fade();
                 self.fade = 1.0;
             }
             return;
@@ -5200,6 +5215,46 @@ mod tests {
         assert_eq!((next.fade_length_logged, next.fade), (logged, sky.fade));
     }
 
+    /// #5492: a fade that ends at once without a ForceWeather is counted as a change at once, so
+    /// the clouds snap with the sky: a sky made again that does not carry the fade (the weather
+    /// system's, not a script's), which also leaves no stretch on a sky not fading, and the clock
+    /// set at once with the fade's target the climate's pick. A sky with no fade counts nothing.
+    #[test]
+    fn a_fade_ended_at_once_is_counted_and_leaves_no_stretch() {
+        let region_fade = || {
+            let (mut sky, mut regions) = region_test_sky();
+            for point in &mut regions[0].areas[0] {
+                point[0] -= 150.0;
+            }
+            for x in [-100.0, -25.0, 0.0] {
+                sky.place_outdoors(&regions, 11, x, 150.0);
+            }
+            assert_eq!((sky.weather.form_id, sky.prev.as_ref().map(|w| w.form_id)), (4, Some(LISTED)), "a region's fade");
+            assert!(sky.script.is_none() && !sky.pinned, "the weather system's, no script's");
+            sky.stretch_fade = true;
+            sky.instant_changes = 7;
+            sky
+        };
+        // Made again (a door, a climate change) without the fade.
+        let from = region_fade();
+        let mut next = sky_started_on_held();
+        next.carry_weather_from(&from);
+        assert!(next.prev.is_none() && !next.stretch_fade, "the fade and its stretch stay behind");
+        assert_eq!(next.instant_changes, 8, "counted: the clouds snap to the new sky");
+        let mut settled = sky_started_on_held();
+        settled.instant_changes = 7;
+        let mut next = sky_started_on_held();
+        next.carry_weather_from(&settled);
+        assert_eq!(next.instant_changes, 7, "no fade to leave behind: nothing counted");
+        // The clock set at once, the fade's target the pick: ended at once, counted once.
+        let mut sky = region_fade();
+        sky.set_hour(sky.hour, true);
+        assert!(sky.prev.is_none() && sky.fade == 1.0);
+        assert_eq!(sky.instant_changes, 8);
+        sky.set_hour(sky.hour, true);
+        assert_eq!(sky.instant_changes, 8, "no fade under way: nothing counted");
+    }
+
     /// The fade's cadence follows the row and the drawn volume; whether a fade is stretched is
     /// decided when it starts, from the row and the archetype march's readiness (not the march
     /// drawn, not the amount), and kept to its end; only the row switched off ends it (#5492).
@@ -5585,7 +5640,9 @@ mod tests {
         reused.grade = false;
         assert_ne!(reused.weather.form_id, cold.weather.form_id);
 
+        let counted = reused.instant_changes;
         reused.restore_pilot_start(&start, Some(&saved));
+        assert_eq!(reused.instant_changes, counted.wrapping_add(1), "counted as a change at once: the clouds snap to the restored sky (#5492)");
         reused.place(Some(None), false);
         assert_eq!(reused.weather.form_id, cold.weather.form_id);
         assert_eq!(reused.rng, cold.rng);
