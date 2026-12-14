@@ -250,6 +250,10 @@ pub const PERKS_MAX: usize = 64;
 pub struct PartyState {
     /// A guest: party mode is on (the host's setting). Set by the engine (`nvf_play::coop_party`).
     pub remote: bool,
+    /// The host: party mode is on (its lobby's setting). Set by the engine
+    /// (`nvf_play::coop_party`). Another player's hit or kill is then the player's in a world
+    /// actor's own `OnHit player` and `OnDeath player` blocks ([`Game::party_hit_counts`]).
+    pub host_on: bool,
     /// The host: a guest's items stand for the player's while this is set.
     pub acting: Option<u8>,
     /// The host: what each guest said of its character (skills, S.P.E.C.I.A.L., karma, perks).

@@ -6595,8 +6595,9 @@ impl<'a> Game<'a> {
     pub(crate) fn ref_blocks(&mut self, r: FormId, event: u16, mut subject: Option<Value>, mut action_ref: Option<FormId>) -> bool {
         // Another player's hit, kill or step into a co-op random encounter is the
         // player's (`crate::coop`, the encounter notes): `OnHit player`, `OnDeath player`
-        // and `OnTriggerEnter player` take it.
-        if self.coop_encounter(r) {
+        // and `OnTriggerEnter player` take it. With party mode on, another player's hit or
+        // kill is the player's on any world actor (`Game::party_hit_counts`).
+        if self.coop_encounter(r) || self.party_hit_counts(event) {
             if let Some(Value::Ref(a)) = subject {
                 if self.is_coop_actor(FormId(a)) {
                     subject = Some(Value::Ref(FormId::PLAYER_REF.0));

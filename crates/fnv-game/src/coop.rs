@@ -1042,6 +1042,23 @@ impl Game<'_> {
         !self.coop_actors.is_empty() && self.ref_script(r).is_some_and(|s| self.coop_encounters().contains(&s))
     }
 
+    /// Whether another player's hit or kill is the player's in `event`'s block of a world
+    /// actor's own script, in the host's game with party mode on ([`PartyState::host_on`]):
+    /// `OnHit player` and `OnDeath player` take it, as they do on a co-op encounter
+    /// ([`Game::coop_encounter`]). Party mode's players move the shared quests on as a party
+    /// (`crate::coop_party`), so a guest who attacks Orris after his staged ambush turns his
+    /// thugs on the players as the host's attack does (VFSOrrisScript, SCPT 0x00118A79:
+    /// its `OnHit player` block wakes the thugs and makes OrrisThugFaction an enemy of
+    /// PlayerFaction; VFSOrrisThugScript, SCPT 0x00118A77, alike) [design]. Without party
+    /// mode, or in a guest's game (whose world actors' scripts the host runs,
+    /// [`Game::host_runs_script_of`]), nothing changes.
+    ///
+    /// [`PartyState::host_on`]: crate::coop_party::PartyState::host_on
+    pub fn party_hit_counts(&self, event: u16) -> bool {
+        use crate::game::event::{ON_DEATH, ON_HIT};
+        !self.coop_guest && self.party.host_on && !self.coop_actors.is_empty() && matches!(event, ON_HIT | ON_DEATH)
+    }
+
     /// Where `r` is: its cell's space (worldspace or interior) and position.
     pub fn space_pos(&self, r: FormId) -> Option<(FormId, [f32; 3])> {
         // A reference nothing has changed (a seated NPC on its furniture, one on its
