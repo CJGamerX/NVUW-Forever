@@ -5331,7 +5331,10 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     The first map is composed at once, and so is the map after the clouds snap (ForceWeather, an
     interior exit, a wait or a fast travel, a load: `CloudAtmosphereState::snapped`; a job in flight
     for the old terms is dropped; test `the_ground_schedule_composes_at_once_after_a_snap`), so the
-    shadows snap with the clouds; every later one on the compute pool, one at a time and at most
+    shadows snap with the clouds, and so is the first after the archetype march returns (an interior
+    exit, the row on again, the amount past the cut: the map's key and its job are forgotten when the
+    march stops, test `leaving_the_archetype_march_forgets_the_ground_map`; kept, the stale map was
+    published while a job ran); every later one on the compute pool, one at a time and at most
     every 0.25 s (`ground_compose_due`, `GROUND_RECOMPOSE_SECS`), the old map shown until it lands
     [design, #5492: played, the frame rate collapsed through a 120 s fade; read from the code, the
     512x512 composition with the shipped lab's terms (raise, forms, fragments, thinning, the deck's

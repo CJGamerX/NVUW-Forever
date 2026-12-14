@@ -980,6 +980,11 @@ pub(crate) fn override_archetype_cloud_shadows(
         } else {
             cache.producer = None;
         }
+        // The map is not kept for a return of the march (an interior exit, the row on again, the
+        // amount rising past the cut): what it holds and any job in flight are for terms gone by,
+        // so the first map after a return is composed at once, as the first ever is (#5492).
+        cache.job = None;
+        cache.schedule.reset();
         return;
     }
     let (Some(sky), Some(archetypes)) = (sky, archetypes) else { return };
@@ -3227,6 +3232,28 @@ mod tests {
         assert_eq!(s.held(), Some(key(3)), "the job for 4 was forgotten at the snap");
         assert_eq!(ground_compose_due(Some(key(1)), key(2), true, 0.0, true), GroundCompose::Now);
         assert_eq!(ground_compose_due(Some(key(1)), key(2), true, 0.0, false), GroundCompose::Wait);
+    }
+
+    /// #5492: the archetype march stopped (`override_archetype_cloud_shadows` resets the schedule
+    /// and drops the job): the map's old key and a job in flight are forgotten, so on its return
+    /// the first map is composed at once, not started off the thread with the stale map published
+    /// meanwhile, and the old job cannot land.
+    #[test]
+    fn leaving_the_archetype_march_forgets_the_ground_map() {
+        let key = |n: i32| -> GroundMapKey { ([n, 0, 0, 0], n, [0; 11]) };
+        let mut s = GroundSchedule::default();
+        assert_eq!(s.next(key(1), 0.0, false), GroundCompose::Now);
+        assert_eq!(s.next(key(2), 1.0, false), GroundCompose::Start);
+        s.reset();
+        s.landed();
+        assert_eq!(s.held(), None, "the job in flight is forgotten");
+        assert_eq!(s.next(key(3), 1.1, false), GroundCompose::Now, "the first map after a return: at once");
+        assert_eq!(s.held(), Some(key(3)));
+        // The system resets it on every frame the archetype march does not draw.
+        let src = include_str!("cloud_shadows.rs").replace('\r', "");
+        let body = &src[src.find("pub(crate) fn override_archetype_cloud_shadows(").expect("the system")..];
+        let early = &body[..body.find("let (Some(sky), Some(archetypes)) = (sky, archetypes)").expect("its early return")];
+        assert!(early.contains("cache.job = None;\n        cache.schedule.reset();\n        return;"), "{early}");
     }
 
     /// #6078: when the archetype march stops drawing, only an output of the override's still in the
