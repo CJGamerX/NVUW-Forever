@@ -5287,7 +5287,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
       archetype uniform (its free `pad13`), the threshold worked per place in the three shaders that read
       it, and the same field in the CPU ground map (`compose_shadow_map_lab`) so the shadows match: left
       for a later round. The first cover of the incoming weather is held as the outgoing one's while its
-      share is under 5 % (`SETTLING_WEIGHT`) and for at most 5 s (`SETTLING_TIME`, was 1 s, a fifth of the
+      share is under 5 % (`SETTLING_WEIGHT`) and, in a lengthened fade, for at most 5 s
+      (`SETTLING_TIME_LENGTHENED`; `SETTLING_TIME`'s 1 s otherwise, as before, would be a fifth of the
       share's time in a 105 s fade), so the volume does not go flat while that composition lands.
     - Smoke: `weather-fade-volumetric-clouds-stretched` (the logged length and one reading of the fade
       60 s in; the row is not switched in play, which would need the pause menu and its stopped clock).

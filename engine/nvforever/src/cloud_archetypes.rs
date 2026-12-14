@@ -3016,8 +3016,8 @@ const FADE_FOLLOW_MAX_RATE: f32 = 0.15;
 const FADE_FOLLOW_LIFT_MAX_RATE: f32 = 900.0;
 /// While a weather fade runs (and for [`FADE_FOLLOW_TAIL_SECS`] after it), the eased terms
 /// follow the fade's own blend with this time constant instead of [`WEATHER_SLEW_TAU_SECS`]: the
-/// fade sets the pace (with the volume drawn 91 to 120 real seconds, sky.rs
-/// `VOLUME_FADE_EXTRA_HOURS`), and the easing is only a low-pass so that nothing steps. Behind a
+/// fade sets the pace (lengthened, 91 to 120 real seconds, sky.rs
+/// `VOLUME_FADE_EXTRA_SECS`), and the easing is only a low-pass so that nothing steps. Behind a
 /// target moving at rate r the terms trail by about r times this, a second behind the sky: in a
 /// 105 s fade from a fair weather to a rainy one (cover 0.28 to 0.85) the amount by 0.005, the
 /// weights (whose target moves with the amount and the fade together, at up to 0.03 a second) by

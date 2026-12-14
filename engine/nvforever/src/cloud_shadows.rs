@@ -347,26 +347,29 @@ pub struct CloudCoverOutput {
 // The old endpoint can differ from the exact blend by at most this share of its
 // full range. Also bound the real wait when the game clock is stopped.
 const SETTLING_WEIGHT: f32 = 0.05;
-// The real-time bound of that wait. The volume is drawn only with the fade stretched to 91 to
-// 120 real seconds (sky.rs `VOLUME_FADE_EXTRA_HOURS`, #5492), where the share above is 4.5 to 6 s:
-// the bound is about that, so it is the share that ends the wait in a running game, not the
-// clock, and the first composition of the incoming weather (its weight must be above 0 when its
-// job starts, 250 ms apart, and its textures may still be read) has those seconds to land
-// before the volume would go flat. It still ends the wait with the clock stopped, and under a
-// script's short override fade the share ends it first [design]. It was 1 s, under the share's
-// 1.5 s of a 30 s fade; under a 105 s fade that would end the wait at a fifth of the share's time.
-const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+// The real-time bound of that wait, as on main: 1 s, under the share's 1.5 s of a 30 s fade.
+const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+// The bound under a lengthened fade (sky.rs `SkyState::fade_lengthened`, 91 to 120 real seconds,
+// `VOLUME_FADE_EXTRA_SECS`, #5492), where the share above is 4.5 to 6 s: the bound is about that,
+// so it is the share that ends the wait in a running game, not the clock, and the first
+// composition of the incoming weather (its weight must be above 0 when its job starts, 250 ms
+// apart, and its textures may still be read) has those seconds to land before the volume would go
+// flat. It still ends the wait with the clock stopped [design]. 1 s there would end the wait at a
+// fifth of the share's time.
+const SETTLING_TIME_LENGTHENED: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Wall-clock limit for holding the outgoing volume while a new weather's cover is prepared.
 #[derive(Default)]
 pub struct CoverWait(Option<((u32, u32), std::time::Instant)>);
 
 impl CoverWait {
-    fn within_grace(&mut self, pair: Option<(u32, u32)>, now: std::time::Instant) -> Option<(u32, u32)> {
+    /// `lengthened`: the fade under way is lengthened ([`SETTLING_TIME_LENGTHENED`]).
+    fn within_grace(&mut self, pair: Option<(u32, u32)>, now: std::time::Instant, lengthened: bool) -> Option<(u32, u32)> {
         if self.0.map(|(old, _)| old) != pair {
             self.0 = pair.map(|p| (p, now));
         }
-        self.0.and_then(|(p, start)| (now.duration_since(start) <= SETTLING_TIME).then_some(p))
+        let bound = if lengthened { SETTLING_TIME_LENGTHENED } else { SETTLING_TIME };
+        self.0.and_then(|(p, start)| (now.duration_since(start) <= bound).then_some(p))
     }
 }
 
@@ -686,7 +689,8 @@ pub fn publish_cloud_cover(
             if wanted.0 && work.absolute_shown && refusal.is_none() && share <= SETTLING_WEIGHT => Some((to, from)),
         _ => None,
     };
-    let settling = waiting.within_grace(pair, std::time::Instant::now());
+    let lengthened = sky.as_deref().is_some_and(crate::sky::SkyState::fade_lengthened);
+    let settling = waiting.within_grace(pair, std::time::Instant::now(), lengthened);
     if let Some(mut r) = refused {
         if r.0 != refusal {
             r.0 = refusal.clone();
@@ -3853,9 +3857,14 @@ mod tests {
         let mut wait = CoverWait::default();
         let start = std::time::Instant::now();
         let pair = Some((2, 1));
-        assert_eq!(wait.within_grace(pair, start), pair);
-        assert_eq!(wait.within_grace(pair, start + SETTLING_TIME * 2), None);
-        assert_eq!(wait.within_grace(pair, start + SETTLING_TIME * 3), None);
+        assert_eq!(wait.within_grace(pair, start, false), pair);
+        assert_eq!(wait.within_grace(pair, start + SETTLING_TIME * 2, false), None);
+        assert_eq!(wait.within_grace(pair, start + SETTLING_TIME * 3, false), None);
+        // #5492: a lengthened fade waits up to 5 s; a fade that is not, 1 s as on main.
+        let mut wait = CoverWait::default();
+        assert_eq!(wait.within_grace(pair, start, true), pair);
+        assert_eq!(wait.within_grace(pair, start + SETTLING_TIME * 2, true), pair);
+        assert_eq!(wait.within_grace(pair, start + SETTLING_TIME_LENGTHENED * 2, true), None);
     }
 
     /// #3032 stage 2a: the unwrapped drift crosses
