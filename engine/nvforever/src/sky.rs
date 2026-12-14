@@ -5367,8 +5367,11 @@ mod tests {
         app.world_mut().resource_mut::<Clock>().0 = 12.011;
         app.update();
         assert!((fade(&app) - 0.009 / 0.25).abs() < 5e-5);
-        // The game's chain asks before it reads the clock.
-        assert!(include_str!("main.rs").contains("sky::sync_weather_visuals, sky::fade_cadence, sky_follows_game)"));
+        // The game's chain asks before it reads the clock (`sky_follows_game`), and before a
+        // script's weather starts a fade (`script_weather`), so that fade takes this frame's row.
+        let chain = include_str!("main.rs").lines().find(|l| l.contains(".chain().before(codemod_weather::sync_and_fold)")).expect("the play chain");
+        let at = |name: &str| chain.find(name).unwrap_or_else(|| panic!("{name} in the play chain: {chain}"));
+        assert!(at("sky::fade_cadence") < at("script_weather") && at("sky::fade_cadence") < at("sky_follows_game"), "{chain}");
     }
 
     #[test]
