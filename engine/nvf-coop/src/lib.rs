@@ -21,6 +21,7 @@
 pub mod action;
 pub mod code;
 pub mod guard;
+pub mod join_error;
 pub mod net;
 pub mod noise;
 pub mod online;

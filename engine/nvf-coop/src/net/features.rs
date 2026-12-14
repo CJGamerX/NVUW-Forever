@@ -3,6 +3,16 @@
 use super::Reader;
 
 pub(super) const VOICE: u32 = 32;
+pub(super) const JOIN_DIAG: u32 = 372;
+
+/// Human-readable name for a known wire feature ID.
+pub fn feature_name(id: u32) -> Option<&'static str> {
+    match id {
+        VOICE => Some("Proximity Voice"),
+        JOIN_DIAG => Some("Join Diagnostics"),
+        _ => None,
+    }
+}
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -89,6 +99,10 @@ impl Offer {
 impl Offer {
     pub(crate) fn without_voice(&mut self) {
         self.features.retain(|f| f.id != VOICE);
+    }
+
+    pub(crate) fn without_join_diag(&mut self) {
+        self.features.retain(|f| f.id != JOIN_DIAG);
     }
 
     pub(crate) fn require(&mut self, id: u32) {

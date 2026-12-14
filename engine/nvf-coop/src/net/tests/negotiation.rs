@@ -178,3 +178,162 @@ fn renegotiation_pauses_senders_and_refusal_retires_peers() {
     assert!(guest.peers.is_empty());
     assert_eq!(guest.id(), None);
 }
+
+#[test]
+fn join_diag_wire_packets_round_trip() {
+    let mut big_plugins = Vec::new();
+    for i in 0..255 {
+        big_plugins.push(format!("Plugin_{i:03}_LongName.esp"));
+    }
+    let pages = crate::net::join_diag::pack_profile(
+        7,
+        &crate::join_error::JoinProfile::new("0.9.2+nightly.12345", big_plugins.clone()),
+    );
+    assert!(pages.len() > 1, "expected multi-page packing for 255 plugins");
+    for pkt in &pages {
+        let bytes = encode(&Msg::JoinDiag(pkt.clone()));
+        assert!(bytes.len() <= 1024);
+        assert_eq!(decode(&bytes), Some(Msg::JoinDiag(pkt.clone())));
+    }
+    let hb = Msg::JoinDiag(DiagPacket::HostBuild { proof: 42, build: "0.9.2".into() });
+    assert_eq!(decode(&encode(&hb)), Some(hb));
+    let req = Msg::JoinDiag(DiagPacket::ProfileReq { serial: 7, page: 2 });
+    assert_eq!(decode(&encode(&req)), Some(req));
+}
+
+#[test]
+fn join_diag_rejects_mismatched_load_order_and_build() {
+    use crate::join_error::JoinErrorDetail;
+
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    host.set_join_profile(
+        "0.9.2",
+        &["FalloutNV.esm".into(), "DeadMoney.esm".into(), "HonestHearts.esm".into()],
+    );
+    let mut bad_order = guest(&hub, 2);
+    bad_order.set_join_profile(
+        "0.9.2",
+        &["falloutnv.esm".into(), "HonestHearts.esm".into(), "ExtraMod.esp".into()],
+    );
+
+    let mut clock = Instant::now();
+    let seen = run(&mut [&mut host, &mut bad_order], &mut clock, Duration::from_millis(10), |s| {
+        s[1].iter().any(|e| matches!(e, Event::JoinRejected(_)))
+    });
+    assert!(!welcomed(&seen[1]), "guest must not welcome before profile passes");
+    let rejected = seen[1].iter().find_map(|e| match e {
+        Event::JoinRejected(err) => Some(err),
+        _ => None,
+    });
+    let Some(err) = rejected else { panic!("expected JoinRejected") };
+    match &err.detail {
+        JoinErrorDetail::LoadOrderMismatch { diff: Some(diff), host_count: Some(3), guest_count: Some(3) } => {
+            assert_eq!(diff.missing, vec!["DeadMoney.esm"]);
+            assert_eq!(diff.extra, vec!["ExtraMod.esp"]);
+            assert_eq!(diff.wrong_order.len(), 1);
+            assert_eq!(diff.wrong_order[0].plugin, "HonestHearts.esm");
+            assert_eq!((diff.wrong_order[0].guest_slot, diff.wrong_order[0].host_slot), (2, 3));
+        }
+        other => panic!("unexpected detail: {other:?}"),
+    }
+    assert_eq!(bad_order.id(), None);
+    host.tick(clock);
+    assert!(host.peers.is_empty(), "Bye from rejected guest should free host slot");
+
+    let mut bad_build = guest(&hub, 3);
+    bad_build.set_join_profile(
+        "0.9.2+nightly.20261210.1",
+        &["FalloutNV.esm".into(), "DeadMoney.esm".into(), "HonestHearts.esm".into()],
+    );
+    let seen = run(&mut [&mut host, &mut bad_build], &mut clock, Duration::from_millis(10), |s| {
+        s[1].iter().any(|e| matches!(e, Event::JoinRejected(_)))
+    });
+    let rejected = seen[1].iter().find_map(|e| match e {
+        Event::JoinRejected(err) => Some(err.detail.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        rejected,
+        Some(JoinErrorDetail::BuildMismatch { host_build: "0.9.2".into(), guest_build: "0.9.2+nightly.20261210.1".into() })
+    );
+}
+
+#[test]
+fn join_diag_accepts_large_identical_load_order_and_older_peers() {
+    let big: Vec<String> = (0..255).map(|i| format!("Mod_{i:03}_Something.esp")).collect();
+    let big_ci: Vec<String> = (0..255).map(|i| format!("mod_{i:03}_something.esp")).collect();
+    for (host_diag, guest_diag) in [(true, true), (false, true), (true, false)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        host.set_join_profile("0.9.2", &big);
+        guest.set_join_profile("0.9.2", &big_ci);
+        if !host_diag {
+            host.offer.without_join_diag();
+        }
+        if !guest_diag {
+            guest.offer.without_join_diag();
+        }
+        host.set_state(state(1.0));
+        guest.set_state(state(2.0));
+        let mut clock = Instant::now();
+        let has_state = |events: &[Event]| events.iter().any(|e| matches!(e, Event::State { .. }));
+        run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |s| {
+            has_state(&s[0]) && has_state(&s[1])
+        });
+        assert_eq!(guest.id(), Some(1));
+        assert_eq!(host.supports(addr(2), features::JOIN_DIAG), host_diag && guest_diag);
+    }
+}
+
+#[test]
+fn incompatible_carries_host_build_when_join_diag_offered() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    host.set_join_profile("0.9.2+nightly.99", &[]);
+    host.offer.other_core();
+    let mut g = guest(&hub, 2);
+    g.set_join_profile("0.9.1", &[]);
+    let now = Instant::now();
+    g.tick(now);
+    host.tick(now);
+    g.tick(now);
+    assert_eq!(g.take_events(), [Event::Incompatible(Mismatch::Core)]);
+    assert_eq!(g.host_build().as_deref(), Some("0.9.2+nightly.99"));
+}
+
+#[test]
+fn join_diag_handles_long_plugin_names_via_lossless_hash() {
+    use crate::join_error::JoinErrorDetail;
+
+    let prefix = "VeryLongCommunityModCompilationPrefix_".repeat(4);
+    assert!(prefix.len() > 128);
+    let long_a = format!("{prefix}VariantA.esp");
+    let long_a_upper = long_a.to_ascii_uppercase();
+    let long_b = format!("{prefix}VariantB.esp");
+
+    // Identical installs with >128-byte plugin filename connect cleanly despite wire truncation.
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut ok_guest = guest(&hub, 2);
+    host.set_join_profile("0.9.2", &["FalloutNV.esm".into(), long_a.clone()]);
+    ok_guest.set_join_profile("0.9.2", &["falloutnv.esm".into(), long_a_upper]);
+    let mut clock = Instant::now();
+    run(&mut [&mut host, &mut ok_guest], &mut clock, Duration::from_millis(10), |s| welcomed(&s[1]));
+    assert_eq!(ok_guest.id(), Some(1));
+
+    // Mismatched >128-byte filenames sharing the same 128-byte wire prefix still refuse!
+    let mut bad_guest = guest(&hub, 3);
+    bad_guest.set_join_profile("0.9.2", &["FalloutNV.esm".into(), long_b]);
+    let seen = run(&mut [&mut host, &mut bad_guest], &mut clock, Duration::from_millis(10), |s| {
+        s[1].iter().any(|e| matches!(e, Event::JoinRejected(_)))
+    });
+    assert!(!welcomed(&seen[1]));
+    let rejected = seen[1].iter().find_map(|e| match e {
+        Event::JoinRejected(err) => Some(&err.detail),
+        _ => None,
+    });
+    assert!(matches!(rejected, Some(JoinErrorDetail::LoadOrderMismatch { .. })), "{rejected:?}");
+    assert_eq!(bad_guest.id(), None);
+}

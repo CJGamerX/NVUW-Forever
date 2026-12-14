@@ -73,7 +73,11 @@ pub use crate::repl::ActorPose;
 use crate::repl::{ACTORS_PER_PACKET, ACTOR_BYTES};
 
 mod features;
-pub use features::{Mismatch, Offer};
+pub use features::{feature_name, Mismatch, Offer};
+mod join_diag;
+pub use join_diag::DiagPacket;
+
+const DIAG_RETRY_EVERY: Duration = Duration::from_millis(200);
 
 /// Stable negotiated family, disjoint from every NVCO + byte header [design].
 pub const MAGIC: [u8; 5] = *b"NVFCO";
@@ -677,6 +681,8 @@ pub enum Msg {
     /// One frame of proximity voice ([`crate::voice`]), unreliable: a guest's to the host,
     /// and from it to the other players. Sent once, never resent.
     Voice(VoiceFrame),
+    /// Optional pre-join diagnostics ([`features::JOIN_DIAG`]).
+    JoinDiag(DiagPacket),
 }
 
 impl Msg {
@@ -706,6 +712,7 @@ impl Msg {
             Msg::Revive { .. } => Kind::Revive,
             Msg::Actors { .. } => Kind::Actors,
             Msg::Voice(_) => Kind::Voice,
+            Msg::JoinDiag(_) => Kind::JoinDiag,
         }
     }
 }
@@ -718,6 +725,8 @@ pub enum Event {
     /// The host had no free slot (guests only).
     Refused,
     Incompatible(Mismatch),
+    /// Pre-join version or load-order mismatch reported via [`features::JOIN_DIAG`] (guests only).
+    JoinRejected(crate::join_error::JoinError),
     /// A peer joined (`name` is empty when only its state has been seen).
     Joined { id: u8, name: String },
     State { id: u8, state: PlayerState },
@@ -793,7 +802,7 @@ impl Event {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } => Some(*id),
-            Event::Incompatible(_) | Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
+            Event::Incompatible(_) | Event::JoinRejected(_) | Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
             Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::Actors { .. } | Event::Voice(_) => None,
         }
     }
@@ -971,6 +980,15 @@ pub struct Session {
     /// The voice lane: the local frames' numbers and the order check on those heard.
     voice_out: VoiceSender,
     voice_in: VoiceReceiver,
+    /// Optional pre-join build + plugin profile (`features::JOIN_DIAG`).
+    local_profile: crate::join_error::JoinProfile,
+    verify_host_profile: bool,
+    host_build: Option<String>,
+    pending_welcome: Option<u8>,
+    diag_serial: u32,
+    diag_pages: Vec<DiagPacket>,
+    diag_assembler: Option<join_diag::ProfileAssembler>,
+    diag_req_at: Option<Instant>,
 }
 
 impl Session {
@@ -1027,6 +1045,14 @@ impl Session {
             started: Instant::now(),
             voice_out: VoiceSender::default(),
             voice_in: VoiceReceiver::default(),
+            local_profile: crate::join_error::JoinProfile::default(),
+            verify_host_profile: false,
+            host_build: None,
+            pending_welcome: None,
+            diag_serial: 1,
+            diag_pages: join_diag::pack_profile(1, &crate::join_error::JoinProfile::default()),
+            diag_assembler: None,
+            diag_req_at: None,
         }
     }
 
@@ -1039,6 +1065,10 @@ impl Session {
             return false;
         }
         self.host_agreement = None;
+        self.pending_welcome = None;
+        self.diag_assembler = None;
+        self.diag_req_at = None;
+        self.host_build = None;
         self.world.hit_copies.clear();
         *candidates = vec![to];
         *host = Some(to);
@@ -1165,6 +1195,22 @@ impl Session {
     /// This game's newest player state; [`Session::tick`] sends it at [`SEND_HZ`].
     pub fn set_state(&mut self, state: PlayerState) {
         self.state = Some(state);
+    }
+
+    /// Sets this game's build version and active plugin load order for pre-join diagnostics.
+    /// When the peer also supports [`features::JOIN_DIAG`], build and load-order mismatches are
+    /// rejected before joining the world.
+    pub fn set_join_profile(&mut self, build: impl Into<String>, plugins: &[String]) {
+        self.local_profile = crate::join_error::JoinProfile::new(build, plugins.to_vec());
+        self.verify_host_profile = true;
+        self.diag_serial = self.diag_serial.wrapping_add(1).max(1);
+        self.diag_pages = join_diag::pack_profile(self.diag_serial, &self.local_profile);
+    }
+
+    /// Host build string received alongside [`Event::Incompatible`], if the host advertised
+    /// [`features::JOIN_DIAG`].
+    pub fn host_build(&self) -> Option<String> {
+        self.host_build.clone()
     }
 
     /// This game's player's look, sent every [`LOOK_EVERY`] (and at once when it changes);
@@ -1481,6 +1527,20 @@ impl Session {
             if self.host_agreement.is_none() {
                 return;
             }
+            if self.pending_welcome.is_some()
+                && self.host_agreement.as_ref().is_some_and(|a| a.has(features::JOIN_DIAG))
+                && self.diag_req_at.is_none_or(|t| now.saturating_duration_since(t) >= DIAG_RETRY_EVERY)
+            {
+                if let Some(host_addr) = *host {
+                    let (serial, page) = self
+                        .diag_assembler
+                        .as_ref()
+                        .map(|a| (a.serial, a.first_missing().unwrap_or(0)))
+                        .unwrap_or((0, 0));
+                    self.diag_req_at = Some(now);
+                    self.sock_send(&Msg::JoinDiag(DiagPacket::ProfileReq { serial, page }), host_addr);
+                }
+            }
         }
         let due = self.last_send.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1) / SEND_HZ);
         if let (true, Some(id)) = (due, self.id()) {
@@ -1626,6 +1686,12 @@ impl Session {
         if matches!(msg, Msg::Voice(_)) && !self.supports(to, features::VOICE) {
             return;
         }
+        if matches!(msg, Msg::JoinDiag(_))
+            && !matches!(msg, Msg::JoinDiag(DiagPacket::HostBuild { .. }))
+            && !self.supports(to, features::JOIN_DIAG)
+        {
+            return;
+        }
         let bytes = encode(msg);
         let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
         tally(&mut self.sent.borrow_mut(), to, bytes.len() as u64 + UDP_OVERHEAD, known);
@@ -1645,7 +1711,10 @@ impl Session {
         tally(&mut self.heard, from, bytes.len() as u64 + UDP_OVERHEAD, known);
         // Unknown optional lanes are inert. Malformed envelopes still count
         // as bad packets, just like malformed core messages.
-        if extension(bytes).is_some_and(|(id, _)| !self.supports(from, id)) {
+        if extension(bytes).is_some_and(|(id, _)| {
+            !self.supports(from, id)
+                && !(id == features::JOIN_DIAG && !self.is_host() && self.offer.has(features::JOIN_DIAG))
+        }) {
             return;
         }
         let Some(msg) = decode(bytes) else {
@@ -1748,7 +1817,14 @@ impl Session {
                 let agreed = match self.offer.select(&offer) {
                     Ok(agreed) => agreed,
                     Err(reason) => {
-                        self.sock_send(&Msg::Incompatible { proof: self.admission.answer(token, None), reason }, from);
+                        let proof = self.admission.answer(token, None);
+                        if offer.has(features::JOIN_DIAG) && !self.local_profile.build.is_empty() {
+                            self.sock_send(
+                                &Msg::JoinDiag(DiagPacket::HostBuild { proof, build: self.local_profile.build.clone() }),
+                                from,
+                            );
+                        }
+                        self.sock_send(&Msg::Incompatible { proof, reason }, from);
                         return;
                     }
                 };
@@ -1781,7 +1857,13 @@ impl Session {
                     if back {
                         self.push_event(Event::Back(id));
                     }
+                    let send_diag = agreed.has(features::JOIN_DIAG);
                     self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)), agreed }, from);
+                    if send_diag {
+                        for pkt in self.diag_pages.clone() {
+                            self.sock_send(&Msg::JoinDiag(pkt), from);
+                        }
+                    }
                     return;
                 }
                 let Some(id) = (1..=MAX_GUESTS as u8).find(|i| self.peers.iter().all(|p| p.id != *i)) else {
@@ -1792,13 +1874,35 @@ impl Session {
                 // one a host game before this one gave it (a guest coming back to a host
                 // started again kept that one).
                 let epoch = ((token as u16) ^ (new_token() as u16)) | 1;
+                let send_diag = agreed.has(features::JOIN_DIAG);
                 self.guard.drop_guest(id);
                 self.peers.push(Peer { agreed: Some(agreed.clone()), addr: Some(from), token, name: name.clone(), epoch, ..Peer::new(id, now) });
                 self.last_names = None;
                 self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)), agreed }, from);
+                if send_diag {
+                    for pkt in self.diag_pages.clone() {
+                        self.sock_send(&Msg::JoinDiag(pkt), from);
+                    }
+                }
                 self.push_event(Event::Joined { id, name });
                 self.push_event(Event::RelReset { id });
             }
+            Msg::JoinDiag(DiagPacket::ProfileReq { serial, page }) => {
+                let Some(p) = self.peers.iter().find(|p| Some(p.id) == peer) else { return };
+                if !p.agreed.as_ref().is_some_and(|a| a.has(features::JOIN_DIAG)) {
+                    return;
+                }
+                if serial == 0 {
+                    for pkt in self.diag_pages.clone() {
+                        self.sock_send(&Msg::JoinDiag(pkt), from);
+                    }
+                } else if serial == self.diag_serial {
+                    if let Some(pkt) = self.diag_pages.get(usize::from(page)).cloned() {
+                        self.sock_send(&Msg::JoinDiag(pkt), from);
+                    }
+                }
+            }
+            Msg::JoinDiag(_) => {}
             Msg::State { seq, state, .. } => {
                 let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else {
                     self.sock_send(&Msg::Who, from);
@@ -1990,7 +2094,9 @@ impl Session {
                     && (1..=MAX_GUESTS as u8).contains(given)
                     && agreed.select(&self.offer).as_ref() == Ok(agreed)
             }
-            Msg::Full { proof } | Msg::Incompatible { proof, .. } => self.admission.answered(*token, None, *proof),
+            Msg::Full { proof }
+            | Msg::Incompatible { proof, .. }
+            | Msg::JoinDiag(DiagPacket::HostBuild { proof, .. }) => self.admission.answered(*token, None, *proof),
             _ => true,
         };
         if !proven {
@@ -2001,19 +2107,35 @@ impl Session {
         match *host {
             Some(h) if h != from => return,
             Some(_) => {}
-            None if matches!(msg, Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Kicked { banned: true }) => *host = Some(from),
+            None if matches!(
+                msg,
+                Msg::Welcome { .. }
+                    | Msg::Full { .. }
+                    | Msg::Incompatible { .. }
+                    | Msg::Kicked { banned: true }
+                    | Msg::JoinDiag(DiagPacket::HostBuild { .. })
+            ) =>
+            {
+                *host = Some(from)
+            }
             None => return,
         }
         match &msg {
             Msg::Incompatible { reason, .. } => {
                 *gone = true;
                 *id = None;
+                self.pending_welcome = None;
+                self.diag_assembler = None;
                 self.host_agreement = None;
                 self.world.hit_copies.clear();
                 for p in std::mem::take(&mut self.peers) {
                     self.push_event(Event::Left(p.id));
                 }
                 self.push_event(Event::Incompatible(*reason));
+                return;
+            }
+            Msg::JoinDiag(DiagPacket::HostBuild { build, .. }) => {
+                self.host_build = Some(build.clone());
                 return;
             }
             Msg::Welcome { agreed, .. } => self.host_agreement = Some(agreed.clone()),
@@ -2028,26 +2150,41 @@ impl Session {
             self.push_event(Event::HostBack);
         }
         match msg {
-            Msg::Welcome { id: given, .. } => {
+            Msg::JoinDiag(pkt @ DiagPacket::ProfilePage { .. }) => {
+                self.handle_profile_page(pkt, from, now);
+            }
+            Msg::JoinDiag(_) => {}
+            Msg::Welcome { id: given, agreed, .. } => {
                 let Role::Guest { id, .. } = &mut self.role else { return };
                 if *id != Some(given) {
-                    // First welcome, or the host restarted and gave a new id: everyone it
-                    // knew is announced again by their states.
-                    *id = Some(given);
-                    for p in std::mem::take(&mut self.peers) {
-                        self.push_event(Event::Left(p.id));
+                    if self.verify_host_profile && agreed.has(features::JOIN_DIAG) {
+                        self.pending_welcome = Some(given);
+                        self.diag_assembler = None;
+                        self.diag_req_at = Some(now);
+                    } else {
+                        // First welcome, or the host restarted and gave a new id: everyone it
+                        // knew is announced again by their states.
+                        *id = Some(given);
+                        self.pending_welcome = None;
+                        for p in std::mem::take(&mut self.peers) {
+                            self.push_event(Event::Left(p.id));
+                        }
+                        self.push_event(Event::Welcomed(given));
                     }
-                    self.push_event(Event::Welcomed(given));
                 }
                 // A Welcome answers a Hello, and the host starts this guest's stream again
                 // for each one (a known token), or never had it (a host started again): so
                 // does this game.
                 self.hear_anew();
             }
-            Msg::Full { .. } => self.push_event(Event::Refused),
+            Msg::Full { .. } => {
+                self.pending_welcome = None;
+                self.push_event(Event::Refused);
+            }
             Msg::Kicked { banned } => {
                 let Role::Guest { gone, .. } = &mut self.role else { return };
                 *gone = true;
+                self.pending_welcome = None;
                 for p in std::mem::take(&mut self.peers) {
                     self.push_event(Event::Left(p.id));
                 }
@@ -2056,10 +2193,13 @@ impl Session {
             Msg::Who => {
                 let Role::Guest { asked, last_hello, .. } = &mut self.role else { return };
                 self.host_agreement = None;
+                self.pending_welcome = None;
+                self.diag_assembler = None;
                 self.world.hit_copies.clear();
                 *asked = true;
                 *last_hello = None;
             }
+            _ if self.pending_welcome.is_some() => {}
             Msg::State { id: peer, seq, state } => {
                 if Some(peer) == me || peer as usize > MAX_GUESTS {
                     return;
@@ -2219,6 +2359,95 @@ impl Session {
         }
     }
 
+    fn handle_profile_page(&mut self, pkt: DiagPacket, host_addr: SocketAddr, now: Instant) {
+        let Some(given) = self.pending_welcome else {
+            return;
+        };
+        let pkt_serial = match &pkt {
+            DiagPacket::ProfilePage { serial, .. } => *serial,
+            _ => return,
+        };
+        self.diag_req_at = Some(now);
+        let done = match self.diag_assembler.as_mut() {
+            Some(asm) if asm.serial == pkt_serial => asm.take(&pkt),
+            _ => {
+                let Some((asm, done)) = join_diag::ProfileAssembler::from_first(&pkt) else {
+                    return;
+                };
+                self.diag_assembler = Some(asm);
+                done
+            }
+        };
+        let Some(assembled) = done else {
+            return;
+        };
+        let host_profile = assembled.profile;
+        self.diag_assembler = None;
+        if !host_profile.build.is_empty() && !self.local_profile.build.is_empty() {
+            let host_b = nvf_build::Build::parse(&host_profile.build);
+            let guest_b = nvf_build::Build::parse(&self.local_profile.build);
+            if !host_b.plays_with(&guest_b) {
+                self.reject_join(
+                    crate::join_error::JoinError::build_mismatch(&host_profile.build, &self.local_profile.build),
+                    host_addr,
+                    given,
+                );
+                return;
+            }
+            let hashes_match = host_profile.load_order_hash != 0
+                && self.local_profile.load_order_hash != 0
+                && host_profile.load_order_hash == self.local_profile.load_order_hash;
+            let both_empty = host_profile.plugins.is_empty() && self.local_profile.plugins.is_empty();
+            let plugins_ok = if both_empty || hashes_match {
+                true
+            } else if assembled.truncated {
+                false
+            } else {
+                crate::join_error::diff_load_order(&host_profile.plugins, &self.local_profile.plugins).is_empty()
+            };
+            if !plugins_ok {
+                let diff = crate::join_error::diff_load_order(&host_profile.plugins, &self.local_profile.plugins);
+                let diff_opt = (!diff.is_empty()).then_some(diff);
+                self.reject_join(
+                    crate::join_error::JoinError::load_order_mismatch(
+                        diff_opt,
+                        Some(host_profile.plugins.len()),
+                        Some(self.local_profile.plugins.len()),
+                    ),
+                    host_addr,
+                    given,
+                );
+                return;
+            }
+        }
+        let Role::Guest { id, .. } = &mut self.role else {
+            return;
+        };
+        self.pending_welcome = None;
+        *id = Some(given);
+        for p in std::mem::take(&mut self.peers) {
+            self.push_event(Event::Left(p.id));
+        }
+        self.push_event(Event::Welcomed(given));
+    }
+
+    fn reject_join(&mut self, err: crate::join_error::JoinError, host_addr: SocketAddr, given: u8) {
+        self.sock_send(&Msg::Bye { id: given }, host_addr);
+        let Role::Guest { id, gone, .. } = &mut self.role else {
+            return;
+        };
+        self.pending_welcome = None;
+        self.diag_assembler = None;
+        self.host_agreement = None;
+        self.world.hit_copies.clear();
+        *id = None;
+        *gone = true;
+        for p in std::mem::take(&mut self.peers) {
+            self.push_event(Event::Left(p.id));
+        }
+        self.push_event(Event::JoinRejected(err));
+    }
+
     /// A guest's record of player `peer`, made if new (true).
     fn guest_peer(&mut self, peer: u8, now: Instant) -> bool {
         if self.peers.iter().any(|p| p.id == peer) {
@@ -2359,6 +2588,16 @@ impl Link {
 
     pub fn set_state(&self, state: PlayerState) {
         self.with(|s| s.set_state(state));
+    }
+
+    /// [`Session::set_join_profile`].
+    pub fn set_join_profile(&self, build: impl Into<String>, plugins: &[String]) {
+        self.with(|s| s.set_join_profile(build, plugins));
+    }
+
+    /// [`Session::host_build`].
+    pub fn host_build(&self) -> Option<String> {
+        self.with(|s| s.host_build())
     }
 
     pub fn set_look(&self, look: Vec<u8>) {
@@ -2804,6 +3043,14 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 b.extend_from_slice(&body);
             }
         }
+        Msg::JoinDiag(pkt) => {
+            if let Some(body) = join_diag::encode(pkt) {
+                b.push(32);
+                b.extend_from_slice(&features::JOIN_DIAG.to_le_bytes());
+                b.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                b.extend_from_slice(&body);
+            }
+        }
         Msg::Actors { seq, ms, poses } => {
             b.push(31);
             b.extend_from_slice(&seq.to_le_bytes());
@@ -3041,10 +3288,14 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             Msg::Actors { seq, ms, poses }
         }
         32 => {
-            let (features::VOICE, body) = extension(b)? else { return None };
-            let f = voice::decode(body)?;
+            let (id, body) = extension(b)?;
+            let msg = match id {
+                features::VOICE => Msg::Voice(voice::decode(body)?),
+                features::JOIN_DIAG => Msg::JoinDiag(join_diag::decode(body)?),
+                _ => return None,
+            };
             r.0 = &[];
-            Msg::Voice(f)
+            msg
         }
         _ => return None,
     };
@@ -3092,6 +3343,14 @@ impl<'a> Reader<'a> {
             return None;
         }
         Some(String::from_utf8_lossy(self.take(len)?).into_owned())
+    }
+    /// Strict UTF-8 text: its length byte (at most `max`), then valid UTF-8 bytes.
+    fn utf8(&mut self, max: usize) -> Option<String> {
+        let len = self.u8()? as usize;
+        if len > max {
+            return None;
+        }
+        std::str::from_utf8(self.take(len)?).ok().map(str::to_string)
     }
     /// A name: its length byte (at most [`NAME_MAX`]), then its bytes, cleaned as
     /// [`put_name`] cleans what it writes (no control characters, invalid UTF-8 replaced and

@@ -90,6 +90,8 @@ pub enum Kind {
     Actors,
     /// Proximity voice (`crate::voice`): unreliable frames, guest to host.
     Voice,
+    /// Optional pre-join diagnostics (`crate::net::join_diag`).
+    JoinDiag,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
     Item(u8),
 }
@@ -127,6 +129,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Door => copies(8.0, 4.0),
         Kind::Revive => copies(3.0, 1.0),
         Kind::Voice => Some(crate::voice::RATE),
+        Kind::JoinDiag => r(64.0, 32.0),
         Kind::Npcs | Kind::Lines | Kind::Presence | Kind::Wear | Kind::Clock | Kind::Scene | Kind::Actors => r(10.0, 10.0),
         Kind::State | Kind::Ping => r(2.0 * SEND_HZ as f32, 3.0 * SEND_HZ as f32),
         Kind::Rel => r(300.0, 1.5 * REL_PACKETS as f32 * TICKS),
@@ -455,6 +458,8 @@ impl Guard {
         }
         match msg {
             Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => Err(Reason::HostOnly),
+            Msg::JoinDiag(crate::net::DiagPacket::ProfileReq { .. }) => Ok(None),
+            Msg::JoinDiag(_) => Err(Reason::HostOnly),
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => Err(Reason::HostOnly),
             Msg::Revive { perks, .. } => {
                 *perks &= revive_perk::KNOWN;

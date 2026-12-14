@@ -171,6 +171,7 @@ use std::sync::Arc;
 
 mod browse;
 mod connect;
+mod error_dialog;
 mod games;
 pub(crate) mod net_settings;
 mod test_service;
@@ -336,6 +337,8 @@ pub(crate) struct Coop {
     /// A failed join's reason not yet shown in the world ([`Coop::fail`],
     /// [`tell_failed_join`]).
     untold_failure: Option<String>,
+    /// Structured join failure awaiting the in-game modal popup ([`error_dialog`]).
+    pending_error_popup: Option<nvf_coop::join_error::JoinError>,
     finding_since: Option<f32>,
     /// The host's checks were given the load order and the world's rules.
     forms_set: bool,
@@ -494,6 +497,7 @@ impl Coop {
             listing_sent: None,
             joining: Joining::Idle,
             untold_failure: None,
+            pending_error_popup: None,
             finding_since: None,
             forms_set: false,
             rules_set: false,
@@ -642,6 +646,7 @@ impl Plugin for CoopPlugin {
             .init_resource::<LitPuppets>()
             .add_systems(Update, (stand_ins, second_listener, draw, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_emotes).chain().after(nvf_play::PlaySet::Sync).before(crate::locomotion::walk_test))
             .add_systems(Update, (progress::progress, story::share_story).chain().after(take_events));
+        error_dialog::add(app);
     }
 }
 
@@ -951,6 +956,7 @@ impl Coop {
         // Together: the network's side can be opened beside it later ([`Coop::open_online`]).
         let session = Session::host_on(Box::new(nvf_coop::seam::Together::new(Box::new(transport))), Box::new(nvf_coop::seam::TogetherAdmission::new(Box::new(secret))));
         let link = Link::new(session).map_err(|e| format!("no network thread: {e}"))?;
+        link.set_join_profile(nvf_build::describe(), &connect::plugins());
         self.link = Some(link);
         self.local = Some((port, secret.value()));
         info!("co-op: hosting for this PC only (127.0.0.1:{port}, split screen): no router port, no firewall prompt");
@@ -1059,6 +1065,7 @@ impl Coop {
             match Link::new(Session::join_on(Box::new(transport), Box::new(secret), &[addr], 0, &self.name, net::new_token())) {
                 Ok(link) => {
                     info!("co-op: joining the lobby on this PC at {addr} (split screen)");
+                    link.set_join_profile(nvf_build::describe(), &connect::plugins());
                     self.link = Some(link);
                     self.control = None;
                     self.joining = Joining::Finding;
@@ -1078,15 +1085,21 @@ impl Coop {
                 self.finding_since = None;
                 self.awaiting_host = false;
             }
-            Err(why) => self.fail(&why),
+            Err(err) => self.fail_detailed(*err),
         }
     }
 
     /// A join that did not happen: what the join screen says (in the chosen language where it has a line), logged too.
     fn fail(&mut self, why: &str) {
-        info!("co-op: not joined: {why}");
-        let shown = fnv_util::words::tr_str(why).to_string();
+        self.fail_detailed(nvf_coop::join_error::JoinError::other(why));
+    }
+
+    fn fail_detailed(&mut self, mut err: nvf_coop::join_error::JoinError) {
+        info!("co-op: not joined: {}", err.summary);
+        let shown = fnv_util::words::tr_str(&err.summary).to_string();
+        err.summary = shown.clone();
         self.untold_failure = Some(shown.clone());
+        self.pending_error_popup = Some(err);
         self.joining = Joining::Failed(shown);
     }
 
@@ -1374,7 +1387,10 @@ fn lobby(
         } else if connect::waited_too_long(coop, since, now) {
             coop.link = None;
             coop.control = None;
-            coop.fail(tr("No answer from the host: check the code, and that their lobby is open."));
+            coop.fail_detailed(nvf_coop::join_error::JoinError::unreachable(
+                tr("No answer from the host: check the code, and that their lobby is open."),
+                true,
+            ));
         }
     }
     let hosting = hosting_of(coop);
@@ -2144,7 +2160,7 @@ fn take_events(
     let mut rt = script.as_deref_mut().and_then(|s| s.rt.as_mut());
     let is_host = link.is_host();
     let mut notes = Vec::new();
-    let mut refusal = None;
+    let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
     for e in link.events() {
         match e {
             Event::Welcomed(id) => {
@@ -2161,14 +2177,18 @@ fn take_events(
             }
             Event::Refused => {
                 notes.push(tr("The host's game is full").into());
-                refusal = Some(tr("The host's game is full.").to_string());
+                refusal = Some(nvf_coop::join_error::JoinError::lobby_full());
             }
             Event::Incompatible(reason) => {
-                use nvf_coop::net::Mismatch;
-                refusal = Some(match reason {
-                    Mismatch::Core => tr("These games have no common co-op protocol.").to_string(),
-                    Mismatch::Required(id) => trf("These games disagree on required co-op feature {id}.", &[("id", &id)]),
-                });
+                let host_build = coop.link.as_ref().and_then(Link::host_build);
+                refusal = Some(nvf_coop::join_error::JoinError::incompatible(
+                    reason,
+                    host_build.as_deref(),
+                    nvf_build::describe(),
+                ));
+            }
+            Event::JoinRejected(err) => {
+                refusal = Some(err);
             }
             Event::Joined { id, name } => {
                 let p = coop.peers.entry(id).or_default();
@@ -2299,7 +2319,16 @@ fn take_events(
             Event::Kicked { banned } => {
                 coop.host = None;
                 coop.ended = true;
-                notes.push(connect::kicked_note(banned));
+                let note = connect::kicked_note(banned);
+                if coop.joining == Joining::Finding {
+                    let kind = if banned {
+                        nvf_coop::join_error::RejectKind::Banned
+                    } else {
+                        nvf_coop::join_error::RejectKind::Declined
+                    };
+                    refusal = Some(nvf_coop::join_error::JoinError::rejected(kind, note.clone()));
+                }
+                notes.push(note);
             }
             Event::Npcs(list) => {
                 for n in list {
@@ -2513,9 +2542,9 @@ fn take_events(
             c.push(n.into());
         }
     }
-    if let Some(reason) = refusal {
+    if let Some(err) = refusal {
         coop.stop_joining();
-        coop.fail(&reason);
+        coop.fail_detailed(err);
     }
 }
 

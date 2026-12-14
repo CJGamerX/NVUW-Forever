@@ -164,6 +164,7 @@ proptest! {
             name: "Courier".into(),
             listing: None,
             origin: None,
+            plugins: Vec::new(),
         };
         let (status, created) = si.create(&serde_json::to_string(&req).unwrap(), t0, 1_000);
         prop_assert_eq!(status, 200);
