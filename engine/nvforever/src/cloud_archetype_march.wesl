@@ -1056,7 +1056,7 @@ fn arch_deck_share() -> f32 {
 // was still a pale veil over the whole sky, and it went in one frame when a fade took the weight
 // under the cut (about 80 % into a stretched fade from rain to clear) [design, #5492]. The weight
 // itself from ARCH_DECK_FULL up: a steady deck is as before. cloud_shadow_field.wesl and
-// cloud_ibl.wesl have the same function; cloud_archetypes.rs `deck_gain` mirrors it.
+// cloud_ibl.wesl have the same function; a test in cloud_archetypes.rs checks the three agree.
 const ARCH_DECK_CUT: f32 = 0.005;
 const ARCH_DECK_FULL: f32 = 0.02;
 
