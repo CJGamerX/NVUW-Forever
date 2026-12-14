@@ -239,7 +239,7 @@ fn weather_fx(
             if let (Some(m), true, None) = (model, raining, &want_precip) {
                 want_precip = Some((m, name(w)));
             }
-            if lightning.is_none() && w.lightning() && lightning_on(w, role, sky.stretch_fade) {
+            if lightning.is_none() && w.lightning() && lightning_on(w, role, sky.fade_lengthened()) {
                 lightning = Some((w, sounds.iter().filter(|s| s.kind == WeatherSoundKind::Thunder).map(|s| s.sound).collect()));
             }
         }

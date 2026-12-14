@@ -163,7 +163,7 @@ fn blended_ground_haze(sky: &crate::sky::SkyState, strength: f32, sun_elev: f32)
     let now = haze(&sky.weather);
     let wind_now = f32::from(sky.weather.wind_speed);
     let fade = if sky.fade.is_finite() { sky.fade.clamp(0.0, 1.0) } else { 1.0 };
-    match sky.prev.as_ref().filter(|_| fade < 1.0 && sky.stretch_fade) {
+    match sky.prev.as_ref().filter(|_| fade < 1.0 && sky.fade_lengthened()) {
         Some(p) => {
             let old = haze(p);
             let mix = |a: f32, b: f32| a + (b - a) * fade;

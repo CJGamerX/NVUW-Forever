@@ -1503,7 +1503,9 @@ impl SkyState {
     /// The fade under way is lengthened: stretched ([`Self::stretch_fade`]) and with no script's
     /// transition time, which is taken as asked ([`fade_length_hours`]). The cloud terms take the
     /// shaped path only then (cloud_archetypes.rs `fade_curve_for`): on a script's 10 s fade the
-    /// shaped clouds trailed the sky [design, #5492].
+    /// shaped clouds trailed the sky [design, #5492]. So too the rain's one moment (IsRaining,
+    /// IsSnowing, the ripples, the outgoing rain), the lightning waiting for the rain, the ground
+    /// haze's blend and ForceWeather ending the fade: a fade of a script's length keeps main's rules.
     pub(crate) fn fade_lengthened(&self) -> bool {
         self.stretch_fade && self.weather_visual_overrides.transition_seconds.is_none()
     }
@@ -1532,7 +1534,7 @@ impl SkyState {
             // ForceWeather to the weather already fading in: at once is at once, in a stretched
             // fade (a minute and a half of it left running would be no ForceWeather); otherwise
             // the fade goes on, as before (main returned here) [design, #5492].
-            if instant && self.stretch_fade {
+            if instant && self.fade_lengthened() {
                 self.finish_fade();
             }
             return;
@@ -1587,7 +1589,7 @@ impl SkyState {
     /// the ripples stop from the fade's start, as before. IsSnowing reads the weather shown only
     /// and keeps that rule [design, #5492].
     pub(crate) fn outgoing_rain_falls(&self) -> bool {
-        self.stretch_fade && self.prev.as_ref().is_some_and(|p| p.rainy && self.fade < f32::from(p.precipitation_fade.1) / 255.0)
+        self.fade_lengthened() && self.prev.as_ref().is_some_and(|p| p.rainy && self.fade < f32::from(p.precipitation_fade.1) / 255.0)
     }
 
     /// The shown weather's precipitation has begun: with the fade not stretched when its change is
@@ -1604,7 +1606,7 @@ impl SkyState {
     /// Latch [`Self::precipitation_begun`] once a stretched fade has crossed the shown weather's
     /// precipitation share (after every move of the fade and at its start).
     fn note_precipitation(&mut self) {
-        if self.prev.is_some() && self.stretch_fade && self.fade >= self.precipitation_share() {
+        if self.prev.is_some() && self.fade_lengthened() && self.fade >= self.precipitation_share() {
             self.precipitation_latched = true;
         }
     }
@@ -1619,7 +1621,7 @@ impl SkyState {
     /// start as before, or under the stretch from [`Self::precipitation_begun`] [design, #5492].
     /// Under the stretch also while the outgoing weather's rain falls ([`Self::outgoing_rain_falls`]).
     pub(crate) fn rain_on_water(&self) -> bool {
-        (self.weather.rainy && (!self.stretch_fade || self.precipitation_begun())) || self.outgoing_rain_falls()
+        (self.weather.rainy && (!self.fade_lengthened() || self.precipitation_begun())) || self.outgoing_rain_falls()
     }
 
     /// Set the hour; `instant` skips weather fades (a jump rather than time passing).
@@ -5089,6 +5091,23 @@ mod tests {
         assert!(!sky.raining() && !sky.rain_on_water(), "between the shares: {}", sky.fade);
         sky.advance_fade(0.08);
         assert!(sky.raining() && sky.precipitation_begun(), "past 0.86: {}", sky.fade);
+    }
+
+    /// #5492: a script's transition time is not lengthened, so its fade keeps main's rules though
+    /// the stretch was decided: IsRaining at the end, the ripples from the start, and ForceWeather
+    /// to the weather fading in leaves the fade going.
+    #[test]
+    fn a_scripts_transition_time_keeps_the_rain_as_before() {
+        let mut sky = sky_started_on_held();
+        sky.set_hour(12.0, true);
+        sky.weather_visual_overrides.transition_seconds = Some(10.0);
+        sky.stretch_ready = true;
+        let rain = Weather { form_id: 0x1234, rainy: true, trans_delta: Some(255), precipitation_fade: (0, 200), ..Default::default() };
+        sky.script_weather(rain.clone(), [None; 6], false, true);
+        assert!(sky.stretch_fade && !sky.fade_lengthened());
+        assert!(!sky.raining() && !sky.precipitation_begun() && sky.rain_on_water(), "as before");
+        sky.script_weather(rain, [None; 6], true, true);
+        assert!(sky.prev.is_some(), "ForceWeather to the weather fading in: the fade goes on");
     }
 
     /// #5492: IsRaining under a stretched fade turned round and cut short by ForceWeather (the
