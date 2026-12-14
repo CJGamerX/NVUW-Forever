@@ -5117,7 +5117,10 @@ mod tests {
 
     /// #5492: a script's transition time is not lengthened, so its fade keeps main's rules though
     /// the stretch was decided: IsRaining at the end, the ripples from the start, and ForceWeather
-    /// to the weather fading in leaves the fade going.
+    /// to the weather fading in leaves the fade going. The sky's own rule, the override set by hand
+    /// before the weather; that the play loop puts a script's override of the same pass into the
+    /// sky before its weather is taken is the real chain's test
+    /// (cartographer_live_tests `a_scripts_override_and_weather_in_one_pass_keep_mains_rules_in_the_play_chain`).
     #[test]
     fn a_scripts_transition_time_keeps_the_rain_as_before() {
         let mut sky = sky_started_on_held();

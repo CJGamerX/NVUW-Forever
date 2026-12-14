@@ -6243,7 +6243,12 @@ mod tests {
     /// the light volume is not swept and the cloud shadows take the archetype map only then.
     /// #5492: the archetype clouds fade in over the amounts just above the march's cut, so the
     /// march stopping at [`MIN_DRAWN_AMOUNT`] cuts nothing visible; at and above
-    /// [`HANDOVER_AMOUNT`] (the shape's floor) they are drawn whole, as before.
+    /// [`HANDOVER_AMOUNT`] (the shape's floor) they are drawn whole, as before. The share reaches
+    /// what is drawn: the uniform's cloud density (`ground_bounce.w`, which the march, the IBL and
+    /// the shadow field scale by), the cirrus veil (`sky_horizon.w`) and the high layer (`lab19.y`)
+    /// in `update_cloud_archetype_uniform`, and the published ground shadow's strength in
+    /// cloud_shadows.rs `override_archetype_cloud_shadows` (read from the source: the systems need
+    /// the baked volumes and the GPU's images to run).
     #[test]
     fn the_archetype_clouds_fade_out_before_the_march_stops() {
         assert_eq!((drawn_share(0.0), drawn_share(MIN_DRAWN_AMOUNT), drawn_share(f32::NAN)), (0.0, 0.0, 0.0));
@@ -6257,6 +6262,24 @@ mod tests {
         // Below the floor the shape no longer thins with the amount: the fade is what thins it.
         let fair = [1.0, 0.0, 0.0, 0.0];
         assert_eq!(shape_params(fair, 0.004).t, shape_params(fair, HANDOVER_AMOUNT).t);
+        // The wiring, each system's own body (to its closing brace at the line's start).
+        let body = |src: &'static str, start: &str| {
+            let src = src.replace('\r', "");
+            let from = src.find(start).unwrap_or_else(|| panic!("{start}"));
+            let len = src[from..].find("\n}\n").expect("its end");
+            src[from..from + len].to_string()
+        };
+        let uniform = body(include_str!("cloud_archetypes.rs"), "fn update_cloud_archetype_uniform(");
+        for term in [
+            "let share = drawn_share(amount);",
+            "Vec4::new(0.0, high_terms.x * share, high_terms.y, high_terms.z)",
+            "sky_horizon: sky_horizon.extend(cirrus_strength * share),",
+            "ground_bounce: ground_bounce.extend(density_mult * day_dens * share),",
+        ] {
+            assert!(uniform.contains(term), "the uniform: {term}");
+        }
+        let shadows = body(include_str!("cloud_shadows.rs"), "pub(crate) fn override_archetype_cloud_shadows(");
+        assert!(shadows.contains("* crate::cloud_archetypes::drawn_share(mean_cover),"), "the ground shadow's strength");
     }
 
     #[test]
