@@ -5476,7 +5476,11 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
   - Log: `cloud archetypes: cloud amount <a> (fade <f>, curve <k>), weights fair .. broken .. overcast ..
     storm .., threshold t .. (map share above it ..), window ..` (the weather fade's own fraction, 1 with
     none under way, and the shaped path's curve in force, `fade_curve_for`, #5492) when the clouds first draw and whenever the amount moves by more
-    than 0.05; `volumetric clouds: drawn by ...` when the march that draws changes (above). GPU spans
+    than 0.05 (and, at debug level, while a stretched fade runs, whenever the amount or a weight moves
+    by more than 0.02 and at every 5 % of the fade, with the target, its source, the march and the
+    stretch; the target's turns to or from the composed mean are at debug level too [design, #5492: at
+    info they were 30 to 50 long lines a stretched fade, and went on after it]); `volumetric clouds:
+    drawn by ...` when the march that draws changes (above). GPU spans
     `nvf_cloud_shadow_field`, `nvf_cloud_ibl` and the medium's `nvf_medium_trace` (under the archetype
     march no `nvf_cloud_light_near` or `nvf_cloud_light_far`).
 - **Not done**: clouds in front of the world; the clouds' own texture colours (only their alpha reaches

@@ -3480,15 +3480,16 @@ fn advance_cloud_atmosphere(
     let target_amount = target.map_or(state.amount, |t| t.0);
     // One line each time the target turns to or from the composed mean outdoors (#5492: the
     // play-test snap of a rain-to-clear fade; a frame of the old order after the fade's end).
+    // At debug level: it turns at every fade's start and end, stretched or not.
     if let (Some((_, from_mean)), Some(c), None) = (target, composed, sky.interior.as_ref()) {
         if state.last_target.is_none_or(|(_, was)| was != from_mean) {
             let fade = if sky.prev.is_some() { sky.fade } else { 1.0 };
             let covers = c.weathers.map(|w| w.map(|w| (format!("{:08X}", w.id), w.mean)));
             let live = shaped_contributors(&sky, c, curve).map(|(id, w)| (id.map(|id| format!("{id:08X}")), w));
             if from_mean {
-                info!("cloud archetypes: the amount's target from the composed mean cover {:.3} (a live weather's own cover missing or out of order; fade {fade:.3}, live {live:?}, covers {covers:?})", c.mean_cover);
+                debug!("cloud archetypes: the amount's target from the composed mean cover {:.3} (a live weather's own cover missing or out of order; fade {fade:.3}, live {live:?}, covers {covers:?})", c.mean_cover);
             } else {
-                info!("cloud archetypes: the amount's target from the live weathers' own covers (fade {fade:.3}, live {live:?}, covers {covers:?})");
+                debug!("cloud archetypes: the amount's target from the live weathers' own covers (fade {fade:.3}, live {live:?}, covers {covers:?})");
             }
         }
     }
@@ -3606,6 +3607,14 @@ impl LoggedTerms {
     }
 }
 
+/// The cloud terms' line is logged finely ([`LoggedTerms::due`] with `fine`) only while a stretched
+/// fade runs: `stretch_fade` stays as decided after its fade has ended (the fade's tail takes the
+/// shaped rates by it, [`fade_curve_for`]), and the finer lines went on through the steady sky
+/// after it [design, #5492].
+fn fine_terms_logging(sky: &crate::sky::SkyState) -> bool {
+    sky.stretch_fade && sky.prev.is_some()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn update_cloud_archetype_uniform(
     sky: Option<Res<crate::sky::SkyState>>,
@@ -3615,7 +3624,7 @@ fn update_cloud_archetype_uniform(
     cam: Query<&GlobalTransform, With<crate::fly::FlyCam>>,
     time: Res<Time>,
     mut out: ResMut<MainCloudArchetype>,
-    mut logged_amount: Local<Option<LoggedTerms>>,
+    mut logged_amount: Local<(Option<LoggedTerms>, Option<LoggedTerms>)>,
     mut lightning: Local<LightningStrikeState>,
     march: Option<Res<CloudMarch>>,
 ) {
@@ -3775,13 +3784,21 @@ fn update_cloud_archetype_uniform(
     // fraction (1 with none under way) and the shaped path's curve in force (#5492). After a
     // stretched fade began, finer: whenever the amount or a weight has moved by more than 0.02 and
     // at every 5 % of the fade, with the amount's target, its source and the march drawing, so one
-    // run places a snap in the fade (the play-test fault of a rain-to-clear fade, #5492).
+    // run places a snap in the fade (the play-test fault of a rain-to-clear fade, #5492). The info
+    // lines keep main's rule (the amount moved by more than 0.05 since the last of them); the finer
+    // ones, 30 to 50 a stretched fade, are at debug level, and only while that fade runs
+    // ([`fine_terms_logging`]).
     let fade = if sky.prev.is_some() { sky.fade } else { 1.0 };
     let now_terms = LoggedTerms { amount, weights: weights.to_array(), step: (fade.clamp(0.0, 1.0) * 20.0).floor() as i32 };
-    if logged_amount.is_none_or(|last| last.due(&now_terms, sky.stretch_fade)) {
-        *logged_amount = Some(now_terms);
+    let coarse = logged_amount.0.is_none_or(|last| last.due(&now_terms, false));
+    let fine = fine_terms_logging(&sky) && logged_amount.1.is_none_or(|last| last.due(&now_terms, true));
+    if coarse || fine {
+        logged_amount.1 = Some(now_terms);
+        if coarse {
+            logged_amount.0 = Some(now_terms);
+        }
         let (target, from_mean) = atmo.as_deref().and_then(|s| s.last_target).unwrap_or((amount, false));
-        info!(
+        let line = format!(
             "cloud archetypes: cloud amount {:.3} (fade {:.2}, curve {:.2}), weights fair {:.2} broken {:.2} overcast {:.2} storm {:.2}, threshold t {:.3} (map share above it {:.3}), window {:.3}; target {:.3}{}, {:?}, stretched {}",
             amount,
             fade,
@@ -3798,6 +3815,11 @@ fn update_cloud_archetype_uniform(
             march.as_deref().copied().unwrap_or_default(),
             sky.stretch_fade
         );
+        if coarse {
+            info!("{line}");
+        } else {
+            debug!("{line}");
+        }
     }
 
     let (cam_xz, cam_fwd_xz) = cam
@@ -6195,6 +6217,24 @@ mod tests {
         assert_eq!(wrap_unit(-1e-12), 0.0);
         assert_eq!(wrap_unit(1.0), 0.0);
         assert_eq!(wrap_unit(0.25), 0.25);
+    }
+
+    /// #5492: the cloud terms' finer lines (debug level) only while a stretched fade runs, not after
+    /// it, where `stretch_fade` stays as decided; main's coarser rule (info) is the amount alone.
+    #[test]
+    fn the_fine_cloud_lines_only_in_a_stretched_fade() {
+        use fnv_world::sky::Weather;
+        let mut sky = crate::sky::SkyState::default();
+        (sky.stretch_fade, sky.prev) = (true, Some(Weather { form_id: 1, ..Default::default() }));
+        assert!(fine_terms_logging(&sky), "a stretched fade");
+        sky.prev = None;
+        assert!(sky.stretch_fade && !fine_terms_logging(&sky), "its fade over, the stretch kept: no finer lines");
+        (sky.stretch_fade, sky.prev) = (false, Some(Weather { form_id: 1, ..Default::default() }));
+        assert!(!fine_terms_logging(&sky), "a fade not stretched");
+        let last = LoggedTerms { amount: 0.30, weights: [1.0, 0.0, 0.0, 0.0], step: 4 };
+        let now = LoggedTerms { amount: 0.33, weights: [0.97, 0.03, 0.0, 0.0], step: 5 };
+        assert!(!last.due(&now, false) && last.due(&now, true), "0.03: a fine line, no coarse one");
+        assert!(last.due(&LoggedTerms { amount: 0.36, ..now }, false), "0.06: a coarse line");
     }
 
     /// #6078: the archetype march draws only when traced, with the archetype uniform active, the
