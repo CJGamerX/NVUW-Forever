@@ -7146,7 +7146,7 @@ mod tests {
         // A layer a weather change leaves behind: a storm (rainy, 0.88: the storm layer alone at
         // the shipped rainstorm) turning overcast (cloudy, 0.88) over 30 s. The deck stays whole;
         // the storm's weight, eased, never reaches 0, so a gate at `> 0.0` read its map on every
-        // deck sample for good. Gated on its share of the deck it closes just after the fade ends
+        // deck sample for good. Gated on its share of the deck it closes near the fade's end
         // (about 30.2 s in an f64 model of `step`, which follows a fade at FADE_FOLLOW_TAU_SECS; 65 s
         // with the 9 s ease alone); dropping it then moves the deck's normalised cover
         // by its share times a map value in 0..1, so by less than the gate.
@@ -7154,10 +7154,15 @@ mod tests {
         let mut s = CloudAtmosphereState::default();
         s.step(rain);
         assert!(s.weights[3] > 0.9, "a storm deck: {:?}", s.weights);
-        let mut closed = None;
+        let (mut closed, mut target_closed) = (None, None);
         for frame in 1..=(240 * 60) {
             let t = frame as f32 * dt;
             let fade = (t / 30.0).min(1.0);
+            // The weights `step` eases toward this frame (the plain path, as `rain.curve`).
+            let target = fade_weights_target(rain.target_amount, 2, (fade < 1.0).then_some(4), fade, 0.0);
+            if target_closed.is_none() && target[3] <= LAYER_CUT * (target[2] + target[3]) {
+                target_closed = Some(t);
+            }
             s.step(AtmosphereInput {
                 real_secs: f64::from(t),
                 weather_id: 30,
@@ -7173,7 +7178,20 @@ mod tests {
             }
         }
         let closed = closed.expect("the storm layer's gate closes");
-        assert!(closed > 30.0 && closed < 70.0, "the storm layer's gate closes at {closed} s");
+        let target_closed = target_closed.expect("the target's storm share passes the gate in the fade");
+        // What the bound means under the follow, whatever FADE_FOLLOW_TAU_SECS is tuned to: the eased
+        // storm share trails its target (an ease toward a falling target never passes it), so the
+        // gate closes no earlier than the target's own share does (in the fade's last tenth, the
+        // smoothstep's tail); and the follow closes the rest within its tail after the fade's end
+        // (FADE_FOLLOW_TAIL_SECS, e^-3 of the lag at FADE_FOLLOW_TAU_SECS), not on the 9 s ease; and
+        // before 70 s whatever the constants. A bare `closed > 30.0` held by 0.2 s only at a 1 s
+        // follow and would fail at 0.85 s, guarding nothing.
+        assert!(target_closed > 27.0, "the target closes in the fade's last tenth: {target_closed} s");
+        assert!(closed >= target_closed, "the gate closes at {closed} s, not before its target ({target_closed} s)");
+        let follow_bound = 30.0 + FADE_FOLLOW_TAIL_SECS;
+        // The tail outlasts the follow's time constant.
+        const { assert!(FADE_FOLLOW_TAU_SECS < FADE_FOLLOW_TAIL_SECS) };
+        assert!(closed <= follow_bound && closed < 70.0, "the storm layer's gate closes at {closed} s, after {follow_bound} s");
         assert!(s.weights[3] > 0.0, "the eased storm weight is not 0 after 240 s: {:?}", s.weights);
         // The real clearing path, rain (rainy) to clear (pleasant), the amount from 0.88 to 0.29 on
         // its shaped share: the deck weight passes the cut late in the fade, and the share glides.
