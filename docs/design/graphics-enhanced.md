@@ -5283,7 +5283,7 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
       Shaping the light too (one curve for everything that follows the fade while the volume is
       drawn) would close that, but some sixty readers take the fade's fraction for colours, fog, light,
       wind and effects, so it is proposed, not built: the light's fraction through the clearing's
-      deck curve when clearing [proposal]. LAB
+      deck curve when clearing [design, not built]. LAB
       `fadecurve` (`NVF_CLOUD_LAB`, developer builds): 0 the linear path as before, 1 the shaped path
       (the default, also in builds without the aids), values between a blend. Not shaped: the refined
       march (its amount and tint shares keep the live weights), the fallbacks used before the
