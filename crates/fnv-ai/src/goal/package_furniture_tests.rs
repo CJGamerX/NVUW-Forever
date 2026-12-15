@@ -22,7 +22,7 @@ fn placed(id: FormId, cell: FormId, pos: [f32; 3]) -> PlacedRef {
         ammo: None, health: None, owner: None, lock: None, teleport: None,
         enable_parent: None, linked: None, patrol_idle: None, patrol_topic: None,
         merchant_container: None, marker_reputation: None, open_by_default: false,
-        primitive: None, activate_parents: vec![], parent_activate_only: false,
+        primitive: None, activate_parents: vec![], parent_activate_only: false, ignored_by_sandbox: false,
         prompt: None, radiation: None, radius: None, encounter_zone: None,
         level_modifier: None, map_marker: None, radio: None,
     }
@@ -57,7 +57,7 @@ fn package(ty: PackageType, kind: LocationKind, radius: i32) -> PackageDef {
 }
 
 fn choose(game: &Game, def: &PackageDef, at: Place) -> Option<FormId> {
-    package_furniture(game, &BTreeMap::new(), ACTOR, def, at, &mut Eligibility::default())
+    package_furniture(game, &crate::furniture::Held::default(), ACTOR, def, at, &mut Eligibility::default())
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn eat_at_the_outer_edge_chooses_the_chair_at_the_package_centre() {
         // The caller retains the goal already resolved on package entry.
         let goal = Goal::Near { place: Place { space, pos: centre }, radius: 512.0, reference: Some(MARKER) };
         let def = package(PackageType::Eat, LocationKind::ObjectId(Some(MARKER)), 512);
-        assert_eq!(package_furniture_at_goal(game, &BTreeMap::new(), ACTOR, &def, at, Some(&goal), &mut Eligibility::default()), Some(CHAIR));
+        assert_eq!(package_furniture_at_goal(game, &crate::furniture::Held::default(), ACTOR, &def, at, Some(&goal), &mut Eligibility::default()), Some(CHAIR));
     });
 }
 
