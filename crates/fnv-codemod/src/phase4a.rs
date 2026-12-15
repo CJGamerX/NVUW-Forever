@@ -39,6 +39,31 @@ pub const MOTION_HARD_LIMIT_MS: u64 = 25;
 /// took 126 to 140 ms alone, past 250 with three games loading at once).
 /// Once an instance, so a restart's load gets it too (design §5.2).
 pub const FIRST_MOTION_CALL_BUDGET_MS: u64 = 1000;
+/// Physical rigs one mod may hold (design §6.5): 20 people and the player,
+/// and room to spare. Twenty-one kinematic rigs of 18 bodies left the frame
+/// time where it was without them [observed 2026-12-12: smoke
+/// `codemod-motion-overhaul-crowd-20`, 15.0 against 15.8 ms a frame].
+pub const MAX_RIGS_PER_MOD: usize = 24;
+/// `physical-rig` commands one motion call may queue.
+pub const MAX_RIG_COMMANDS_PER_CALL: usize = 256;
+/// Bodies one command may name.
+pub const MAX_RIG_BODIES: usize = 64;
+/// Largest impulse, game units × mass per second.
+pub const MAX_RIG_IMPULSE: f32 = 1.0e6;
+/// The longest death hold a mod may ask for (`set-death-hold`), seconds: the
+/// engine keeps a killed actor's rig the mod's that long before its corpse's
+/// ragdoll takes it [design: GASP-style deaths are 1 to 2 s; more would hold
+/// a dead body up on screen].
+pub const MAX_DEATH_HOLD: f32 = 3.0;
+/// `motion-debug` lines one motion call may draw (design §6.8); more are
+/// dropped. A trajectory of 8 points and a few marks for 21 people is about
+/// 300 [design].
+pub const MAX_DEBUG_LINES: usize = 4096;
+/// `motion-debug` labels one motion call may draw; more are dropped.
+pub const MAX_DEBUG_LABELS: usize = 128;
+/// Bytes of one label's text; longer is cut at a character.
+pub const MAX_DEBUG_LABEL_BYTES: usize = 160;
+
 /// Animation keys one motion call may emit (design §6.7).
 pub const MAX_KEYS_PER_CALL: usize = 256;
 /// Events sent with one actor's frame.
@@ -111,6 +136,108 @@ pub enum AnimKey {
     Sound(String),
 }
 
+/// How one body of a physical rig moves (design §6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BodyMode {
+    /// Follows the animated pose.
+    Kinematic,
+    /// Dynamic, its joint's motors turning it towards its target.
+    Powered,
+    /// Dynamic, its joint's damping only.
+    Limp,
+}
+
+/// A powered body's target: its bone's rotation relative to its joint
+/// parent's bone, and the motor's strength.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MotorTarget {
+    pub body: u16,
+    pub rot: [f32; 4],
+    pub stiffness: f32,
+    pub damping: f32,
+    pub max_torque: f32,
+}
+
+/// A shape a mod draws over the world for one frame (`motion-debug`,
+/// design §6.8): world space, game units, colour components 0 to 1.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DebugShape {
+    Line { from: [f32; 3], to: [f32; 3], color: [f32; 4] },
+    Label { at: [f32; 3], text: String, color: [f32; 4] },
+}
+
+/// What a motion call asks of an actor's rig; the engine applies it before
+/// the next physics step.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum RigCommand {
+    SetModes {
+        actor: u32,
+        modes: Vec<(u16, BodyMode)>,
+    },
+    SetTargets {
+        actor: u32,
+        targets: Vec<MotorTarget>,
+    },
+    Impulse {
+        actor: u32,
+        body: u16,
+        point: [f32; 3],
+        impulse: [f32; 3],
+    },
+    /// Whether the engine plays its own hit reactions (staggers) on the actor
+    /// while the rig exists (on at the start).
+    HitReactions { actor: u32, engine: bool },
+    /// Seconds a killing hit leaves the actor's rig the mod's before the
+    /// corpse's ragdoll takes it (0, the start: at once). The engine sends the
+    /// killing hit as its `hit-taken` too, and the actor unsuspended, flagged
+    /// dead, until the hold ends.
+    DeathHold { actor: u32, seconds: f32 },
+}
+
+/// A rig's bodies: their bones' names and each one's joint parent body
+/// (-1 for the root).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RigInfo {
+    pub bodies: Vec<String>,
+    pub parents: Vec<i32>,
+    /// Each body's mass as physics has it (empty when not known).
+    #[serde(default)]
+    pub masses: Vec<f32>,
+}
+
+/// One body after the last physics step, its bone's pose, game units.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RigBodyState {
+    pub body: u16,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub lin_vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+}
+
+/// A rig's centre of mass (game units), its velocity (game units a second) and
+/// its mass, and what its bodies touch, after the last physics step (design
+/// §6.5, a balance controller's input).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RigBalance {
+    pub center: [f32; 3],
+    pub velocity: [f32; 3],
+    pub mass: f32,
+    pub contacts: Vec<RigContact>,
+}
+
+/// One body touching something: where (game units), the normal (a unit vector
+/// from the thing into the body), the impulse of the last step (mass × game
+/// units a second), and the actor or reference touched (none: the terrain).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RigContact {
+    pub body: u16,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub impulse: f32,
+    pub other: Option<u32>,
+}
+
 /// Why an emitted key was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyError {
@@ -118,6 +245,7 @@ pub enum KeyError {
     UnknownActor(u32),
     TooMany,
     BadSound,
+    BadRigCommand(&'static str),
 }
 
 impl std::fmt::Display for KeyError {
@@ -126,22 +254,29 @@ impl std::fmt::Display for KeyError {
             Self::UnknownActor(a) => write!(f, "actor {a:#x} was not sent in this call"),
             Self::TooMany => write!(
                 f,
-                "more than {MAX_KEYS_PER_CALL} keys in one call"
+                "more than {MAX_KEYS_PER_CALL} keys or {MAX_RIG_COMMANDS_PER_CALL} rig commands in one call"
             ),
             Self::BadSound => write!(
                 f,
                 "a sound key needs a name of 1..={MAX_SOUND_NAME_BYTES} bytes"
             ),
+            Self::BadRigCommand(why) => write!(f, "physical-rig: {why}"),
         }
     }
 }
 
-/// What one motion call emits besides its return value (animation keys),
-/// checked as it arrives.
+/// What one motion call emits besides its return value (animation keys and
+/// rig commands), checked as it arrives.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CallBuffer {
     actors: Vec<u32>,
     pub keys: Vec<(u32, AnimKey)>,
+    pub rig: Vec<RigCommand>,
+    /// `motion-debug` shapes, at most [`MAX_DEBUG_LINES`] lines and
+    /// [`MAX_DEBUG_LABELS`] labels.
+    pub debug: Vec<DebugShape>,
+    debug_lines: usize,
+    debug_labels: usize,
 }
 
 impl CallBuffer {
@@ -150,7 +285,106 @@ impl CallBuffer {
         Self {
             actors,
             keys: Vec::new(),
+            rig: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    /// Keep a debug shape: one not finite, or past the call's limits, is
+    /// dropped without an error (a drawing aid must never stop a mod).
+    /// Colours are clamped to 0..=1; a label's text is cut to
+    /// [`MAX_DEBUG_LABEL_BYTES`] at a character. Whether it is kept.
+    pub fn push_debug(&mut self, shape: DebugShape) -> bool {
+        let finite = |c: &[f32; 4]| c.iter().all(|v| v.is_finite());
+        let clamp = |c: [f32; 4]| c.map(|v| v.clamp(0.0, 1.0));
+        let shape = match shape {
+            DebugShape::Line { from, to, color } => {
+                if self.debug_lines >= MAX_DEBUG_LINES
+                    || !finite3(from)
+                    || !finite3(to)
+                    || !finite(&color)
+                {
+                    return false;
+                }
+                self.debug_lines += 1;
+                DebugShape::Line { from, to, color: clamp(color) }
+            }
+            DebugShape::Label { at, mut text, color } => {
+                if self.debug_labels >= MAX_DEBUG_LABELS || !finite3(at) || !finite(&color) {
+                    return false;
+                }
+                if text.len() > MAX_DEBUG_LABEL_BYTES {
+                    let mut end = MAX_DEBUG_LABEL_BYTES;
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.truncate(end);
+                }
+                self.debug_labels += 1;
+                DebugShape::Label { at, text, color: clamp(color) }
+            }
+        };
+        self.debug.push(shape);
+        true
+    }
+
+    pub fn push_rig(&mut self, command: RigCommand) -> Result<(), KeyError> {
+        let actor = match &command {
+            RigCommand::SetModes { actor, modes } => {
+                if modes.len() > MAX_RIG_BODIES {
+                    return Err(KeyError::BadRigCommand("too many bodies"));
+                }
+                *actor
+            }
+            RigCommand::SetTargets { actor, targets } => {
+                if targets.len() > MAX_RIG_BODIES {
+                    return Err(KeyError::BadRigCommand("too many bodies"));
+                }
+                for t in targets {
+                    let ok = [t.stiffness, t.damping, t.max_torque]
+                        .iter()
+                        .all(|v| v.is_finite() && *v >= 0.0);
+                    if !ok {
+                        return Err(KeyError::BadRigCommand(
+                            "stiffness, damping and max-torque must be finite and not negative",
+                        ));
+                    }
+                    if crate::phase3e::validate_quat("target", t.rot).is_err() {
+                        return Err(KeyError::BadRigCommand(
+                            "a target rotation is not a rotation",
+                        ));
+                    }
+                }
+                *actor
+            }
+            RigCommand::Impulse {
+                actor,
+                point,
+                impulse,
+                ..
+            } => {
+                let size = impulse.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if !finite3(*point) || !size.is_finite() || size > MAX_RIG_IMPULSE {
+                    return Err(KeyError::BadRigCommand("impulse not finite or too large"));
+                }
+                *actor
+            }
+            RigCommand::HitReactions { actor, .. } => *actor,
+            RigCommand::DeathHold { actor, seconds } => {
+                if !seconds.is_finite() || !(0.0..=MAX_DEATH_HOLD).contains(seconds) {
+                    return Err(KeyError::BadRigCommand("a death hold is 0 to 3 seconds"));
+                }
+                *actor
+            }
+        };
+        if !self.actors.contains(&actor) {
+            return Err(KeyError::UnknownActor(actor));
+        }
+        if self.rig.len() >= MAX_RIG_COMMANDS_PER_CALL {
+            return Err(KeyError::TooMany);
+        }
+        self.rig.push(command);
+        Ok(())
     }
 
     pub fn push(&mut self, actor: u32, key: AnimKey) -> Result<(), KeyError> {
@@ -445,6 +679,14 @@ pub enum Phase4aCommand {
     ReleaseMovement {
         token: HandleToken,
     },
+    /// A physical rig on `actor` (design §6.5).
+    CreateRig {
+        token: HandleToken,
+        actor: u32,
+    },
+    DestroyRig {
+        token: HandleToken,
+    },
 }
 
 /// Delivered to [`Phase4aHost`] in commit order.
@@ -472,6 +714,7 @@ pub trait Phase4aHost: Send + Sync {
         Err("package files are unavailable on this host".into())
     }
 
+    /// `actor`'s rig layout, once the engine has built it.
     /// A cache file of `mod_id` (`mod_cache`); `None` when it is not there.
     fn read_cache_file(&self, _mod_id: &str, _name: &str) -> Result<Option<Vec<u8>>, String> {
         Err("this engine keeps no code-mod cache".into())
@@ -481,14 +724,34 @@ pub trait Phase4aHost: Send + Sync {
         Err("this engine keeps no code-mod cache".into())
     }
 
+    fn rig_info(&self, _actor: u32) -> Option<RigInfo> {
+        None
+    }
+
     /// The game clip at `path` (already checked by [`validate_game_clip_path`]),
     /// decoded and sampled (design §25).
     fn read_game_clip(&self, _path: &str) -> Result<GameClip, String> {
         Err("this engine reads no game clips".into())
     }
 
+    /// `actor`'s rig bodies after the last physics step.
+    fn rig_body_states(&self, _actor: u32) -> Option<Vec<RigBodyState>> {
+        None
+    }
+
+    /// `actor`'s rig's centre of mass and contacts after the last physics step.
+    fn rig_balance(&self, _actor: u32) -> Option<RigBalance> {
+        None
+    }
+
     /// The share of the motion budget `mod_id`'s calls took the last frame.
     fn motion_load(&self, _mod_id: &str) -> Option<f32> {
+        None
+    }
+
+    /// Whether `motion-debug` shapes are drawn (the game runs with
+    /// `--codemod-dev`); when not, the host drops them as they arrive.
+    fn debug_shown(&self) -> Option<bool> {
         None
     }
 }
@@ -764,6 +1027,76 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_claim_spec(7, &bad).is_err());
+    }
+
+    #[test]
+    fn debug_shapes_past_the_limits_are_dropped() {
+        let mut buf = CallBuffer::for_call(vec![7]);
+        let line = |x: f32| DebugShape::Line {
+            from: [x, 0.0, 0.0],
+            to: [0.0, 0.0, 1.0],
+            color: [2.0, -1.0, 0.5, 1.0],
+        };
+        assert!(!buf.push_debug(line(f32::NAN)));
+        for i in 0..MAX_DEBUG_LINES {
+            assert!(buf.push_debug(line(i as f32)));
+        }
+        assert!(!buf.push_debug(line(0.0)));
+        assert_eq!(
+            buf.debug[0],
+            DebugShape::Line { from: [0.0; 3], to: [0.0, 0.0, 1.0], color: [1.0, 0.0, 0.5, 1.0] }
+        );
+        // Labels count apart from lines; a long one is cut at a character.
+        let label = |text: &str| DebugShape::Label {
+            at: [0.0; 3],
+            text: text.into(),
+            color: [1.0; 4],
+        };
+        assert!(buf.push_debug(label(&"é".repeat(MAX_DEBUG_LABEL_BYTES))));
+        let DebugShape::Label { text, .. } = buf.debug.last().unwrap() else {
+            panic!("a label");
+        };
+        assert_eq!(text.len(), MAX_DEBUG_LABEL_BYTES);
+        for _ in 1..MAX_DEBUG_LABELS {
+            assert!(buf.push_debug(label("a")));
+        }
+        assert!(!buf.push_debug(label("a")));
+        assert_eq!(buf.debug.len(), MAX_DEBUG_LINES + MAX_DEBUG_LABELS);
+    }
+
+    #[test]
+    fn rig_commands_are_checked_as_they_arrive() {
+        let mut buf = CallBuffer::for_call(vec![7]);
+        buf.push_rig(RigCommand::HitReactions {
+            actor: 7,
+            engine: false,
+        })
+        .unwrap();
+        assert_eq!(
+            buf.push_rig(RigCommand::HitReactions {
+                actor: 8,
+                engine: false
+            }),
+            Err(KeyError::UnknownActor(8))
+        );
+        buf.push_rig(RigCommand::DeathHold { actor: 7, seconds: 1.5 }).unwrap();
+        for seconds in [-0.1, MAX_DEATH_HOLD + 0.1, f32::NAN] {
+            assert!(matches!(
+                buf.push_rig(RigCommand::DeathHold { actor: 7, seconds }),
+                Err(KeyError::BadRigCommand(_))
+            ));
+        }
+        let huge = RigCommand::Impulse {
+            actor: 7,
+            body: 0,
+            point: [0.0; 3],
+            impulse: [MAX_RIG_IMPULSE * 2.0, 0.0, 0.0],
+        };
+        assert!(matches!(
+            buf.push_rig(huge),
+            Err(KeyError::BadRigCommand(_))
+        ));
+        assert_eq!(buf.rig.len(), 2);
     }
 
     #[test]

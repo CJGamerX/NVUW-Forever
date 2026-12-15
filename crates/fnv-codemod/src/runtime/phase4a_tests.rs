@@ -105,7 +105,7 @@ function-prefix = "M1_"
 }
 
 const ALL_PERMS: &str =
-    r#""anim.pose", "anim.movement", "anim.assets", "game.read""#;
+    r#""anim.pose", "anim.movement", "anim.assets", "game.read", "physics.rig""#;
 
 fn load(tmp: &std::path::Path, pkg: &Package) -> (Host, Arc<RecordingPhase4aHost>, WorldFixture) {
     let fixture = WorldFixture::new();
@@ -187,7 +187,7 @@ fn claims_reach_the_bridge_and_both_stages_round_trip() {
     let (mut host, rec, _fixture) = load(tmp.path(), &pkg);
 
     let commands = rec.commands();
-    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands.len(), 3, "{commands:?}");
     match &commands[0] {
         Phase4aCommand::ClaimPose { actor, spec, .. } => {
             assert_eq!(*actor, 0x14);
@@ -326,7 +326,7 @@ fn an_overrun_stops_only_the_motion_instance_and_it_restarts() {
         "each motion instance's scope retired once"
     );
     // The gameplay instance and its claims are untouched.
-    assert_eq!(rec.commands().len(), 2);
+    assert_eq!(rec.commands().len(), 3);
     assert!(host
         .scope_owner("m1-spin", crate::modifiers::TierKind::Gameplay)
         .is_some());
@@ -482,6 +482,129 @@ fn motion_lean_example_moves_and_leans_the_player() {
 }
 
 #[test]
+fn rigs_are_created_from_gameplay_and_driven_from_the_motion_tier() {
+    use crate::phase4a::{BodyMode, MotorTarget, RigCommand};
+    let tmp = tempdir().unwrap();
+    let pkg = write_m1_package(tmp.path(), "m1-rig", "0.4", ALL_PERMS);
+    let (mut host, rec, _fixture) = load(tmp.path(), &pkg);
+    let commands = rec.commands();
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, Phase4aCommand::CreateRig { actor: 0x14, .. })),
+        "{commands:?}"
+    );
+    let prepared = host
+        .motion_prepare("m1-rig", 0.5, vec![frame(0x14, [0.0; 3])], BUDGET)
+        .unwrap();
+    assert_eq!(
+        prepared.rig,
+        [
+            RigCommand::SetModes {
+                actor: 0x14,
+                modes: vec![(1, BodyMode::Powered)]
+            },
+            RigCommand::SetTargets {
+                actor: 0x14,
+                targets: vec![MotorTarget {
+                    body: 1,
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                    stiffness: 100.0,
+                    damping: 10.0,
+                    max_torque: 50.0
+                }]
+            },
+            RigCommand::Impulse {
+                actor: 0x14,
+                body: 0,
+                point: [10.0, 20.0, 30.0],
+                impulse: [0.0, 0.0, 10.0]
+            },
+        ],
+        "the zero rotation is refused"
+    );
+    // A component importing physical-rig without physics.rig does not load.
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    let pkg = write_m1_package(
+        tmp.path(),
+        "m1-norig",
+        "0.4",
+        r#""anim.pose", "anim.movement", "anim.assets", "game.read""#,
+    );
+    let err = host
+        .load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("physics.rig"), "{err:#}");
+}
+
+#[test]
+fn a_capture_replays_on_a_fresh_instance_without_a_game() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = write_m1_package(tmp.path(), "m1-replay", "0.4", ALL_PERMS);
+    // The file the fixture reads at init, as the test host gives it.
+    std::fs::create_dir_all(pkg.folder().join("data")).unwrap();
+    std::fs::write(pkg.folder().join("data/clip.bin"), [7u8; 42]).unwrap();
+    let (mut host, _rec, _fixture) = load(tmp.path(), &pkg);
+    assert!(host.start_motion_capture());
+    let first = host
+        .motion_prepare(
+            "m1-replay",
+            0.5,
+            vec![frame(0x14, [100.0, 0.0, -4.0])],
+            BUDGET,
+        )
+        .unwrap();
+    let mut next = frame(0x14, [0.0; 3]);
+    next.state = first.outputs[0].state.clone();
+    host.motion_prepare("m1-replay", 0.5, vec![next], BUDGET)
+        .unwrap();
+    host.pose_finalize(
+        "m1-replay",
+        0.5,
+        vec![ActorPost {
+            actor: 0x14,
+            vanilla_pose: Some(vec![BonePose::IDENTITY; 3]),
+            bone_count: 3,
+            ..Default::default()
+        }],
+        BUDGET,
+    )
+    .unwrap();
+    let capture = host.finish_motion_capture().unwrap();
+    assert!(!host.motion_capturing());
+    assert_eq!(capture.calls.len(), 3);
+    assert!(capture.calls[0].answers.is_empty(), "the fixture asks the host nothing while preparing");
+    let capture = crate::motion_capture::Capture::from_bytes(&capture.to_bytes().unwrap()).unwrap();
+
+    let replay = |capture: &crate::motion_capture::Capture| {
+        let mut fresh = Host::new(None, 7, Duration::ZERO).unwrap();
+        fresh
+            .set_phase4a_host(Arc::new(crate::motion_capture::PackageFiles {
+                root: pkg.folder().to_owned(),
+                cache: Some(crate::mod_cache::ModCache::new(tmp.path().join("cache"))),
+            }))
+            .unwrap();
+        fresh.load_package(&pkg, tmp.path()).unwrap();
+        fresh.replay_motion(capture, BUDGET)
+    };
+    let report = replay(&capture);
+    assert!(report.reproduced(), "{report:?}");
+    assert_eq!((report.missed_answers, report.unused_answers), (0, 0));
+
+    // A different input (the actor off the ground) changes its result.
+    let mut changed = capture.clone();
+    let crate::motion_capture::CallInput::Prepare(frames) = &mut changed.calls[0].input else {
+        panic!("the first call is a prepare");
+    };
+    frames[0].ground.grounded = false;
+    let report = replay(&changed);
+    assert_eq!(report.differed, vec![0], "{report:?}");
+    assert!(!report.reproduced());
+}
+
+#[test]
 fn a_mod_keeps_its_cache_files_through_the_host() {
     let tmp = tempdir().unwrap();
     let pkg = write_m1_package(tmp.path(), "m1-cache", "0.4", ALL_PERMS);
@@ -493,4 +616,59 @@ fn a_mod_keeps_its_cache_files_through_the_host() {
         "written at its first load; a name with a path is refused (else init fails)"
     );
     assert_eq!(cache.len(), 1);
+}
+
+#[test]
+fn motion_workers_split_a_call_and_match_one_instance() {
+    let tmp = tempdir().unwrap();
+    let frames = || {
+        (0..7u32)
+            .map(|i| frame(0x20 + i, [10.0 * i as f32, 1.0, -4.0]))
+            .collect::<Vec<_>>()
+    };
+    let run = |id: &str, workers: usize| {
+        let pkg = write_m1_package(tmp.path(), id, "0.4", ALL_PERMS);
+        let toml = pkg.folder().join("codemod.toml");
+        let mut text = std::fs::read_to_string(&toml).unwrap();
+        text.push_str("\n[limits]\nmotion-workers = 3\n");
+        std::fs::write(&toml, text).unwrap();
+        let pkg = Package::open(pkg.folder()).unwrap();
+        let fixture = WorldFixture::new();
+        let mut game = fixture.game();
+        let rec = Arc::new(RecordingPhase4aHost::default());
+        let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+        host.set_motion_workers(workers);
+        host.set_phase4a_host(Arc::clone(&rec) as Arc<dyn Phase4aHost>)
+            .unwrap();
+        host.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+            .unwrap();
+        let instances = host.motion_instances(id);
+        let out = host.motion_prepare(id, 0.5, frames(), BUDGET).unwrap();
+        let posts = (0..7u32)
+            .map(|i| ActorPost {
+                actor: 0x20 + i,
+                vanilla_pose: Some(vec![BonePose::IDENTITY; 3]),
+                bone_count: 3,
+                ..Default::default()
+            })
+            .collect();
+        let pose = host.pose_finalize(id, 0.5, posts, BUDGET).unwrap();
+        (
+            instances,
+            format!("{:?}", out.outputs),
+            format!("{:?}", pose.poses),
+        )
+    };
+    let one = run("m1-single", 1);
+    let split = run("m1-split", 3);
+    assert_eq!(
+        (one.0, split.0),
+        (1, 3),
+        "the engine's cap and the mod's limit"
+    );
+    assert_eq!(
+        one.1, split.1,
+        "motion results in actor order, as one instance gives them"
+    );
+    assert_eq!(one.2, split.2, "poses in actor order");
 }
