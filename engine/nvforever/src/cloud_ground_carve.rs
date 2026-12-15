@@ -363,27 +363,58 @@ impl CarveInputs {
     }
 
     /// The optical depth along the light through the slab of the ray that crosses the receivers'
-    /// plane at `q` (world x, z): [`MIN_STEPS`] to [`MAX_STEPS`] samples at heights `(i + 0.5) H / N`
-    /// over the slab's floor, each where the ray is at that height, their extinction times the path
-    /// per step `H / (N L.y)` (midpoint rule). `L.y` held to [`LY_MIN`].
+    /// plane at `q` (world x, z): the straight line through `(q, plane_y)` along the light (every
+    /// receiver that projects to `q` lies on it, sun_visibility.wesl `nvf_cloud_weather`), from where
+    /// it enters the march's bent shell (`arch_above` 0) to where it leaves it (`arch_above` the
+    /// slab's height), [`shell_crossing`], in [`MIN_STEPS`] to [`MAX_STEPS`] equal steps of path,
+    /// each step's extinction at its middle times its length (midpoint rule), as the march's light
+    /// taps step along a straight ray. The light's elevation held to a sine of [`LY_MIN`]
+    /// ([`column_dir`]).
     pub fn column(&self, rg: &[Vec<[u8; 2]>], u: &CloudArchetypeUniform, q: Vec2, geom: &ColumnGeom) -> f32 {
-        let h = u.domain.y.max(1.0);
-        let ly = geom.light.y.max(LY_MIN);
-        let slope = Vec2::new(geom.light.x, geom.light.z) / ly;
-        let da = h / geom.steps as f32;
-        let floor = u.domain.x;
-        let two_r = 2.0 * u.domain.z.max(1.0);
+        let dir = column_dir(geom.light);
+        let t0 = shell_crossing(u, q, geom, dir, 0.0);
+        let t1 = shell_crossing(u, q, geom, dir, u.domain.y.max(1.0));
+        let ds = (t1 - t0).max(0.0) / geom.steps as f32;
         let mut tau = 0.0f32;
         for i in 0..geom.steps {
-            let y = floor + (i as f32 + 0.5) * da;
-            let xz = q + slope * (y - geom.plane_y);
-            let d = xz - geom.cam_xz;
-            // On the bent shell: the height over the floor `arch_above` reads is `y - floor`.
-            let pos = Vec3::new(xz.x, y - d.dot(d) / two_r, xz.y);
+            let t = t0 + (i as f32 + 0.5) * ds;
+            let pos = Vec3::new(q.x + dir.x * t, geom.plane_y + dir.y * t, q.y + dir.z * t);
             tau += self.cell_sigma(rg, u, pos, geom.cam_xz);
         }
-        tau * da / ly
+        tau * ds
     }
+}
+
+/// The direction a column is traced along: the light (unit, toward it), its elevation's sine held
+/// to at least [`LY_MIN`] with its bearing kept.
+pub fn column_dir(light: Vec3) -> Vec3 {
+    let l = light.normalize_or(Vec3::Y);
+    if l.y >= LY_MIN {
+        return l;
+    }
+    let flat = Vec2::new(l.x, l.z).normalize_or(Vec2::X) * (1.0 - LY_MIN * LY_MIN).sqrt();
+    Vec3::new(flat.x, LY_MIN, flat.y)
+}
+
+/// Where the line `(q, plane_y) + t dir` (`dir` unit, rising) is `target` over the march's bent
+/// shell (`arch_above`: `y - floor + |xz - cam|^2 / 2R`): the path length `t` on its rising branch.
+/// `arch_above` along the line is `A t^2 + B t + C`, `A = |dir.xz|^2 / 2R`, `B = dir.y + (q - cam)
+/// . dir.xz / R`, `C = plane_y - floor + |q - cam|^2 / 2R`; the larger root in the form that holds
+/// as `A` goes to 0 (no bend: `(floor + target - plane_y) / dir.y`). Where the line does not come
+/// down to `target` on that branch, its lowest point.
+pub fn shell_crossing(u: &CloudArchetypeUniform, q: Vec2, geom: &ColumnGeom, dir: Vec3, target: f32) -> f32 {
+    let two_r = 2.0 * u.domain.z.max(1.0);
+    let h = Vec2::new(dir.x, dir.z);
+    let d0 = q - geom.cam_xz;
+    let a = h.dot(h) / two_r;
+    let b = dir.y + 2.0 * d0.dot(h) / two_r;
+    let c = geom.plane_y - u.domain.x + d0.dot(d0) / two_r;
+    let disc = b * b + 4.0 * a * (target - c);
+    let denom = b + disc.max(0.0).sqrt();
+    if disc < 0.0 || denom <= 1e-6 {
+        return if a > 0.0 { -b / (2.0 * a) } else { 0.0 };
+    }
+    2.0 * (target - c) / denom
 }
 
 /// The cells' share of the density beside the deck at `above` over the floor for the deck's share
@@ -922,6 +953,65 @@ mod tests {
         assert_eq!(steps_for(26_000.0, 0.5), 11);
         assert_eq!(steps_for(26_000.0, 0.2), MAX_STEPS);
         assert_eq!(steps_for(26_000.0, 0.0), MAX_STEPS);
+    }
+
+    /// The tilt's direction: one strip of cloud (the fair layer's P 230 over the map's texel
+    /// columns 0 to 7, world x 0 to 4,375 less the tops' lean, nothing elsewhere) under a sun to
+    /// +x at a sine of 0.8. The ray from a ground point climbs toward +x (0.75 units a unit up),
+    /// so the strip's shadow falls on its side away from the sun: a point 4,000 units to -x is
+    /// shaded (its ray reaches the strip about 6,000 units up), one 6,000 units to +x is not (a
+    /// flipped tilt would shade it, none would leave the -x point lit).
+    #[test]
+    fn a_cloud_shades_the_ground_away_from_the_sun() {
+        let inputs = CarveInputs::constant(128, [0, 0, 0, 0], [128, 128], 102);
+        let u = plain_uniform();
+        let side = ARCHETYPE_SIZE as usize;
+        let mut rg = plain_maps();
+        for layer in &mut rg {
+            for (j, px) in layer.iter_mut().enumerate() {
+                if j % side >= 8 {
+                    *px = [0, 128];
+                }
+            }
+        }
+        let geom = ColumnGeom { cam_xz: Vec2::splat(1.0e6), plane_y: 10_000.0, light: Vec3::new(0.6, 0.8, 0.0), steps: 8 };
+        let away = inputs.column(&rg, &u, Vec2::new(-4_000.0, 1_000.0), &geom);
+        let toward = inputs.column(&rg, &u, Vec2::new(6_000.0, 1_000.0), &geom);
+        assert!(away > 0.5, "the shadow away from the sun: {away}");
+        assert_eq!(toward, 0.0, "nothing on the sun's side");
+        // Straight up, the strip shades what is under it only.
+        let up = ColumnGeom { light: Vec3::Y, ..geom };
+        assert!(inputs.column(&rg, &u, Vec2::new(1_000.0, 1_000.0), &up) > 0.5);
+        assert_eq!(inputs.column(&rg, &u, Vec2::new(-4_000.0, 1_000.0), &up), 0.0);
+    }
+
+    /// The column follows the straight ray through the bent shell: where it enters and leaves the
+    /// slab `arch_above` is 0 and the slab's height on the ray itself (the old placement moved the
+    /// samples off the ray by the shell's drop times the tilt: about 5,800 units 70,000 from the
+    /// camera at a sine of 0.10); with no bend the crossing is `(floor + target - plane) / L.y`.
+    #[test]
+    fn the_column_crosses_the_bent_shell_on_its_ray() {
+        let u = CloudArchetypeUniform { domain: Vec4::new(24_000.0, 26_000.0, 4.2e6, 620_000.0), ..plain_uniform() };
+        let light = Vec3::new(0.98, 0.2, 0.0).normalize();
+        let geom = ColumnGeom { cam_xz: Vec2::ZERO, plane_y: 24_000.0, light, steps: 16 };
+        let above = |q: Vec2, t: f32| {
+            let p = Vec3::new(q.x + light.x * t, geom.plane_y + light.y * t, q.y + light.z * t);
+            p.y - u.domain.x + Vec2::new(p.x, p.z).length_squared() / (2.0 * u.domain.z)
+        };
+        for q in [Vec2::new(70_000.0, 0.0), Vec2::new(-70_000.0, 20_000.0), Vec2::new(0.0, -70_000.0)] {
+            let dir = column_dir(light);
+            let (t0, t1) = (shell_crossing(&u, q, &geom, dir, 0.0), shell_crossing(&u, q, &geom, dir, 26_000.0));
+            assert!(above(q, t0).abs() < 1.0, "enters at the floor: {} at {q}", above(q, t0));
+            assert!((above(q, t1) - 26_000.0).abs() < 1.0, "leaves at the top: {} at {q}", above(q, t1));
+            assert!(t1 > t0);
+        }
+        let flat = CloudArchetypeUniform { domain: Vec4::new(24_000.0, 26_000.0, 1.0e12, 620_000.0), ..u };
+        let t = shell_crossing(&flat, Vec2::new(70_000.0, 0.0), &geom, light, 13_000.0);
+        assert!((t - 13_000.0 / light.y).abs() < 1.0, "{t}");
+        // The light held to a sine of LY_MIN, its bearing kept, still a unit vector.
+        let low = column_dir(Vec3::new(0.0, 0.05, -1.0));
+        assert!((low.y - LY_MIN).abs() < 1e-6 && low.x.abs() < 1e-6 && low.z < 0.0 && (low.length() - 1.0).abs() < 1e-5);
+        assert_eq!(column_dir(Vec3::Y), Vec3::Y);
     }
 
     /// The march's lines the mirror follows, read from its source: a change there must come here.
