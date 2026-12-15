@@ -198,6 +198,30 @@ the vendored crate is upgraded to a release that has it. The test
 `sectional_color_grading_blends_shadows_into_midtones` (nvforever `tone_presets.rs`) guards
 the line.
 
+The thin surface buffer, slices S1 and S2 (#6151; docs/design/graphics-enhanced.md §3.28),
+marked `NVForever surface buffer`, in `src/core_3d/main_opaque_pass_3d_node.rs` [design]:
+`NVF_SURFACE_BUFFER_TARGETS` (the one list of the buffer's extra colour targets, a label, a
+format and a resolve method `NvfSurfaceResolve` each, at fragment locations 1, 2, ...; since S2
+two, `nvf_surface_0` `Rgb10a2Unorm` and `nvf_surface_1` `Rgba8Unorm`, both resolved by
+`FirstSample`; nvf-assets `surface_buffer.wesl` has their encoding) and the render-world view component
+`NvfSurfaceBuffer` (a target's `NvfSurfaceTexture`: on a multisampled view an attachment with
+the view's sample count, and on any view the single-sample texture readers bind,
+`reader_view`). The main opaque pass attaches them after the main target, cleared to 0, when
+the view has the component: on a single-sample view the texture itself, stored; on a
+multisampled one, by the target's method, either the multisampled texture with the
+single-sample one as its `resolve_target`, its samples discarded (`Average`: the hardware's
+average, right for a colour, not for encoded values), or the multisampled texture alone, its
+samples stored, and nvforever `surface_buffer/resolve.rs` copies sample 0 of each pixel into the
+single-sample texture in a pass of its own right after this one (`FirstSample`, for encoded
+values; the enum's arm is all this crate has of it). When they do not fit this frame (another sample count,
+textures missing or of another size or format) it draws no opaque or alpha-mask phase that
+frame and says so once, rather than run pipelines that name the targets in a pass without
+them. The main target's resolve (NVForever's one resolve, `bevy_render`) is not touched. A Bevy skybox (one target)
+is left out while they are attached, said once; NVForever draws none. Without the component
+the pass is upstream's. nvforever `surface_buffer.rs` inserts it, only behind its developer
+aid. Why vendored: the pass's attachments are fixed inside this node and have no extension
+point.
+
 Source: crates.io `bevy_core_pipeline` 0.20.1, archive SHA-256
 `2463cf477b683bfe8567c43142295d00ed980f8e2a293c0a69e2f9e10e9c0aaf`.
 
@@ -353,6 +377,26 @@ Upstream resolves the whole target at the end of the opaque, transmissive and tr
 passes and copies it once: three resolves and a copy where one resolve to the transmission
 texture and one to the main texture are read. Without multisampling, with a resolution
 override, or when the transparent phase is empty, upstream's path runs unchanged.
+
+Transmission copy region (#6506), in `src/transmission/node.rs`, marked `NVForever
+transmission copy region`: when the copy into the transmission texture runs (no one-resolve
+pass, above) and the view has a `MainPassResolutionOverride` (FSR, SGSR 2, DLSS, render
+scale), `main_transmissive_pass_3d` copies only the main-pass viewport, the camera
+viewport's origin with the override's size, cut to the target
+(`transmission_copy_region`), to the same place in the transmission texture (both are the
+target's size). Upstream copies the whole target, where at 50% render scale three quarters
+of the copied texels lie outside what the passes drew. The game's readers
+(`transmission_uv` in nif_material.wesl and water.wesl) clamp to that rectangle,
+so they never sample the texels outside it, which keep what an earlier copy left
+[documented: those files]. Bevy's own `transmission.wesl`
+(StandardMaterial) maps through `view.viewport`, not the main-pass viewport, so under an
+override it already read texels the main passes did not draw, upstream as here
+[hypothesis: no game material uses StandardMaterial transmission]. Without the override
+the copy is upstream's. The prepass depth copy stays whole: wgpu refuses a partial copy of
+`Depth32Float` (#6506). Six GPU-free unit tests (`transmission::node::tests`); the crate is
+not a workspace member, so they run from a copy of it outside the workspace with `wgpu` as
+a dev-dependency (the upstream `gpu_preprocess` tests name it): `cargo test --release --lib
+transmission`. The GPU-time gain is not measured yet (#6506).
 
 [documented: `bevy_pbr/src/material.rs`, `decal/forward.rs`, `transmission/`]
 A forward decal can opt into the scene color used for refraction. The transmission
@@ -868,6 +912,40 @@ device with ray queries whose stage limits it admitted:
 Why vendored: the mesh view layout is bevy_pbr's own and has no extension point; the same
 component has to drive the key, the layout and the bind group in one frame (review of the plan,
 R1.2.2).
+
+The thin surface buffer, slices S1 and S2 (#6151; docs/design/graphics-enhanced.md §3.28), each
+part marked `NVForever surface buffer` [design]; it takes no view binding and no texture of the
+budget:
+
+- `src/render/mesh.rs`: `MeshPipelineKey::NVF_SURFACE_BUFFER` (bit 35; the packed fields move
+  up to 36-56), set by `check_views_need_specialization` when the view has bevy_core_pipeline's
+  `NvfSurfaceBuffer`, whatever its sample count (the pipeline's multisample state is every
+  attachment's). `MeshPipeline::specialize` calls the public
+  `nvf_surface_buffer_fragment`: with the bit, the fragment stage alone gets the def
+  `NVF_SURFACE_BUFFER` (`NVF_SURFACE_BUFFER_DEF`) and one colour target an entry of
+  `NVF_SURFACE_BUFFER_TARGETS` after the main one (no blend, all channels written); without it,
+  nothing. One bit for any number of targets: S2 grew the list to two, not the key. The
+  public `nvf_surface_buffer_writes_off` keeps the targets but writes none of them, for a
+  material whose fragment entry point returns no `nvf_surface_<n>`; no caller since S2 (nvf-assets'
+  first-person shapes write "no data" from their own output struct, so the arms and weapon mask
+  what the world wrote under them).
+- `src/render/forward_io.wesl`: `FragmentOutput` has `@location(1) nvf_surface_0` and
+  `@location(2) nvf_surface_1` under the def, one member an entry of the list. A shader that
+  sets none of them writes zero, "no data": a
+  `var` is zero-initialised (nvf-shader-tests `surface_buffer` checks what Naga writes on
+  SPIR-V, HLSL and MSL).
+- `src/material.rs`: `queue_material_meshes`' phase rule moved, unchanged, into the public
+  `nvf_main_pass_phase` (with `nvf_drawn_in_main_opaque_pass`), which `specialize_material_meshes`
+  reads too: the bit is taken off a draw the transmissive or transparent pass makes (water,
+  refracting and blended shapes, the sky, clouds, distant lights), whose pass has no such
+  targets.
+- `src/wireframe.rs`: wireframe pipelines (drawn in a pass of their own) never take the bit.
+
+Prepass and shadow pipelines have keys of their own and never see the bit. Tests: nvforever
+`surface_buffer.rs` (the key, the targets, the phase rule, the list against `FragmentOutput`)
+and nvf-shader-tests `surface_buffer.rs` (without the def every world material composes to the
+text it had before; with it each validates with outputs at locations 1 and 2; the NIF writer is
+compiled only where the reflection gate lets the fragment read the view's cube).
 Two more for the ALCS row (the ALC shadows' rewrite, 2026-11-24;
 docs/design/graphics-enhanced.md §3.17 "Rewrite of 2026-11-24"):
 
@@ -1013,7 +1091,8 @@ built the same way as the skin colour's:
   mesh view bind group (`layout_entries`, `prepare_mesh_view_bind_groups`), present only for
   a view with it.
 - `src/render/mesh.rs`: `MeshPipelineKey::NVF_AERIAL_LUT` (bit 32, after the skin colour's
-  31, so the last flag: `LAST_FLAG` is it now, and the bit fields above it move up by one
+  31, then the last flag: `LAST_FLAG` named it until later flags came (today's last is in the
+  slot table below), and the bit fields above it moved up by one
   more, the colour target format then ending at bit 53, still below the base mesh key's bits
   from 58), set by `check_views_need_specialization` from the same component, and the shader
   def of the same name.
@@ -1172,7 +1251,7 @@ nvforever `sun_visibility.wesl` (39 to 42, 45, 46), `ssao_lighting.wesl` (43, 44
 `rtgi_volume.wesl` (47 to 49), `sss.wesl` (51, 52), `physical_aerial.wesl` (53 to 55) and
 `src/render/mesh_view_bindings.wesl` (50). The next free view binding is 57.
 
-### `MeshPipelineKey` flags 25 to 32
+### `MeshPipelineKey` flags 25 to 35
 
 | Bit | Flag | Set when the view has | Shader def | Layout key twin |
 |---|---|---|---|---|
@@ -1184,18 +1263,22 @@ nvforever `sun_visibility.wesl` (39 to 42, 45, 46), `ssao_lighting.wesl` (43, 44
 | 30 | `NVF_RTGI_VOLUME` | `NvfRtgiVolumeBindings` | none | 20 |
 | 31 | `NVF_SKIN_ALBEDO` | `NvfSkinAlbedoBindings` | `NVF_SKIN_ALBEDO` | 21 |
 | 32 | `NVF_AERIAL_LUT` | `NvfAerialLutBindings` | `NVF_AERIAL_LUT` | 22 |
+| 34 | `NVF_RT_EFFECTS` | `NvfRtEffectsBindings` | none: the NIF material pushes its own | 24 |
+| 35 | `NVF_SURFACE_BUFFER` | `NvfSurfaceBuffer` (bevy_core_pipeline), any sample count; taken off again for draws outside the main opaque pass (material.rs) | `NVF_SURFACE_BUFFER`, fragment stage only, with the buffer's colour targets | none: no view binding |
+
+Bit 33 is held for #5963 (below).
 
 Bits 0 to 24 are Bevy's. `MeshPipelineKey` is a `u64`, and its flags are followed by packed
 fields: they start one bit above `LAST_FLAG` (`MSAA_SHIFT_BITS`), so `LAST_FLAG` must name the
-highest flag (the test checks it; it is `NVF_AERIAL_LUT` now). The fields are 21 bits wide:
+highest flag (the test checks it; it is `NVF_SURFACE_BUFFER` now). The fields are 21 bits wide:
 MSAA 3, blend 3, tonemap method 4, shadow filter method 2, view projection 2, screen-space
 specular transmission 2 and the colour target format 5 (bevy_render
-`view::COLOR_TARGET_FORMAT_MASK_BITS`). With the flags ending at 32 they take bits 33 to 53.
+`view::COLOR_TARGET_FORMAT_MASK_BITS`). With the flags ending at 35 they take bits 36 to 56.
 The base mesh key (bevy_mesh, not vendored) owns bits 58 to 63: strip index format 58 and 59,
-primitive topology 60 to 62, morph targets 63. Bits 54 to 57 are free, so four more flags fit,
-each moving every packed field up by one. After the two claimed below (33, 34) two are left. A
-fifth needs a narrower field or a second key; `mesh.rs`'s `const_assert_eq!` stops the build
-before a flag and a field overlap.
+primitive topology 60 to 62, morph targets 63. Bit 57 is free, so one more flag fits (36),
+moving every packed field up by one; bit 33, held for #5963, is inside the flags already. A
+flag after that needs a narrower field or a second key; `mesh.rs`'s `const_assert_eq!` stops
+the build before a flag and a field overlap.
 
 ### `MeshPipelineViewLayoutKey` flags 17 to 22
 
@@ -1458,6 +1541,13 @@ base material's 64-entry binding arrays. [observed: M5 Pro, PR #3092] `TerrainLa
 hit the same limit in the 9×9 full-detail view. On macOS and iOS, `NifSurface`,
 `NifSurfaceBlend` and `TerrainLayers` use the base material's default slab limit.
 
+[design, #6636] The game's GPU choice (the Display row GPU, nvforever `gpu_choice.rs`):
+`WgpuSettings::adapter_choice` (`src/settings.rs`) is a function given the adapters that can
+draw to the window, in wgpu's order, that returns the index of the one to use;
+`initialize_renderer` (`src/renderer/mod.rs`, `find_adapter_by_choice`) asks it when no
+adapter name is asked for (`WGPU_ADAPTER_NAME`, `adapter_name`), before wgpu's own pick. No
+function, or `None` from it, is upstream's path.
+
 [design] `src/view/window/screenshot.rs` clears the destination before the
 screenshot blit. Its fullscreen triangle replaces every pixel with all color
 channels enabled.
@@ -1499,6 +1589,16 @@ not `Send`).
 `profile` build] Alone it took 0.2-0.5 ms a frame off finishing the encoders' wall time
 (Goodsprings 0.88 → 0.58 ms, battle-50 2.3 → 1.8 ms). The blended pass is recorded last
 among the big ones and finishes in 0.8-1.8 ms, so it is what is still waited for.
+
+[design, #6165] Each early-finish slot carries the name of the render system that recorded
+its encoder (`EarlyFinish::system`, from `SystemMeta::name`, readable in release builds
+because the workspace enables Bevy's `debug` feature). If `CommandEncoder::finish` panics on a
+compute thread, the slot's unwind guard logs an error naming that system, and the
+submission's panic names it too ("finishing a command encoder failed on a compute thread
+(recorded by `…`)"). A release backtrace names no caller, so without this a panic inside
+wgpu-core's replay of an encoder's passes cannot be traced to a pass. Three GPU-free unit
+tests in `render_context.rs` (`early::tests`) cover the unwind path; this crate is not a
+workspace member, so they run only from a standalone copy (docs/handoff/crash-6165-texture-tracker.md).
 
 Another change (one resolve, docs/design/frame-rate-audit.md §9), in `src/view/mod.rs`,
 marked `NVForever one resolve`: `ViewTarget::set_resolve_deferred` and
@@ -1580,6 +1680,13 @@ Frames of 20 ms or more: 176 of 16,433 before, 79 of 16,961 after;
 `prepare_erased_assets` was the largest span of 98 of them before (longest 33.0 ms, the
 allocation 1,365 ms of their 1,730 ms) and of 8 after (longest 4.4 ms). Mean frame 8.62 →
 8.36 ms, 1 % low 25.5 → 22.5 ms.
+
+Startup pipeline cache reads (Part of #5054) [design], in
+`bevy_render/src/lib.rs`: the cache plugin can ask for the selected adapter's
+driver-cache key during plugin readiness. The lookup uses the initialized
+resources when available and reports pending initialization without waiting.
+The cache plugin uses that key to read and verify the file on the I/O pool
+before installing it for the first pipeline request.
 
 A measuring aid for the encoder spans (`NVF_PLAY_TEST_PROFILE_ENCODERS=1`, `enc:<system>`, #2060),
 in `src/diagnostic/internal.rs` (marked `NVForever encoder gaps`), adds
@@ -1901,6 +2008,14 @@ Weak `GpuImage` sampler deduplication ([design, #5819 / #5926]):
 fields except `label`) so textures with identical sampler settings share one GPU
 sampler per device without retaining handles after the last owning `GpuImage`
 unloads, pruning dead entries on cache misses (covered by noop-renderer unit tests).
+
+Present mode choice (marked `NVForever (2026-12-13, #7875)`, `src/view/window/mod.rs`): when
+a window's present mode changes, `create_surfaces` logs the mode asked, the one taken and the
+ones the surface offers (`window surface present mode: ...`), so a report shows what a Display
+sync change did. `present_mode` gives FIFO with a warning when the surface offers none of the
+fallbacks (an empty list, e.g. capabilities not read); upstream panics there (`unreachable!`).
+FIFO is the one present mode every Vulkan surface must offer [documented: Vulkan spec,
+`VkPresentModeKHR`]. Nothing else changes.
 
 ## bevy_shader 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 

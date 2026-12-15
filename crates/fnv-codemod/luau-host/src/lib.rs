@@ -77,6 +77,7 @@ mod bindings {
             "nvforever:api/ui-menus@0.3.0": nvforever_codemod::v03::ui_menus,
             "nvforever:api/world-sim@0.3.0": nvforever_codemod::v03::world_sim,
             "nvforever:api/events-v03@0.3.0": nvforever_codemod::v03::events_v03,
+            "nvforever:api/pad-input@0.3.0": nvforever_codemod::v03::pad_input,
         },
     });
 }
@@ -102,11 +103,11 @@ thread_local! {
 }
 
 fn is_v02_or_newer() -> bool {
-    matches!(nvforever_codemod::codemod::api_version().as_str(), "0.2" | "0.3")
+    matches!(nvforever_codemod::codemod::api_version().as_str(), "0.2" | "0.3" | "0.3.1")
 }
 
 fn is_v03() -> bool {
-    nvforever_codemod::codemod::api_version() == "0.3"
+    matches!(nvforever_codemod::codemod::api_version().as_str(), "0.3" | "0.3.1")
 }
 
 impl ScriptHost {
