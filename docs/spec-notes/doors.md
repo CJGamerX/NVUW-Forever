@@ -356,14 +356,16 @@ to the player.
 - NVForever's own design, not the original's behaviour [design, #8227]: under the
   Seamless doors Door transition row's third value (Fade, door opens a little;
   docs/design/seamless-doors.md §5), the door used is drawn a little open before the
-  crossing: a cosmetic render pose at 0.08 (`AJAR_FRACTION`, nvforever `doors.rs`) of
-  its own "Open" sequence time at full progress, easing in over 0.45 s (`AJAR_SECS`,
-  `fade::ajar_progress`), before the black rises (0.35 s to 0.65 s). It is closed again
-  from the swap on.
-- It needs the §1 Open/Close models (263 bases have both). A load door whose model has
-  no "Open" sequence — about 800 of the masters' load doors, most teleport refs
-  [observed: §1 table] — simply gets the fade, with no door motion.
-- The pose touches nothing else: not the door's open state, its collision bodies, the
+  crossing: it swings as one piece about the vertical edge of its opening, outward
+  (toward the side the player stands on), by 0.07 rad (`LEAF_ANGLE`, about 4°) at full
+  progress, easing in over 0.45 s (`AJAR_SECS`, `fade::ajar_progress`), before the black
+  rises (0.35 s to 0.65 s). It is closed again from the swap on.
+- It needs only the door's bounds (the DOOR record's OBND, else the model's), so every
+  load door moves, with or without "Open"/"Close" sequences: a static door's shapes go
+  under a holder of their own that swings, a rigged one's root swings. [owner
+  2026-12-15: the town houses' doors did not move when only models with the sequences
+  and a rig were asked]
+- The swing touches nothing else: not the door's open state, its collision bodies, the
   simulation (`nvf_play::doors::Doors`), its locks or its sounds. §2's rule that
   teleport doors stay static is otherwise unchanged; this pose is the one exception,
   and it is never walked through. [design, #8227]

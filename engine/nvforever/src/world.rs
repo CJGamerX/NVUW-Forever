@@ -2992,7 +2992,7 @@ pub enum SpawnMode {
 /// imposters (`imposters.rs`); `mode`: [`SpawnMode`]. Whether a shape of the model was
 /// spawned (false: no model, hidden, a marker, a model that did not load or has no shape;
 /// the full-detail ring's Scenery mode then spawns nothing at all). `ajar_doors`: whether
-/// a load door (with or without Open/Close) is drawn rigged for the seamless ajar pose (doors.rs).
+/// every load door with bounds swings as one piece under a holder for the seamless ajar pose (doors.rs).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_model(
     commands: &mut Commands,
@@ -3047,19 +3047,24 @@ pub fn spawn_model(
     };
     // A door that opens in place (no XTEL) and has Open/Close sequences: posed from
     // its state in `nvf_play::doors` (doors.rs). Teleport doors stay static, except
-    // under the seamless doors' FadeAjar transition (`ajar_doors`, doors.rs `AjarRig`):
-    // then a load door with the sequences is drawn rigged too, to stand a little open
-    // while a crossing takes it, and a load door without them is drawn rigged too
-    // (`AjarLeaf`: its root is swung procedurally instead), and nothing else changes.
-    // A container whose model has
+    // under the seamless doors' FadeAjar transition (`ajar_doors`, doors.rs
+    // `AjarLeaf`): then every load door with bounds is drawn as one piece under a
+    // holder (in the static path below) or at its rig root (when rigged for another
+    // reason), and swung outward as one piece while a crossing takes it, whatever
+    // sequences or rig its model holds [design, #8227; the owner, 2026-12-15]. No rig
+    // is spawned for the ajar swing. A container whose model has
     // them (a locker, a safe) is drawn and timed the same way
     // (`nvf_play::container_anim`), and so is a terminal whose keyboard and screen come
     // out (`nvf_play::terminal`, #1532).
     let door = model.rig.as_ref().filter(|rig| rig.door.is_some() && ((&base.sig == b"DOOR" && !p.teleport) || &base.sig == b"CONT" || &base.sig == b"TERM"));
-    let ajar = model.rig.as_ref().filter(|rig| ajar_doors && rig.door.is_some() && &base.sig == b"DOOR" && p.teleport);
-    // A load door without the sequences, with bounds: drawn rigged too, its root swung
-    // procedurally while a crossing takes it (`AjarLeaf`, doors.rs) [design, #8227].
-    let ajar_leaf = model.rig.as_ref().filter(|rig| ajar_doors && rig.door.is_none() && &base.sig == b"DOOR" && p.teleport && base.bounds.is_some());
+    // Every load door with bounds swings as one piece outward while a crossing
+    // takes it (`AjarLeaf`, doors.rs) [design, #8227; the owner, 2026-12-15].
+    // Bounds are the base record's OBND (`base.bounds`, the same source
+    // `fnv_world::doorway::door_frame` is fed in nvf-play), falling back to the
+    // prepared model's own bounds for a door record without OBND. No rig is
+    // required: a model without one (the Goodsprings house doors) still gets the
+    // crack.
+    let ajar_leaf = ajar_doors && &base.sig == b"DOOR" && p.teleport && (base.bounds.is_some() || model.bounds.is_some());
     // An activator with Open/Close or an idle (a radio, a jukebox): its on and off
     // looks follow its state (activators.rs).
     let activator = model.rig.as_ref().filter(|rig| (rig.door.is_some() || rig.idle.is_some()) && &base.sig == b"ACTI");
@@ -3086,7 +3091,7 @@ pub fn spawn_model(
     // Drawn only (the full-detail ring): a moveable static's idle alone, nothing else rigged.
     let rigged = |rig: &&nvf_assets::model::Rig| match scenery {
         true => &base.sig == b"MSTT" && rig.idle.is_some() && idle.is_some() && !rig.shapes.is_empty(),
-        false => (rig.idle.is_some() && idle.is_some()) || door.is_some() || ajar.is_some() || ajar_leaf.is_some() || activator.is_some() || scripted || jointed || wreck,
+        false => (rig.idle.is_some() && idle.is_some()) || door.is_some() || activator.is_some() || scripted || jointed || wreck,
     };
     if let Some(rig) = model.rig.as_ref().filter(rigged) {
         // Animated (Idle sequence): its own node hierarchy per reference.
@@ -3126,18 +3131,16 @@ pub fn spawn_model(
         if door.is_some() {
             commands.entity(root).insert(crate::doors::DoorRig::new(r, model.clone(), &path, nodes.clone(), p.open_by_default));
             stats.refs_doors += 1;
-        } else if ajar.is_some() {
-            // A load door drawn rigged only for the ajar pose: no `Doors` registration,
-            // no stats door count; its stored pose until a crossing takes it (doors.rs).
-            commands.entity(root).insert(crate::doors::AjarRig::new(r, model.clone(), &path, nodes.clone()));
-        } else if ajar_leaf.is_some() {
-            // A load door drawn rigged only for the procedural swing: no `Doors`
-            // registration, no stats door count; its root at rest until a crossing
-            // takes it (doors.rs). The rest is the root's own transform, as
-            // `spawn_nodes` roots it above.
-            commands.entity(root).insert(crate::doors::AjarLeaf::new(r, Transform::from_matrix(Mat4::from(rt))));
         } else if activator.is_some() {
             commands.entity(root).insert(crate::activators::ActivatorRig::new(r, base.form_id, model.clone(), &path, nodes.clone()));
+        }
+        if ajar_leaf {
+            // A load door rigged for another reason (an idle, script groups): its
+            // rig root is the holder, swung as one piece while a crossing takes
+            // it (doors.rs). No `Doors` registration, no stats door count; at
+            // rest until then. The rest is the root's own transform, as
+            // `spawn_nodes` roots it above.
+            commands.entity(root).insert(crate::doors::AjarLeaf::new(r, Transform::from_matrix(Mat4::from(rt))));
         }
         // Its particle systems and add-on nodes emit from its own nodes.
         if model.particles {
@@ -3193,17 +3196,37 @@ pub fn spawn_model(
     // Shapes below a billboard node go under an entity for it that turns to the camera
     // (#2549: a torch's glow card, else a flat sheet); a posed model stays as posed. Its
     // holder carries the reference's RefVisual, so moving and redrawing it take them along.
+    // A load door under FadeAjar (`ajar_leaf`): every shape (billboard boards and
+    // damage-stage holders included) hangs under a holder of its own at `rt`,
+    // carrying `AjarLeaf`, with its transform relative to the holder (`shape`, or
+    // the billboard's `below`), so the whole piece swings outward as one while a
+    // crossing takes it and stands exactly as before at rest (doors.rs)
+    // [design, #8227; the owner, 2026-12-15].
+    let ajar_holder = if ajar_leaf && !scenery {
+        let holder = commands.spawn((Transform::from_matrix(Mat4::from(rt)), Visibility::Inherited, RefVisual(r), ChildOf(parent))).id();
+        commands.entity(holder).insert(crate::doors::AjarLeaf::new(r, Transform::from_matrix(Mat4::from(rt))));
+        Some(holder)
+    } else {
+        None
+    };
     let mut boards = nvf_assets::model::BakedBillboards::default();
     for (index, s) in model.shapes.iter().enumerate() {
         let shape = nvf_play::clutter_pose::shape_transform(posed.as_ref(), s);
+        // Under the ajar holder the billboard's above-holder is relative to it:
+        // `rt` becomes the identity, the holder carrying `rt` itself.
+        let (board_parent, board_rt) = ajar_holder.map_or((parent, rt), |h| (h, Affine3A::IDENTITY));
         let board = match posed.is_none().then_some(scenery) {
             None => None,
-            Some(false) => boards.place(commands, parent, &model, rt, s, RefVisual(r)),
-            Some(true) => boards.place(commands, parent, &model, rt, s, (RefVisual(r), nvf_play::DrawOnly)),
+            Some(false) => boards.place(commands, board_parent, &model, board_rt, s, RefVisual(r)),
+            Some(true) => boards.place(commands, board_parent, &model, board_rt, s, (RefVisual(r), nvf_play::DrawOnly)),
         };
         let (parent, m, billboard) = match board {
             Some((board, below)) => (board, Mat4::from(below), true),
-            None => (parent, Mat4::from(rt * shape), false),
+            None => (
+                ajar_holder.unwrap_or(parent),
+                Mat4::from(if ajar_holder.is_some() { shape } else { rt * shape }),
+                false,
+            ),
         };
         // External emittance: the reference's XEMI source drives the colour.
         let material = p
@@ -3265,7 +3288,11 @@ pub fn spawn_model(
     stats.billboards += boards.len();
     stats.refs_billboards += usize::from(!boards.is_empty());
     if !scenery {
-        spawn_emitters(commands, parent, r, &model, &path, rt);
+        // Under the ajar holder its emitters hang at the identity, relative to it.
+        match ajar_holder {
+            Some(holder) => spawn_emitters(commands, holder, r, &model, &path, Affine3A::IDENTITY),
+            None => spawn_emitters(commands, parent, r, &model, &path, rt),
+        }
     }
     // A model without shapes draws nothing (counted as drawn by the loaded cells, as
     // before; not by the full-detail ring).

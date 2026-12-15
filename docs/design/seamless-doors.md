@@ -212,13 +212,17 @@ player picks another [design, #8227]:
   goes out at t ≥ 0.65 s (`AJAR_FADE_FROM` + `AJAR_FADE_SECS`) and the far side ready;
   then as Fade. [design, #8227]
 
-The ajar pose is cosmetic only [design, #8227]: the render poses the door at that
-fraction of its own "Open" sequence time (`AJAR_FRACTION` 0.08 at full progress; at
-progress p, at p × `AJAR_FRACTION` × the sequence's end time, in nvforever `doors.rs`).
-It never touches the door's open state, its collision bodies, the simulation,
-`nvf_play::doors::Doors`, its locks or its sounds, and the door is closed again from
-the swap on. It needs a model with an "Open" sequence; a door without one simply gets
-the fade, with no door motion (§8).
+The ajar pose is cosmetic only [design, #8227]: every load door with bounds swings as
+one piece about the vertical edge of its opening (`Crossing.link.near`), outward, toward
+the side the player stands on, by `LEAF_ANGLE` (0.07 rad, about 4°) at full progress; at
+progress p, p × `LEAF_ANGLE` (nvforever `doors.rs`, `AjarLeaf`). It does not depend on
+the model: a door with or without an "Open" sequence moves the same way, and no node of
+it is posed. Outward because the far side is not drawn: an inward crack showed black
+through the gap and the leaf clipping its frame [owner 2026-12-15]. It never touches
+the door's open state, its collision bodies, the simulation, `nvf_play::doors::Doors`,
+its locks or its sounds, and the door is closed again from the swap on. Which edge is
+the hinge is a guess (the data does not say): on a door that hinges on the other edge
+the crack opens at its hinge side instead, still a crack [design, #8227].
 
 While a black holds (from E, or from a cut found not drawn, until the black starts to
 clear: `Crossing::holds_world`) the game is held as behind a loading screen: its clock
@@ -294,15 +298,15 @@ and showed a rock face]
 | `FADE_OUT` / `FADE_IN` | 0.18 s / 0.25 s | seamless::fade |
 | `AJAR_SECS` | 0.45 s | seamless::fade |
 | `AJAR_FADE_FROM` / `AJAR_FADE_SECS` | 0.35 s / 0.30 s | seamless::fade |
-| `AJAR_FRACTION` | 0.08 | nvforever doors.rs |
+| `LEAF_ANGLE` | 0.07 rad (about 4°) | nvforever doors.rs |
 | `WATCH_SECS` | 15 s | seamless::fade |
 | `COUNT_LAG` | 3 render frames | seamless::fade |
 | `LATE_BLACK_FROM` | 8 pipelines | seamless::fade |
 | `FADE_Z` | 199 (under the loading screen's 200) | seamless::fade |
 | `MENU_FADE_Z` | 99 (under every menu, over the HUD) | seamless::fade |
 
-All [design, #5771]; `AJAR_SECS`, `AJAR_FADE_FROM`, `AJAR_FADE_SECS` and `AJAR_FRACTION` are [design,
-#8227].
+All [design, #5771]; `AJAR_SECS`, `AJAR_FADE_FROM`, `AJAR_FADE_SECS` and `LEAF_ANGLE` are
+[design, #8227].
 
 ## 7. Log
 
@@ -382,13 +386,14 @@ All [design, #5771]; `AJAR_SECS`, `AJAR_FADE_FROM`, `AJAR_FADE_SECS` and `AJAR_F
 - Two exteriors are never live at once, and only one place is staged at a time. [owner
   2026-12-04]
 - Co-op sessions keep the loading screens. [owner 2026-12-04]
-- A door whose model has no "Open" sequence gets the fade with no door motion under
-  Fade, door opens a little. About 800 of the masters' load doors have none: most
-  teleport refs have no Open/Close at all, and only 263 bases have Open+Close
-  [observed: docs/spec-notes/doors.md §1]. [design, #8227]
+- A load door without bounds (a DOOR record with no OBND whose model has none) gets
+  the fade with no door motion under Fade, door opens a little. [design, #8227]
+- Which edge of the opening is the hinge is not in the data: the swing is about one
+  fixed edge of the frame, so on a door hinged on the other edge the crack opens at
+  its hinge side. [design, #8227]
 - Doors already drawn when the Door transition row is switched to Fade, door opens a
-  little get the ajar rig when their cell streams again; until then they stand as
-  drawn. [design, #8227]
+  little swing once their cell streams again; until then they stand as drawn.
+  [design, #8227]
 - Fade and Fade, door opens a little add 0.18 s (Fade) or 0.65 s (door opens a little) to every ready crossing: that is
   the price of the fade, owner-chosen. Instant keeps the zero. [design, #8227]
 - The smoke scenarios `seamless-door-*` and `seamless-gate-*` check it in game, from the
