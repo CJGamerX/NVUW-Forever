@@ -245,8 +245,17 @@ for the 1M-texel upsample.
   `a_texel_takes_the_columns_own_transmittance`, `the_region_recentres_with_hysteresis`,
   `the_carved_schedule_follows_its_cadence`, `the_aids_parse`, and
   `the_carved_map_has_harder_patches_and_the_envelope_beyond` (the baked maps and noise, fair
-  weather at 0.25, a 192-texel region: a larger spread than the envelope's over the same texels,
-  the envelope outside).
+  weather at 0.25, a 192-texel region: more edge per unit of shade than the envelope's over the
+  same texels, the envelope outside). The measure is the mean absolute step between neighbouring
+  texels over the mean shade `1 - mean T` (1/texel, the inverse of the shade's length scale: a disc
+  of even shade D texels across gives 4/D), which does not follow the mean: the drawn heaps' own
+  compact patches with lit ground between against the envelope's broad soft shade. [design, round
+  2] It replaced a larger variance than the envelope's, written while the gain held the region's
+  mean: with the mean reported, not held, the carved region is lighter than the envelope in fair
+  weather, and a field in `lo..1` with mean `m` has a variance of at most `(1 - m)(m - lo)`
+  (Bhatia-Davis), so a carved mean over about 0.86 (its floor 3/255) could not reach the
+  envelope's 0.118 there however hard its edges [observed: the old check failed, 0.074 against
+  0.118].
 - Smoke `cloud-ground-carved` (Goodsprings at noon, NVWastelandClear, `physical-pbr,
   volumetric-clouds,cloud-shadows`): the envelope's first composition, then the carved one, the
   switch, the exit summary; `cloud-ground-carved-frozen`, the same under a frozen scroll clock.

@@ -1011,11 +1011,20 @@ mod tests {
         assert!(summary_line(&s, 60.0).is_some_and(|l| l.contains("carved 2 composed (2.0 a minute over 60 s), mean 100.0 ms, worst 120.0 ms")));
     }
 
-    /// The baked maps and noise at a fair amount of 0.25 with the shipped look: the region's pattern
-    /// is harder than the envelope's (a larger spread of values over the same texels), both means
-    /// are reported, and outside the region the map is the envelope's.
-    #[test]
-    fn the_carved_map_has_harder_patches_and_the_envelope_beyond() {
+    /// The baked maps and noise at a fair amount of 0.25 with the shipped look, a 192-texel region
+    /// round a camera: the composition, the envelope, the camera's texel, and the inner region's
+    /// texels (inside the band, `2 x inner` a side, row by row) of the carved map and of the
+    /// envelope as the map publishes it (its bytes, upsampled) at the same places.
+    struct FairQuarter {
+        map: CarvedMap,
+        envelope: std::sync::Arc<GroundEnvelope>,
+        at: [i64; 2],
+        side: usize,
+        carved: Vec<f32>,
+        plain: Vec<f32>,
+    }
+
+    fn fair_quarter() -> FairQuarter {
         use crate::cloud_archetypes as ca;
         let baked = ca::bake_all();
         let maps = CloudArchetypeCpuMaps::from_baked(&baked).with_carve(CarveInputs::new(&baked, crate::cloud_noise::production_volumes().shape.clone()));
@@ -1069,11 +1078,9 @@ mod tests {
             depth: 1.0,
         };
         let map = compose_carved(&job);
-        assert!(!map.empty, "fair cumulus at 0.25: something to carve");
-        // The means are reported, not held to each other; both are transmittances.
-        assert!((0.0..=1.0).contains(&map.mean_carved) && (0.0..=1.0).contains(&map.mean_envelope), "{} {}", map.mean_carved, map.mean_envelope);
-        assert_eq!((map.depth, map.workers), (1.0, 2));
-        // The region's texels (inside the band) against the envelope's at the same places.
+        // The texels whose band weight is 1: offsets -inner..inner from the centre (compose_carved
+        // writes offset `x - region / 2` with `edge = region / 2 - |offset + 0.5|`, at least BAND
+        // here).
         let side = CARVE_SIDE as i64;
         let inner = (region as i64) / 2 - BAND as i64;
         let (mut carved, mut plain) = (Vec::new(), Vec::new());
@@ -1082,17 +1089,96 @@ mod tests {
                 let (tx, ty) = ((at[0] + ox).rem_euclid(side), (at[1] + oy).rem_euclid(side));
                 carved.push(f32::from(map.bytes[(ty * side + tx) as usize]) / 255.0);
                 let uv = Vec2::new((tx as f32 + 0.5) / side as f32, (ty as f32 + 0.5) / side as f32);
-                plain.push(envelope_at(&envelope, uv));
+                plain.push(f32::from((envelope_at(&envelope, uv) * 255.0 + 0.5) as u8) / 255.0);
             }
         }
-        let spread = |v: &[f32]| {
-            let m = v.iter().sum::<f32>() / v.len() as f32;
-            v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / v.len() as f32
-        };
-        assert!(spread(&carved) > spread(&plain), "harder patches: {} against {}", spread(&carved), spread(&plain));
+        FairQuarter { map, envelope, at, side: (2 * inner) as usize, carved, plain }
+    }
+
+    /// A field's mean absolute step between neighbouring texels (across and down) and its mean
+    /// shade `1 - mean`, for a `side` x `side` field stored row by row.
+    fn steps_and_shade(v: &[f32], side: usize) -> (f32, f32) {
+        let (mut sum, mut count) = (0.0f32, 0usize);
+        for y in 0..side {
+            for x in 0..side {
+                let a = v[y * side + x];
+                if x + 1 < side {
+                    sum += (v[y * side + x + 1] - a).abs();
+                    count += 1;
+                }
+                if y + 1 < side {
+                    sum += (v[(y + 1) * side + x] - a).abs();
+                    count += 1;
+                }
+            }
+        }
+        (sum / count.max(1) as f32, 1.0 - v.iter().sum::<f32>() / v.len().max(1) as f32)
+    }
+
+    /// The region's pattern is made of the drawn heaps' own compact patches with lit ground
+    /// between, where the envelope (the 2D maps' low-pass, their cells 9 to 35 km) has broad soft
+    /// shade; both means are reported, not held; outside the region the map is the envelope's.
+    ///
+    /// The measure is the edge per unit of shade: the mean absolute step between neighbouring
+    /// texels over the mean shade `1 - mean T`, in 1/texel, the inverse of the shade's length scale
+    /// (a disc of even shade D texels across gives 4/D). Scaling the shade `1 - T` by any factor
+    /// leaves it, so it does not follow the mean. Not the variance: since the carved column takes its
+    /// own transmittance (66e6ef7fe8) the mean is not held, the carved region is lighter than the
+    /// envelope in fair weather (the march's clouds cover less ground than the envelope shades:
+    /// docs/design/cloud-ground-carve.md, "The land's brightness"), and a field in `lo..1` with mean
+    /// `m` has a variance of at most `(1 - m)(m - lo)` (Bhatia-Davis): a carved mean over about 0.86
+    /// could not reach the envelope's variance here (0.118) however hard its edges were.
+    #[test]
+    fn the_carved_map_has_harder_patches_and_the_envelope_beyond() {
+        let f = fair_quarter();
+        let map = &f.map;
+        assert!(!map.empty, "fair cumulus at 0.25: something to carve");
+        // The means are reported, not held to each other; both are transmittances.
+        assert!((0.0..=1.0).contains(&map.mean_carved) && (0.0..=1.0).contains(&map.mean_envelope), "{} {}", map.mean_carved, map.mean_envelope);
+        assert_eq!((map.depth, map.workers), (1.0, 2));
+        let (c_step, c_shade) = steps_and_shade(&f.carved, f.side);
+        let (p_step, p_shade) = steps_and_shade(&f.plain, f.side);
+        let terms = format!("carved: step {c_step} shade {c_shade}; envelope: step {p_step} shade {p_shade}");
+        assert!(c_shade > 0.01 && p_shade > 0.01, "shade in both to compare: {terms}");
+        assert!(c_step / c_shade > p_step / p_shade, "compact patches (edge per unit of shade): {} against {}; {terms}", c_step / c_shade, p_step / p_shade);
         // Outside the region: the envelope, upsampled.
-        let (tx, ty) = ((at[0] + side / 2).rem_euclid(side), (at[1] + side / 2).rem_euclid(side));
+        let side = CARVE_SIDE as i64;
+        let (tx, ty) = ((f.at[0] + side / 2).rem_euclid(side), (f.at[1] + side / 2).rem_euclid(side));
         let uv = Vec2::new((tx as f32 + 0.5) / side as f32, (ty as f32 + 0.5) / side as f32);
-        assert_eq!(map.bytes[(ty * side + tx) as usize], (envelope_at(&envelope, uv) * 255.0 + 0.5) as u8);
+        assert_eq!(map.bytes[(ty * side + tx) as usize], (envelope_at(&f.envelope, uv) * 255.0 + 0.5) as u8);
+    }
+
+    /// TEMPORARY diagnostic, not a check (ignored; the main session runs it once with
+    /// `cargo test --release --locked -p nvforever --lib carve_region_diagnostic -- --ignored
+    /// --nocapture` and drops it): the numbers behind the test above, for both fields over the
+    /// same inner region: mean, variance, the variance's share of its Bhatia-Davis bound, the
+    /// mean step, the edge per unit of shade, the least value, the share fully lit (at or over
+    /// 0.98), the share of the shaded texels (under 0.98) in the mid band 0.2..0.8, and a
+    /// ten-bin histogram.
+    #[test]
+    #[ignore = "diagnostic: prints the carved region's numbers"]
+    fn carve_region_diagnostic() {
+        let f = fair_quarter();
+        println!("compose_carved: mean_carved {} mean_envelope {} (every second texel of the whole region)", f.map.mean_carved, f.map.mean_envelope);
+        for (name, v) in [("carved", &f.carved), ("envelope", &f.plain)] {
+            let n = v.len() as f32;
+            let m = v.iter().sum::<f32>() / n;
+            let var = v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / n;
+            let (lo, hi) = v.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+            let bound = (hi - m) * (m - lo);
+            let (step, shade) = steps_and_shade(v, f.side);
+            let lit = v.iter().filter(|&&x| x >= 0.98).count() as f32 / n;
+            let shaded: Vec<f32> = v.iter().copied().filter(|&x| x < 0.98).collect();
+            let mid = shaded.iter().filter(|&&x| (0.2..=0.8).contains(&x)).count() as f32 / shaded.len().max(1) as f32;
+            let mut hist = [0usize; 10];
+            for &x in v.iter() {
+                hist[((x * 10.0) as usize).min(9)] += 1;
+            }
+            println!(
+                "{name}: mean {m:.4} var {var:.4} var/bound {:.3} (lo {lo:.3} hi {hi:.3}) step {step:.5} shade {shade:.4} edge/shade {:.4} lit {lit:.3} mid-of-shaded {mid:.3} hist {hist:?}",
+                var / bound.max(1e-9),
+                step / shade.max(1e-9)
+            );
+        }
     }
 }
