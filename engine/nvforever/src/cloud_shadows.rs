@@ -819,7 +819,9 @@ impl Plugin for CloudShadowsPlugin {
                     .chain()
                     .after(publish_cloud_cover)
                     .run_if(test_producer_absent),
-            );
+            )
+            .init_resource::<crate::cloud_ground_carve::GroundComposeStats>()
+            .add_systems(Last, crate::cloud_ground_carve::report_ground_compose);
     }
 }
 
@@ -918,8 +920,14 @@ pub(crate) struct ArchetypeShadowCache {
     image: Option<Handle<Image>>,
     /// The keys held and in flight, and when the last composition started.
     schedule: GroundSchedule,
-    /// The composition in flight ([`GroundSchedule`] holds its key).
-    job: Option<Task<Vec<u8>>>,
+    /// The composition in flight ([`GroundSchedule`] holds its key), with its time (ms).
+    job: Option<Task<(crate::cloud_archetypes::GroundEnvelope, f32)>>,
+    /// The envelope the image holds (the carved map builds on it) and its generation (one more at
+    /// each composition that lands).
+    envelope: Option<Arc<crate::cloud_archetypes::GroundEnvelope>>,
+    env_gen: u64,
+    /// The carved map near the camera (cloud_ground_carve.rs): its image, its job and schedule.
+    carved: CarvedGround,
     /// The ground map's source last logged: the archetype maps (true) or the weather's layers.
     source_logged: Option<bool>,
     /// The producer's plane height (without the fair-weather lift) last seen under this image.
@@ -927,6 +935,31 @@ pub(crate) struct ArchetypeShadowCache {
     /// The producer's own output last replaced, given back when the archetype march stops
     /// drawing ([`override_published`]).
     producer: Option<CloudShadowOutput>,
+}
+
+/// The carved ground map's state (docs/design/cloud-ground-carve.md): its image (1024 a side), the
+/// composition in flight and its schedule, and whether it is the one published (for the log).
+#[derive(Default)]
+pub(crate) struct CarvedGround {
+    image: Option<Handle<Image>>,
+    job: Option<Task<crate::cloud_ground_carve::CarvedMap>>,
+    schedule: crate::cloud_ground_carve::CarveSchedule,
+    shown: bool,
+}
+
+impl CarvedGround {
+    /// Forget the carved map and its job: the envelope is published until a new one lands.
+    fn forget(&mut self) {
+        self.job = None;
+        self.schedule.reset();
+    }
+}
+
+/// A new carved ground map's image: [`crate::cloud_ground_carve::CARVE_SIDE`] a side, R8, all clear
+/// (its CPU copy kept, as the envelope's, for the light in the air's mean).
+fn new_carved_image() -> Image {
+    let side = crate::cloud_ground_carve::CARVE_SIDE as u32;
+    Image::new_fill(Extent3d { width: side, height: side, depth_or_array_layers: 1 }, TextureDimension::D2, &[255], TextureFormat::R8Unorm, RenderAssetUsages::default())
 }
 
 /// Whether the published output is the override's (`own`, its image). While the archetype march
@@ -967,10 +1000,15 @@ pub(crate) fn override_archetype_cloud_shadows(
     mut published: ResMut<CloudShadowPublished>,
     mut images: ResMut<Assets<Image>>,
     mut cache: Local<ArchetypeShadowCache>,
+    (main_arch, cam, mut stats): (
+        Option<Res<crate::cloud_archetypes::MainCloudArchetype>>,
+        Query<&GlobalTransform, With<crate::fly::FlyCam>>,
+        Option<ResMut<crate::cloud_ground_carve::GroundComposeStats>>,
+    ),
 ) {
     if !march.is_some_and(|m| m.archetype()) || !nvf_assets::authored::physical_pbr() || crate::lights::display_clip() {
         // Written only when it changes (publish_cloud_shadows follows the change).
-        if override_published(published.0.as_ref(), cache.image.as_ref()) {
+        if override_published(published.0.as_ref(), cache.image.as_ref()) || override_published(published.0.as_ref(), cache.carved.image.as_ref()) {
             if cache.source_logged == Some(true) {
                 let fade = sky.as_deref().map_or(1.0, |s| if s.prev.is_some() { s.fade } else { 1.0 });
                 info!("cloud shadows: the ground map from the weather's layers again (the archetype march stopped; fade {fade:.3})");
@@ -983,6 +1021,7 @@ pub(crate) fn override_archetype_cloud_shadows(
         // The map is not kept for a return of the march (an interior exit, the row on again, the
         // amount rising past the cut): what it holds and any job in flight are for terms gone by,
         // so the first map after a return is composed at once, as the first ever is (#5492).
+        cache.carved.forget();
         cache.job = None;
         cache.schedule.reset();
         return;
@@ -1047,7 +1086,7 @@ pub(crate) fn override_archetype_cloud_shadows(
         (mean_cover * 64.0).round() as i32,
         ground_lab.key(),
     );
-    let own = cache.image.as_ref() == Some(&current.image);
+    let own = cache.image.as_ref() == Some(&current.image) || cache.carved.image.as_ref() == Some(&current.image);
     if !own {
         cache.producer = Some(current.clone());
     }
@@ -1064,11 +1103,14 @@ pub(crate) fn override_archetype_cloud_shadows(
         }
     };
     // A composition that landed goes into the image with its key.
-    if let Some(bytes) = cache.job.as_mut().and_then(check_ready) {
+    if let Some((envelope, ms)) = cache.job.as_mut().and_then(check_ready) {
         cache.job = None;
+        note_envelope_time(stats.as_deref_mut(), ms);
         if let Some(mut img) = images.get_mut(&handle) {
-            img.data = Some(bytes);
+            img.data = Some(envelope.bytes.clone());
         }
+        cache.envelope = Some(Arc::new(envelope));
+        cache.env_gen += 1;
         cache.schedule.landed();
     }
     // The clouds snapped this frame (ForceWeather, an interior exit, a wait, a load: the
@@ -1077,30 +1119,67 @@ pub(crate) fn override_archetype_cloud_shadows(
     let snapped = atmo.as_deref().is_some_and(|s| s.initialized && s.snapped());
     if snapped {
         cache.job = None;
+        // The carved map is for the clouds gone by too: the envelope until a new one lands.
+        cache.carved.forget();
     }
     match cache.schedule.next(key, real.elapsed_secs_f64(), snapped) {
         GroundCompose::Wait => {}
         GroundCompose::Now => {
-            let bytes = archetypes.compose_shadow_map_lab(weights, mean_cover, &ground_lab);
+            let started = std::time::Instant::now();
+            let envelope = archetypes.compose_ground_envelope(weights, mean_cover, &ground_lab);
+            note_envelope_time(stats.as_deref_mut(), started.elapsed().as_secs_f32() * 1000.0);
             if let Some(mut img) = images.get_mut(&handle) {
-                img.data = Some(bytes);
+                img.data = Some(envelope.bytes.clone());
             }
+            cache.envelope = Some(Arc::new(envelope));
+            cache.env_gen += 1;
         }
         GroundCompose::Start => {
             let maps = (*archetypes).clone();
-            cache.job = Some(AsyncComputeTaskPool::get().spawn(async move { maps.compose_shadow_map_lab(weights, mean_cover, &ground_lab) }));
+            cache.job = Some(AsyncComputeTaskPool::get().spawn(async move {
+                let started = std::time::Instant::now();
+                let envelope = maps.compose_ground_envelope(weights, mean_cover, &ground_lab);
+                (envelope, started.elapsed().as_secs_f32() * 1000.0)
+            }));
         }
     }
 
+    // The carved map near the camera (docs/design/cloud-ground-carve.md): the fair and broken
+    // clouds' columns through the march's own density, on the compute pool, beside the envelope.
+    let plane_height = base_plane + total_lift;
+    let uniform = main_arch.as_deref().and_then(|m| m.drawn_uniform());
+    let cam_xz = cam.single().ok().map(|t| Vec2::new(t.translation().x, t.translation().z));
+    let carve_on = crate::cloud_ground_carve::ground_mode() == crate::cloud_ground_carve::GroundMode::Carved
+        && weights[0] + weights[1] > crate::cloud_ground_carve::CELLS_CUT
+        && archetypes.carve.is_some()
+        && uniform.is_some()
+        && cam_xz.is_some()
+        && cache.envelope.is_some();
+    let carved_handle = if carve_on { Some(carve_ground(&mut cache, &archetypes, uniform, cam_xz, plane_height, real.elapsed_secs_f64(), &mut images, stats.as_deref_mut())) } else {
+        cache.carved.forget();
+        None
+    };
+
+    // The carved map once it holds one for the clouds as they are, else the envelope: the same
+    // mapping, so every reader takes either as it is.
+    let shown = carved_handle.filter(|_| cache.carved.schedule.ready);
+    if shown.is_some() != cache.carved.shown {
+        cache.carved.shown = shown.is_some();
+        info!(
+            "cloud shadows: the ground map {}",
+            if cache.carved.shown { "carved by the clouds' shape noise near the camera (1024x1024, the envelope beyond)" } else { "is the envelope of the archetype maps alone" }
+        );
+    }
     let out = CloudShadowOutput {
-        image: handle,
+        image: shown.unwrap_or(handle),
         uv_scale: Vec2::splat(inv_span),
         uv_offset: drift_uv,
-        plane_height: base_plane + total_lift,
+        plane_height,
         // The ground shadow fades with the clouds over the amounts just above the march's cut
         // (cloud_archetypes.rs `drawn_share`, #5492), from the producer's strength (our own output
-        // of the frame before already holds the share).
-        strength: cache.producer.as_ref().map_or(current.strength, |p| p.strength) * crate::cloud_archetypes::drawn_share(mean_cover),
+        // of the frame before already holds the share), or the aid's for the archetype map.
+        strength: crate::cloud_ground_carve::archetype_strength(cache.producer.as_ref().map_or(current.strength, |p| p.strength))
+            * crate::cloud_archetypes::drawn_share(mean_cover),
     };
     let moved = (current.uv_offset - out.uv_offset).abs();
     let moved = moved.min(Vec2::ONE - moved);
@@ -1119,6 +1198,85 @@ pub(crate) fn override_archetype_cloud_shadows(
         }
         published.0 = Some(out);
     }
+}
+
+/// Count an envelope composition of `ms`; the run's first is logged.
+fn note_envelope_time(stats: Option<&mut crate::cloud_ground_carve::GroundComposeStats>, ms: f32) {
+    if let Some(s) = stats {
+        if s.envelope.add(ms) {
+            info!("cloud shadows: first ground map composed in {ms:.1} ms (the envelope, {MAP_SIZE}x{MAP_SIZE})");
+        }
+    }
+}
+
+/// The carved ground map's turn this frame (docs/design/cloud-ground-carve.md): a composition that
+/// landed goes into its image; a new one starts on the compute pool when its schedule says
+/// (`CarveSchedule::due`), the region recentred on the camera when it strayed. Returns the image.
+#[allow(clippy::too_many_arguments)]
+fn carve_ground(
+    cache: &mut ArchetypeShadowCache,
+    archetypes: &crate::cloud_archetypes::CloudArchetypeCpuMaps,
+    uniform: Option<crate::cloud_archetypes::CloudArchetypeUniform>,
+    cam_xz: Option<Vec2>,
+    plane_height: f32,
+    now: f64,
+    images: &mut Assets<Image>,
+    mut stats: Option<&mut crate::cloud_ground_carve::GroundComposeStats>,
+) -> Handle<Image> {
+    use crate::cloud_ground_carve as carve;
+    let handle = match cache.carved.image.clone() {
+        Some(h) if images.contains(&h) => h,
+        _ => {
+            cache.carved.forget();
+            let h = images.add(new_carved_image());
+            cache.carved.image = Some(h.clone());
+            h
+        }
+    };
+    if let Some(map) = cache.carved.job.as_mut().and_then(check_ready) {
+        cache.carved.job = None;
+        let carved = !map.empty;
+        if carved {
+            if let Some(s) = stats.as_deref_mut() {
+                if s.carved.add(map.millis) {
+                    info!(
+                        "cloud shadows: first carved ground map composed in {:.1} ms ({side}x{side}, region {region}x{region}, {} samples a column, gain {:.4}{}, mean transmittance {:.3} against the envelope's {:.3})",
+                        map.millis,
+                        map.steps,
+                        map.gain,
+                        if map.held { " held" } else { "" },
+                        map.mean_carved,
+                        map.mean_envelope,
+                        side = carve::CARVE_SIDE,
+                        region = carve::REGION,
+                    );
+                }
+            }
+            if let Some(mut img) = images.get_mut(&handle) {
+                img.data = Some(map.bytes);
+            }
+        }
+        cache.carved.schedule.landed(carved);
+    }
+    let (Some(u), Some(cam_xz), Some(envelope)) = (uniform, cam_xz, cache.envelope.clone()) else { return handle };
+    let (cam_uv, at) = carve::camera_texel(cam_xz, &u);
+    let (centre, moved) = carve::region_centre(at, cache.carved.schedule.centre);
+    if cache.carved.schedule.due(cache.env_gen, now, moved) {
+        let light = Vec3::new(u.light_dir.x, u.light_dir.y, u.light_dir.z).normalize_or(Vec3::Y);
+        let job = carve::CarveJob {
+            envelope,
+            maps: archetypes.clone(),
+            uniform: u,
+            cam_uv,
+            centre,
+            geom: carve::ColumnGeom { cam_xz, plane_y: plane_height, light, steps: carve::steps_for(u.domain.y, light.y) },
+            region: carve::REGION,
+            workers: carve::carve_workers(),
+        };
+        cache.carved.schedule.started(cache.env_gen, now, centre);
+        cache.carved.job = Some(AsyncComputeTaskPool::get().spawn(async move { carve::compose_carved(&job) }));
+    }
+    handle
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3272,7 +3430,7 @@ mod tests {
         // The override applies only under the archetype march.
         let here = crate::lights::unix_lines(include_str!("cloud_shadows.rs"));
         let body = &here[here.find("\npub(crate) fn override_archetype_cloud_shadows(").expect("the override")..];
-        assert!(body.find("m.archetype()").expect("asks the march") < body.find("compose_shadow_map").expect("composes"));
+        assert!(body.find("m.archetype()").expect("asks the march") < body.find("compose_ground_envelope").expect("composes"));
     }
 
     fn empty_composed() -> Composed {
