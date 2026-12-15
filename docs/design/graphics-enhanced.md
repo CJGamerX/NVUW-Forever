@@ -5346,6 +5346,9 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     estimated at a tenth to a quarter of a second each, not measured]. The map's steps are the 1/64
     ones as before, at most 0.25 s plus a composition's time behind the clouds (test
     `the_ground_schedule_composes_off_the_main_thread_and_at_most_four_times_a_second`).
+    Near the camera the fair and broken clouds' shadows are carved with the march's own 3D shape
+    noise on a finer map (1024 a side, a 140,000-unit region around the camera, the envelope beyond
+    it, the same mapping for every reader): [cloud-ground-carve.md](cloud-ground-carve.md).
     Every consumer follows the march that draws, one decision (`CloudMarch`):
 
     | Drawn by | Light volume | Surfaces (sun_visibility, `Auto`) | Light in the air (medium_air_grid) | Shadow field, sky IBL, water mirror |
