@@ -58,22 +58,45 @@ Tests pin the mirror: hand-worked values on synthetic inputs, the shader's lines
 source (the project's pattern, as for `cell_extinction_share`), and the steps 3 to 5 against
 `cell_extinction_share` itself.
 
-### Matching the land's brightness
+### The land's brightness: the column's own transmittance, the mean reported
 
-[design] The march's optical depths are physical (a core's mean free path about 530 units, so a
-10,000-unit column has a depth near 19) while the ground map's `opt` is the old proxy against
-`tau` and the receivers' strength. Kept as they are for this first cut (the user's decision on
-looks): the carved column enters the map's own units through one gain `g` per composition,
-`opt = opt_deck + g tau_c`, `T = exp(-tau clamp(opt, 0, 1.25))`, lifted under overcast by the
-envelope's own factor (`inv_ref`), and `g` is solved (bisection, 30 steps, every second texel) so
-the carved region's mean transmittance equals the envelope's mean over the same texels. The land's
-mean brightness, and the light in the air's reference (medium_air_grid.rs `texel_mean`), do not
-move; only the pattern does: the deficit the envelope spread over its whole cut (`amount x
-K_LOSS`, the area before the noise removes its share) gathers on what the noise leaves (about
-`amount`, by `K_LOSS`'s own definition). Where `g` cannot reach the mean (every column carved
-away, or the deck alone darker) it is held at its end and the composition's log line says so.
+[design, round 2] The carved column enters the envelope's law as its own transmittance:
+`opt = opt_deck + depth x tau_c / tau`, `T = clamp(exp(-tau clamp(opt, 0, 1.25)) inv_ref, 0, 1)`, so
+with no deck and no overcast lift `T = exp(-depth tau_c)`, at `depth` 1 exactly what the drawn
+column lets through, held at the envelope's floor `exp(-tau 1.25)` (0.012 in fair weather). The
+deck's part, `tau` and the lift are the envelope's. The region's mean is reported, not held.
 
-### Worked numbers, fair weather at amount 0.25 [estimate by hand from the code's constants, not measured]
+Why not held [observed, round 2, the lead's runs at Primm, noon, NVWastelandClear (amount 0.29)]:
+the first cut solved a gain on `tau_c` to hold the envelope's mean; it ran to its cap (1,000) and
+still fell short, `mean transmittance 0.820 against the envelope's 0.758` (in play 0.745 against
+0.734). At that gain every column with any carved depth is at the floor, so the region's mean is
+`1 - 0.988 x` the carved footprint: the footprint was about 0.18 of the ground (0.26 in play),
+while the envelope's deficit, 0.242, needs at least 0.245 even when black. The march's clouds
+cover less ground than the envelope shades: the noise takes more of the cut than `K_LOSS` assumes
+(it records 18 to 62 % for that removal; the cut is made with 1.18 for the fair layer)
+[hypothesis that this is the whole cause; the footprint is inferred from the logged mean at the cap]. No gain can hold that
+mean; one that ran to the cap made every wisp black. So the ground takes the physics:
+
+- One column by hand, shipped fair look, noon (sine 0.95), slab 26,000, 8 samples 3,250 units
+  apart (path 3,420 each) [estimate]: the density scale is in the march's `ground_bounce.w`
+  (0.0019 a unit at `dens` 1, the march's own); a cumulus whose top is 0.6 of the slab has five
+  samples under its top; through its middle `s3` about 0.6 on average, `2^(-4.8 x 0.4)` = 0.26,
+  `sigma` about 5e-4 a unit, `tau_c` about 5 x 5e-4 x 3,420 = 8.6: `T` at the floor (0.012). At
+  its rim one or two samples at `s3` about 0.2: `tau_c` 0.5 to 1, `T` 0.37 to 0.6. So a heap's
+  shadow is a dark core with a soft rim as wide as its translucent margin, `depth` 1 the scale that
+  means "what the cloud lets through" (the units: extinction a world unit times world units of
+  path; checked against the hand-worked synthetic column in the tests).
+- The land's mean brightness rises where the clouds' footprint is under the envelope's shaded
+  area: in the logged fair sky the region's mean transmittance from about 0.76 to about 0.82 or a
+  little more (the rims are lighter than the floor), so the land's mean `K` at strength 0.6 from
+  0.855 to about 0.89 to 0.90: about 4 to 6 % brighter on average, with the gaps fully lit and the
+  patches as dark as before or darker [estimate from the logged means]. In play (0.745 against
+  0.734) about 1 %. Each composition's log line gives both means; the light in the air's
+  reference (`texel_mean`) follows the image's mean as it always has.
+- The aid `NVF_PLAY_DEBUG_CLOUD_GROUND_DEPTH` (0.25 to 4, dev-aids builds) scales `tau_c` for a
+  ladder (thicker patches with harder rims, or thinner); the shipped value is 1.
+
+### Worked numbers of the first cut, fair weather at amount 0.25 [estimate by hand, kept for the record; superseded by the section above: the mean is no longer held]
 
 - The cut: `t = 1 - 0.25 x 1.18 = 0.705`, window 0.30; the envelope covers 0.295 of the map, its
   `cov` about evenly 0..0.98 over it, its top factor `0.35 + 0.65 top` about 0.71 on average.
@@ -125,11 +148,21 @@ half the largest lobe, so a heap's shadow is not cut into copies); clear-sky sam
 2D maps' read (about 40 ns), cloud samples read the LUT, the lattices and the shape volume once or
 twice (about 0.3 to 0.5 us). At amount 0.25 to 0.5, about 2 us a column: 262,144 columns, about
 0.5 s of one thread, on 4 worker threads (half the machine's, at most 4) about 0.13 s, plus 10 ms
-for the 1M-texel upsample and the gain's solve.
+for the 1M-texel upsample.
 
 - Off the main thread always: the carved map is a second job on the compute pool, one at a time.
   The first map after a load or a snap is the envelope, composed at once as before; the carved one
   follows as soon as its job lands (about 0.15 s later).
+- Under a frozen scroll clock (`NVF_PLAY_DEBUG_CLOUD_PHASE`, the still scripts) the atmosphere
+  snaps on every frame (`CloudAtmosphereState::step`); a snap drops the carved map (it is for the
+  clouds gone by), so in round 1 no carved map ever landed (`carved 0 composed`). A snap drops it
+  only with the clock running now; under the frozen clock the clouds stand still, a change of the
+  envelope is followed by its generation, and the carved map composes and stays as in play
+  [observed bug, round 2; fixed in code, not yet run].
+- After a load the first carved composition starts on the first frame the envelope, the march's
+  uniform and the camera are all there and lands one composition later (about 0.13 s); the lead
+  saw it about 2 s after the envelope, which the load's own snaps explain if each dropped the job
+  in flight [hypothesis].
 - Composed again every 2.0 s (`CARVE_SECS`) [design: the march's carve changes in the clouds' own
   frame by the boil (`0.72` units a second of the cloud clock plus the weather's drift x 7,560),
   the bulge field sliding through the clouds at 0.67 x the wind (about 140 units a second: the
@@ -142,18 +175,21 @@ for the 1M-texel upsample and the gain's solve.
   the 1 MiB image on both sides, about 3 MiB of job buffers while one runs.
 - Logged: the first envelope and the first carved composition of a run with their times
   (`cloud shadows: first ground map composed in <ms> ms (the envelope, 512x512)`, `cloud shadows:
-  first carved ground map composed in <ms> ms (1024x1024, region 512x512, <n> samples a column,
-  gain <g>, mean transmittance <m> against the envelope's <e>)`), the switch of the published map
+  first carved ground map composed in <ms> ms on <w> workers (1024x1024, region 512x512, <n> samples a column,
+  depth scale <d>, mean transmittance <m> against the envelope's <e>)`), the switch of the published map
   (`cloud shadows: the ground map carved by the clouds' shape noise near the camera ...` and back,
   `... is the envelope of the archetype maps alone`), and at exit one line counting both kinds:
-  count, mean and worst (`cloud shadows: ground map summary: envelope <n> composed, mean <ms> ms,
-  worst <ms> ms; carved ...`; cloud_ground_carve.rs `report_ground_compose`, in `Last`) [the
+  count, mean and worst, and the carved maps' rate a minute of the run's real time (`cloud shadows:
+  ground map summary: envelope <n> composed, mean <ms> ms, worst <ms> ms; carved <n> composed (<r> a
+  minute over <s> s), ...`; cloud_ground_carve.rs `report_ground_compose`, in `Last`) [the
   maintainer's review of #7861 asked for the compose time].
 
 ## Aids (dev-aids builds only, through `crate::dev_aids::var`)
 
 - `NVF_PLAY_DEBUG_CLOUD_GROUND=envelope`: the old map, never the carved one (before/after
   stills). Any other value, or none: carved.
+- `NVF_PLAY_DEBUG_CLOUD_GROUND_DEPTH=<0.25..4>`: the scale on the carved columns' optical depth
+  (1: the march's own), for a ladder of patch thickness.
 - `NVF_PLAY_DEBUG_CLOUD_GROUND_STRENGTH=<0..1>`: the archetype ground map's strength (both maps),
   in place of the flat layers' 0.6 (`STRENGTH`, which stays theirs); for a ladder. The shipped
   value is unchanged.
@@ -165,7 +201,7 @@ for the 1M-texel upsample and the gain's solve.
 | Surfaces (sun_visibility.wesl `nvf_cloud_weather`; water, grass and lit surfaces through it) | the carved image, same mapping, unchanged code |
 | Light in the air, grid (medium_air_grid.wesl `air_cloud_weather`) | the same image and mapping |
 | Light in the air, local lights (medium_air_local.wesl `sample_cloud_haze`) | the same image (`AirState::cloud_view`) |
-| The air's reference mean (medium_air_grid.rs `texel_mean`, `cloud_mode.y`) | the image's mean, the same as the envelope's by the gain's match |
+| The air's reference mean (medium_air_grid.rs `texel_mean`, `cloud_mode.y`) | the image's mean (the region's a few percent above the envelope's in fair weather; logged) |
 | Shadow field, cloud IBL, sky mirror | not this image (the archetype maps), unchanged |
 | Flat layers' ground map (no archetype march) | unchanged, never carved |
 
@@ -175,14 +211,14 @@ for the 1M-texel upsample and the gain's solve.
   density on flat synthetic inputs, worked in its comment, and steps 3 to 5 against
   `cell_extinction_share`), `a_column_integrates_along_the_light`,
   `the_mirror_follows_the_marchs_lines` (the march's lines read from its source),
-  `the_gain_keeps_the_envelopes_mean`, `the_region_recentres_with_hysteresis`,
+  `a_texel_takes_the_columns_own_transmittance`, `the_region_recentres_with_hysteresis`,
   `the_carved_schedule_follows_its_cadence`, `the_aids_parse`, and
-  `the_carved_map_keeps_the_envelopes_mean_with_harder_patches` (the baked maps and noise, fair
-  weather at 0.25, a 192-texel region: the mean kept within 0.01, a larger spread than the
-  envelope's over the same texels, the envelope outside).
+  `the_carved_map_has_harder_patches_and_the_envelope_beyond` (the baked maps and noise, fair
+  weather at 0.25, a 192-texel region: a larger spread than the envelope's over the same texels,
+  the envelope outside).
 - Smoke `cloud-ground-carved` (Goodsprings at noon, NVWastelandClear, `physical-pbr,
   volumetric-clouds,cloud-shadows`): the envelope's first composition, then the carved one, the
-  switch, the exit summary.
+  switch, the exit summary; `cloud-ground-carved-frozen`, the same under a frozen scroll clock.
 - Stills [to take]: fair weather from a height with the sky and the ground in one frame, the
   envelope (`NVF_PLAY_DEBUG_CLOUD_GROUND=envelope`) against the carved map at the same view and
   clock (`NVF_PLAY_DEBUG_CLOUD_PHASE`), and a strength ladder
