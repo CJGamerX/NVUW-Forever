@@ -2992,7 +2992,7 @@ pub enum SpawnMode {
 /// imposters (`imposters.rs`); `mode`: [`SpawnMode`]. Whether a shape of the model was
 /// spawned (false: no model, hidden, a marker, a model that did not load or has no shape;
 /// the full-detail ring's Scenery mode then spawns nothing at all). `ajar_doors`: whether
-/// a load door with Open/Close is drawn rigged for the seamless ajar pose (doors.rs).
+/// a load door (with or without Open/Close) is drawn rigged for the seamless ajar pose (doors.rs).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_model(
     commands: &mut Commands,
@@ -3049,12 +3049,17 @@ pub fn spawn_model(
     // its state in `nvf_play::doors` (doors.rs). Teleport doors stay static, except
     // under the seamless doors' FadeAjar transition (`ajar_doors`, doors.rs `AjarRig`):
     // then a load door with the sequences is drawn rigged too, to stand a little open
-    // while a crossing takes it, and nothing else changes. A container whose model has
+    // while a crossing takes it, and a load door without them is drawn rigged too
+    // (`AjarLeaf`: its root is swung procedurally instead), and nothing else changes.
+    // A container whose model has
     // them (a locker, a safe) is drawn and timed the same way
     // (`nvf_play::container_anim`), and so is a terminal whose keyboard and screen come
     // out (`nvf_play::terminal`, #1532).
     let door = model.rig.as_ref().filter(|rig| rig.door.is_some() && ((&base.sig == b"DOOR" && !p.teleport) || &base.sig == b"CONT" || &base.sig == b"TERM"));
     let ajar = model.rig.as_ref().filter(|rig| ajar_doors && rig.door.is_some() && &base.sig == b"DOOR" && p.teleport);
+    // A load door without the sequences, with bounds: drawn rigged too, its root swung
+    // procedurally while a crossing takes it (`AjarLeaf`, doors.rs) [design, #8227].
+    let ajar_leaf = model.rig.as_ref().filter(|rig| ajar_doors && rig.door.is_none() && &base.sig == b"DOOR" && p.teleport && base.bounds.is_some());
     // An activator with Open/Close or an idle (a radio, a jukebox): its on and off
     // looks follow its state (activators.rs).
     let activator = model.rig.as_ref().filter(|rig| (rig.door.is_some() || rig.idle.is_some()) && &base.sig == b"ACTI");
@@ -3081,7 +3086,7 @@ pub fn spawn_model(
     // Drawn only (the full-detail ring): a moveable static's idle alone, nothing else rigged.
     let rigged = |rig: &&nvf_assets::model::Rig| match scenery {
         true => &base.sig == b"MSTT" && rig.idle.is_some() && idle.is_some() && !rig.shapes.is_empty(),
-        false => (rig.idle.is_some() && idle.is_some()) || door.is_some() || ajar.is_some() || activator.is_some() || scripted || jointed || wreck,
+        false => (rig.idle.is_some() && idle.is_some()) || door.is_some() || ajar.is_some() || ajar_leaf.is_some() || activator.is_some() || scripted || jointed || wreck,
     };
     if let Some(rig) = model.rig.as_ref().filter(rigged) {
         // Animated (Idle sequence): its own node hierarchy per reference.
@@ -3125,6 +3130,12 @@ pub fn spawn_model(
             // A load door drawn rigged only for the ajar pose: no `Doors` registration,
             // no stats door count; its stored pose until a crossing takes it (doors.rs).
             commands.entity(root).insert(crate::doors::AjarRig::new(r, model.clone(), &path, nodes.clone()));
+        } else if ajar_leaf.is_some() {
+            // A load door drawn rigged only for the procedural swing: no `Doors`
+            // registration, no stats door count; its root at rest until a crossing
+            // takes it (doors.rs). The rest is the root's own transform, as
+            // `spawn_nodes` roots it above.
+            commands.entity(root).insert(crate::doors::AjarLeaf::new(r, Transform::from_matrix(Mat4::from(rt))));
         } else if activator.is_some() {
             commands.entity(root).insert(crate::activators::ActivatorRig::new(r, base.form_id, model.clone(), &path, nodes.clone()));
         }

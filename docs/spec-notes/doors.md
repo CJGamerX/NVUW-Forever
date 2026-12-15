@@ -356,7 +356,7 @@ to the player.
 - NVForever's own design, not the original's behaviour [design, #8227]: under the
   Seamless doors Door transition row's third value (Fade, door opens a little;
   docs/design/seamless-doors.md §5), the door used is drawn a little open before the
-  crossing: a cosmetic render pose at 0.15 (`AJAR_FRACTION`, nvforever `doors.rs`) of
+  crossing: a cosmetic render pose at 0.08 (`AJAR_FRACTION`, nvforever `doors.rs`) of
   its own "Open" sequence time at full progress, easing in over 0.45 s (`AJAR_SECS`,
   `fade::ajar_progress`), before the black rises (0.35 s to 0.65 s). It is closed again
   from the swap on.
