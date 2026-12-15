@@ -93,6 +93,7 @@ mod authored_pose;
 mod cell_buffer;
 mod cell_resets;
 mod cloud_noise;
+mod cloud_ground_carve;
 mod cloud_shadows;
 mod medium;
 mod medium_air;

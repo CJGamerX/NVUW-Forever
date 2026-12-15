@@ -1,0 +1,1059 @@
+//! The carved ground shadows under the archetype clouds (docs/design/cloud-ground-carve.md):
+//! the fair and broken cumulus' ground map carved with the march's own 3D shape noise near the
+//! camera, so each drawn heap drops a patch of its own, the envelope map (cloud_archetypes.rs
+//! `compose_ground_envelope`) beyond. Physical lighting with Volumetric clouds on only (the
+//! archetype march: cloud_shadows.rs `override_archetype_cloud_shadows` is the only caller).
+//!
+//! [design] The column: the march's density in the form its far and light taps take
+//! (cloud_archetype_march.wesl `arch_density_cells` with `detailed` false, and the cells' share in
+//! `arch_sample_density`), mirrored here line for line ([`CarveInputs::cell_sigma`]) and read from
+//! the march's own uniform, integrated along the light through the slab ([`CarveInputs::column`]).
+//! The detail noise is left at its measured mean (what the march's far taps take; its features are
+//! near or under the map's texel), the fragments read the maps' level 0 where the march reads
+//! level 1, and the deck keeps the envelope's own part.
+
+use bevy::prelude::*;
+use fnv_world::sky::smoothstep;
+
+use crate::cloud_archetypes::{
+    cloud_body_terms, cloud_edge_terms, cloud_form, cloud_raise, cloud_vars, frag_cap, raise_field, thin_keep, tuft_field, BakedCloudArchetypes,
+    CloudArchetypeCpuMaps, CloudArchetypeUniform, GroundEnvelope, ARCHETYPE_MIPS, ARCHETYPE_SIZE, ARCHETYPE_WORLD_SPAN, CURL_MIPS, CURL_SIZE, HEIGHT_LUT_H,
+    HEIGHT_LUT_W,
+};
+use crate::cloud_noise::NoiseVolume;
+
+/// The carved map's side in texels over the maps' 280,000-unit repeat: 273 units a texel, half
+/// the envelope's 547 [design: the shape noise's smallest lobe, 2,048 units, is 7.5 texels; 2048 a
+/// side would be 4 MiB an upload].
+pub const CARVE_SIDE: usize = 1024;
+/// The carved region around the camera, texels a side (140,000 units) [design].
+pub const REGION: i32 = 512;
+/// The band at the region's edge over which the carve blends into the envelope, texels (8,750
+/// units) [design].
+pub const BAND: f32 = 32.0;
+/// How far the camera's map position may stray from the region's centre before the next
+/// composition recentres it, texels (17,500 units) [design: the carve then reaches at least
+/// `REGION / 2 - BAND - RECENTRE` = 160 texels, 43,750 units, from the camera].
+pub const RECENTRE: i32 = 64;
+/// Seconds between two carved compositions while nothing else changes [design: the march's carve
+/// moves in the clouds' own frame by the boil, the bulge field sliding through the clouds (about
+/// 140 units a second) and the sun's motion (about 110 units a second at 30 degrees, timescale
+/// 30); 2 s keeps each within about a texel].
+pub const CARVE_SECS: f64 = 2.0;
+/// Seconds from the last carved start after which a new envelope (a weight or the cover moved by
+/// 1/64) or a camera off the region's centre is followed [design: during a weather fade the
+/// envelope changes every 0.7 s or so; following each would compose the carved map up to four
+/// times a second].
+pub const CARVE_FOLLOW_SECS: f64 = 1.0;
+/// The longest step along the ground between two samples of a column, world units: half the
+/// shape noise's largest lobe (8,192), so a heap's shadow is not cut into copies at a low sun
+/// [design].
+pub const STEP_ALONG: f32 = 4_096.0;
+/// The fewest and most samples of a column [design].
+pub const MIN_STEPS: u32 = 8;
+pub const MAX_STEPS: u32 = 16;
+/// The least sine of the light's elevation a column is traced for: the shadow field's own
+/// (cloud_shadow_field.wesl `march_sun_slice`); receivers fade the cloud shadow out under a sine of
+/// 0.10 (sun_visibility.rs `CLOUD_FADE_TO`) [design].
+pub const LY_MIN: f32 = 0.10;
+/// The fair and broken weights' sum at or under which nothing is carved (the march skips the
+/// cells at a deck share of 0.995) [design].
+pub const CELLS_CUT: f32 = 0.005;
+/// The envelope's clamp on its optical depth (`compose_ground_envelope`).
+const OPT_MAX: f32 = 1.25;
+/// The gain's search range (map units per unit of the march's optical depth) [design: the march's
+/// cores reach depths of 10 to 30, the map's `opt` 1.25 at most].
+const GAIN_MIN: f32 = 1e-5;
+const GAIN_MAX: f32 = 1e3;
+/// One repeat of the shape volume, world units: cloud_archetype_march.wesl `ARCH_INV_SHAPE`.
+const INV_SHAPE: f32 = 1.0 / 32_768.0;
+/// The curl map's level the march's bulge reads within 220,000 units of the camera
+/// (`2.0 + map_mip`, `map_mip` 0 there) and its side.
+const CURL_LEVEL: usize = 2;
+const CURL_LEVEL_SIDE: usize = (CURL_SIZE as usize) >> CURL_LEVEL;
+/// The march's deck cut (`ARCH_DECK_CUT`): at or under it the cells' density is returned alone.
+const DECK_CUT: f32 = 0.005;
+
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// What the carved map reads besides the archetype maps' R and G: the shape volume (its CPU copy,
+/// 2.3 MiB with its levels), the fair and broken layers' regime (B, level 0, 0.5 MiB), the height
+/// LUT (128 x 8 RGBA8) and the curl map's level [`CURL_LEVEL`] (RG, 64 x 64).
+pub struct CarveInputs {
+    shape: NoiseVolume,
+    regime: [Vec<u8>; 2],
+    lut: Vec<[u8; 4]>,
+    curl: Vec<[u8; 2]>,
+}
+
+/// One bilinear lookup on a repeating `side` x `side` grid at `uv` (texel centres at
+/// `(i + 0.5) / side`), as a linear repeating sampler reads it: the four texels and their weights.
+fn taps_wrap(side: usize, uv: Vec2) -> [(usize, f32); 4] {
+    let (x, y) = (uv.x * side as f32 - 0.5, uv.y * side as f32 - 0.5);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let wrap = |c: f32| (c as i64).rem_euclid(side as i64) as usize;
+    let (xa, xb, ya, yb) = (wrap(x0), wrap(x0 + 1.0), wrap(y0), wrap(y0 + 1.0));
+    [(ya * side + xa, (1.0 - fx) * (1.0 - fy)), (ya * side + xb, fx * (1.0 - fy)), (yb * side + xa, (1.0 - fx) * fy), (yb * side + xb, fx * fy)]
+}
+
+impl CarveInputs {
+    /// From the bake: the regime of layers 0 and 1, the LUT and the curl map's level from its bytes,
+    /// the shape volume as baked.
+    pub fn new(baked: &BakedCloudArchetypes, shape: NoiseVolume) -> Self {
+        let side = ARCHETYPE_SIZE as usize;
+        let mut chain = 0usize;
+        let mut s = ARCHETYPE_SIZE as usize;
+        for _ in 0..ARCHETYPE_MIPS {
+            chain += s * s * 4;
+            s = (s / 2).max(1);
+        }
+        let regime: [Vec<u8>; 2] = [0usize, 1].map(|layer| {
+            let base = layer * chain;
+            baked.archetype_array_bytes[base..base + side * side * 4].as_chunks::<4>().0.iter().map(|px| px[2]).collect()
+        });
+        let lut = baked.height_lut_bytes.as_chunks::<4>().0.to_vec();
+        let mut offset = 0usize;
+        let mut s = CURL_SIZE as usize;
+        for _ in 0..CURL_LEVEL.min(CURL_MIPS as usize - 1) {
+            offset += s * s * 4;
+            s = (s / 2).max(1);
+        }
+        let curl: Vec<[u8; 2]> = baked.curl_bytes[offset..offset + s * s * 4].as_chunks::<4>().0.iter().map(|px| [px[0], px[1]]).collect();
+        Self { shape, regime, lut, curl }
+    }
+
+    /// Inputs of constant values (the tests' hand-worked columns): the regime, the LUT's four
+    /// channels, the curl's two and the shape volume's byte.
+    #[cfg(test)]
+    pub(crate) fn constant(regime: u8, lut: [u8; 4], curl: [u8; 2], shape: u8) -> Self {
+        let n = (ARCHETYPE_SIZE * ARCHETYPE_SIZE) as usize;
+        Self {
+            shape: crate::cloud_noise::volume(vec![shape; 4 * 4 * 4], 4, 1),
+            regime: [vec![regime; n], vec![regime; n]],
+            lut: vec![lut; (HEIGHT_LUT_W * HEIGHT_LUT_H) as usize],
+            curl: vec![curl; CURL_LEVEL_SIDE * CURL_LEVEL_SIDE],
+        }
+    }
+
+    /// The curl map's RG at `uv` (level [`CURL_LEVEL`], repeating, linear), 0..1.
+    fn curl_at(&self, uv: Vec2) -> Vec2 {
+        let mut v = Vec2::ZERO;
+        for (j, t) in taps_wrap(CURL_LEVEL_SIDE, uv) {
+            let [r, g] = self.curl[j];
+            v += t * Vec2::new(f32::from(r), f32::from(g));
+        }
+        v / 255.0
+    }
+
+    /// The height LUT at `(h, v)` as the march's clamp sampler reads it (linear, the edge texels
+    /// beyond), 0..1 per channel.
+    fn lut_at(&self, h: f32, v: f32) -> [f32; 4] {
+        let (w, hh) = (HEIGHT_LUT_W as i64, HEIGHT_LUT_H as i64);
+        let (x, y) = (h * w as f32 - 0.5, v * hh as f32 - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let cx = |c: f32| (c as i64).clamp(0, w - 1) as usize;
+        let cy = |c: f32| (c as i64).clamp(0, hh - 1) as usize;
+        let (xa, xb, ya, yb) = (cx(x0), cx(x0 + 1.0), cy(y0), cy(y0 + 1.0));
+        let wl = w as usize;
+        let mut out = [0.0f32; 4];
+        for (j, t) in [(ya * wl + xa, (1.0 - fx) * (1.0 - fy)), (ya * wl + xb, fx * (1.0 - fy)), (yb * wl + xa, (1.0 - fx) * fy), (yb * wl + xb, fx * fy)] {
+            for (c, o) in out.iter_mut().enumerate() {
+                *o += t * f32::from(self.lut[j][c]);
+            }
+        }
+        out.map(|c| c / 255.0)
+    }
+
+    /// The shape volume at `q` (in repeats), level 0.
+    fn shape_at(&self, q: Vec3) -> f32 {
+        self.shape.sample(q.to_array(), 0.0)[0]
+    }
+
+    /// `arch_sample_cells`: P, V and the regime of the fair and broken layers at map coordinates
+    /// `uv`, blended by their weights (each over 0.005); `None` with neither.
+    fn sample_cells(&self, rg: &[Vec<[u8; 2]>], w: Vec4, uv: Vec2) -> Option<Vec3> {
+        let taps = taps_wrap(ARCHETYPE_SIZE as usize, uv);
+        let (mut acc, mut wc) = (Vec3::ZERO, 0.0f32);
+        for (k, wk) in [(0usize, w.x), (1, w.y)] {
+            if wk > 0.005 {
+                let mut v = Vec3::ZERO;
+                for &(j, t) in &taps {
+                    let [r, g] = rg[k][j];
+                    v += t * Vec3::new(f32::from(r), f32::from(g), f32::from(self.regime[k][j]));
+                }
+                acc += wk * v / 255.0;
+                wc += wk;
+            }
+        }
+        (wc > 0.0).then(|| acc / wc)
+    }
+
+    /// `arch_frag_cap`'s read: the fair and broken layers' P at `uv2`, blended (level 0 here, the
+    /// march's level 1 [approximation: the ring's pieces are small and thin]).
+    fn frag_p(&self, rg: &[Vec<[u8; 2]>], w: Vec4, uv2: Vec2) -> Option<f32> {
+        let taps = taps_wrap(ARCHETYPE_SIZE as usize, uv2);
+        let (mut pf, mut wf) = (0.0f32, 0.0f32);
+        for (k, wk) in [(0usize, w.x), (1, w.y)] {
+            if wk > 0.005 {
+                let p: f32 = taps.iter().map(|&(j, t)| t * f32::from(rg[k][j][0])).sum();
+                pf += wk * p / 255.0;
+                wf += wk;
+            }
+        }
+        (wf > 0.0).then(|| pf / wf)
+    }
+
+    /// The fair and broken layers' extinction at `pos` (Bevy world, game units) for a camera at
+    /// `cam_xz`, as the march's far and light taps have it: `arch_density_cells` with `detailed`
+    /// false (the detail at its means `carve.yz`), times the cells' share of the sky
+    /// (`arch_sample_density`), read from the march's uniform `u`. The map's level 0 (the march's
+    /// within 220,000 units of the camera), the shape volume's level 0 (its level within about
+    /// 80,000 units). `rg` the archetype maps' R and G ([`CloudArchetypeCpuMaps::rg`]).
+    pub fn cell_sigma(&self, rg: &[Vec<[u8; 2]>], u: &CloudArchetypeUniform, pos: Vec3, cam_xz: Vec2) -> f32 {
+        let w = u.weights;
+        let w_deck = (w.z + w.w).clamp(0.0, 1.0);
+        if w_deck >= 0.995 {
+            return 0.0;
+        }
+        let domain_h = u.domain.y.max(1.0);
+        let pxz = Vec2::new(pos.x, pos.z);
+        let d = pxz - cam_xz;
+        let above = pos.y - u.domain.x + d.dot(d) / (2.0 * u.domain.z.max(1.0));
+        if above <= 0.0 || above >= domain_h {
+            return 0.0;
+        }
+        let h_norm = above / domain_h;
+        let lean = Vec2::new(1.0, 0.55) * (4200.0 * h_norm);
+        // 1. The map, its lookup moved by the bulge.
+        let wind = Vec2::new(u.wind.x, u.wind.y);
+        let bulge = self.curl_at((pxz * 0.6 + pos.y * Vec2::new(0.9, -0.7) + wind) * (1.0 / 49152.0)) * 2.0 - Vec2::ONE;
+        let map_xz = pxz + lean + bulge * (3200.0 * u.lab1.w * smoothstep(0.0, 0.25, h_norm));
+        let (z, xy) = (u.map_xform.z, Vec2::new(u.map_xform.x, u.map_xform.y));
+        let Some(pv) = self.sample_cells(rg, w, map_xz * z + xy) else { return 0.0 };
+        let p_b = (0.5 + (pv.x - 0.5) * u.shape.x).clamp(0.0, 1.0);
+        let thr = u.shape.y;
+        let inv_w = 1.0 / u.shape.z.max(0.01);
+        let cloud_uv = (pxz + lean) * z + xy;
+        let l17 = u.lab17;
+        let d_hi = (p_b - thr) * inv_w + 0.35 * l17.x.clamp(0.0, 1.0) + 0.55 * l17.y.clamp(0.0, 1.0) + 1e-3;
+        let empty_at = if l17.w > 0.0 { -0.5 } else { 0.0 };
+        if d_hi <= empty_at {
+            return 0.0;
+        }
+        let form = if l17.truncate() == Vec3::ZERO {
+            [0.0, 1.0]
+        } else {
+            let tv = if l17.y > 0.0 { tuft_field(cloud_uv, u.lab15) } else { 0.0 };
+            cloud_form(l17, cloud_vars(cloud_uv, u.lab15, 3), tv)
+        };
+        let d_cap0 = (p_b - thr) * inv_w - form[0];
+        let d_cap = if l17.w > 0.0 && d_cap0 <= 0.0 && d_cap0 > -0.5 {
+            let uv = map_xz * z + xy;
+            let uv2 = Vec2::new(3.0 * uv.x + uv.y, 3.0 * uv.y - uv.x) + Vec2::new(0.373, 0.619);
+            self.frag_p(rg, w, uv2).map_or(d_cap0, |pf| frag_cap(l17, d_cap0, pf))
+        } else {
+            d_cap0
+        };
+        if d_cap <= 0.0 {
+            return 0.0;
+        }
+        // LAB varheight.
+        let raise = if u.lab19.x > 0.0 { cloud_raise(u.lab19, w.to_array(), raise_field(pxz * z + xy, u.lab15)) } else { 0.0 };
+        let (mut h_c, mut above_c) = (h_norm, above);
+        if raise > 0.0 {
+            above_c = above - raise * domain_h;
+            if above_c <= 0.0 {
+                return 0.0;
+            }
+            h_c = above_c / domain_h;
+        }
+        // 2. The contour stack.
+        let tower_exp = u.lab8.x.max(0.25);
+        let vig = pv.y.clamp(0.0, 1.0).powf(tower_exp);
+        let regime = pv.z.clamp(0.0, 1.0);
+        let top = (mix(u.shape2.x, u.shape2.y, vig) * mix(0.84, 1.18, regime) * form[1]).clamp(0.06, 1.0);
+        let top_c = if raise > 0.0 { top.min(1.0 - raise) } else { top };
+        let h_local = h_c / top_c;
+        if h_local >= 1.0 {
+            return 0.0;
+        }
+        let row = (mix(u.shape2.z, u.shape2.w, vig) + (regime - 0.5) * 0.44).clamp(0.0, 1.0);
+        let lut = self.lut_at(h_local, (4.5 + row * 3.0) / 8.0);
+        let lip = (1.0 - above_c / 780.0).clamp(0.0, 1.0);
+        let close_k = if d_cap0 > 0.0 { (-form[0]).max(0.0) } else { 0.0 };
+        let d_prof = (d_cap - (1.0 - thr) * inv_w * lut[0].max(0.55 * lip * lip) - close_k * lut[0]).min(1.0);
+        if d_prof <= 0.0 {
+            return 0.0;
+        }
+        let z_soft = (0.35 + 1.4 * lut[1]).max(1.0);
+        let wisp = lut[2];
+        let edge = edge_terms(u, cloud_uv);
+        // 3. The shape noise.
+        let adv = Vec3::new(u.wind.x + lean.x, -u.sun_color.w * 18.0, u.wind.y + lean.y);
+        let y_stretch = u.lab8.y.max(0.35);
+        let mut shape_pos = pos + adv;
+        if u.lab10.w > 0.0 {
+            shape_pos += Vec3::new(bulge.x, 0.0, bulge.y) * (u.lab10.w * edge.warp);
+        }
+        let q = shape_pos * Vec3::new(1.0, y_stretch, 1.0);
+        let mut n_s = self.shape_at(q * INV_SHAPE);
+        let mix_k = edge.mix_share.clamp(0.0, 1.0) * smoothstep(0.25, 0.75, regime);
+        if u.lab11.x > 0.0 && mix_k > 0.0 {
+            let k = u.lab11.y.clamp(0.2, 0.9);
+            let q2 = Vec3::new(0.8 * q.x - 0.6 * q.z, q.y, 0.6 * q.x + 0.8 * q.z) * (INV_SHAPE * k) + Vec3::new(0.37, 0.11, 0.73);
+            n_s = mix(n_s, self.shape_at(q2), mix_k);
+        }
+        let carve_k = (1.0 + u.lab10.z * mix(2.0 * regime - 1.0, edge.carve, u.lab14.y)).max(0.2);
+        let c_s = u.carve.x * carve_k * n_s;
+        let raw1 = (d_prof - c_s) / (z_soft - c_s).max(0.15);
+        let vapour = edge.vapour * smoothstep(0.0, 0.1, d_prof);
+        if raw1 <= -vapour {
+            return 0.0;
+        }
+        let s1 = raw1.clamp(0.0, 1.0);
+        // 4. The detail at its means (the march's far taps).
+        let f_bil = (0.5 + 0.8 * s1 - 1.2 * wisp).clamp(0.0, 1.0);
+        let n_d = mix(u.carve.y, u.carve.z, f_bil);
+        let c_d = mix(0.60, 0.80, wisp) * n_d * (1.6 * u.lab1.x);
+        let s2raw = (raw1.min(1.0) - c_d) / (1.0 - u.lab5.z * c_d).max(0.25);
+        let s2 = s2raw.clamp(0.0, 1.0);
+        // 5. Extinction.
+        let mut z_edge = if u.lab0.y < 0.0 {
+            (1.4 * lut[1]).clamp(0.22, 1.0)
+        } else if u.lab0.y > 0.0 {
+            u.lab0.y
+        } else {
+            0.45
+        };
+        if u.lab7.z > 0.0 && u.lab7.w > 0.0 {
+            let regime_soft = smoothstep(0.55, 0.95, regime) * 0.14;
+            let edge_h = mix(u.lab7.w, u.lab7.z, smoothstep(0.06, 0.55, h_local)) + regime_soft;
+            let body_firm = smoothstep(0.10, 0.55, d_cap);
+            z_edge = mix(u.lab7.w.max(0.85), edge_h, body_firm).clamp(0.10, 1.0);
+        }
+        if edge.feather > 0.0 {
+            z_edge = mix(z_edge.max(0.85), z_edge, smoothstep(0.0, edge.feather, s2));
+        }
+        let z_c = z_edge.max(0.05);
+        let s3 = ((s2raw + vapour * z_c) / (z_c * (1.0 + vapour))).clamp(0.0, 1.0);
+        let core_w = smoothstep(0.25, 0.90, s3);
+        let core_mod = mix(1.0, (1.50 - 0.56 * n_s - 0.54 * n_d).clamp(0.34, 1.42), core_w);
+        let base_ramp = mix(420.0, 2200.0, n_s);
+        let sigma = u.ground_bounce.w
+            * (-u.carve.w * (1.0 - s3)).exp2()
+            * core_mod
+            * smoothstep(0.0, edge.toe, s3)
+            * smoothstep(0.0, base_ramp, above_c)
+            * edge.dens
+            * thin_keep(u.lab16, d_cap);
+        // The cells' share of the sky beside the deck (`arch_sample_density`).
+        if w_deck <= DECK_CUT {
+            return sigma;
+        }
+        let cell_base_blend = mix(1.0, smoothstep(0.0, 2200.0, above), smoothstep(0.20, 0.55, w_deck));
+        (1.0 - w_deck) * sigma * cell_base_blend
+    }
+
+    /// The optical depth along the light through the slab of the ray that crosses the receivers'
+    /// plane at `q` (world x, z): [`MIN_STEPS`] to [`MAX_STEPS`] samples at heights `(i + 0.5) H / N`
+    /// over the slab's floor, each where the ray is at that height, their extinction times the path
+    /// per step `H / (N L.y)` (midpoint rule). `L.y` held to [`LY_MIN`].
+    pub fn column(&self, rg: &[Vec<[u8; 2]>], u: &CloudArchetypeUniform, q: Vec2, geom: &ColumnGeom) -> f32 {
+        let h = u.domain.y.max(1.0);
+        let ly = geom.light.y.max(LY_MIN);
+        let slope = Vec2::new(geom.light.x, geom.light.z) / ly;
+        let da = h / geom.steps as f32;
+        let floor = u.domain.x;
+        let two_r = 2.0 * u.domain.z.max(1.0);
+        let mut tau = 0.0f32;
+        for i in 0..geom.steps {
+            let y = floor + (i as f32 + 0.5) * da;
+            let xz = q + slope * (y - geom.plane_y);
+            let d = xz - geom.cam_xz;
+            // On the bent shell: the height over the floor `arch_above` reads is `y - floor`.
+            let pos = Vec3::new(xz.x, y - d.dot(d) / two_r, xz.y);
+            tau += self.cell_sigma(rg, u, pos, geom.cam_xz);
+        }
+        tau * da / ly
+    }
+}
+
+/// One cloud's edge and body terms (`arch_edge_terms`).
+struct Edge {
+    feather: f32,
+    vapour: f32,
+    toe: f32,
+    dens: f32,
+    carve: f32,
+    warp: f32,
+    mix_share: f32,
+}
+
+fn edge_terms(u: &CloudArchetypeUniform, uv: Vec2) -> Edge {
+    let mut e = Edge { feather: u.lab9.x, vapour: u.lab9.y.max(0.0), toe: u.lab9.z.max(0.02), dens: 1.0, carve: 0.0, warp: 1.0, mix_share: u.lab11.x };
+    if u.lab14 != Vec4::ZERO {
+        let cw = cloud_vars(uv, u.lab15, 1);
+        let cm = if u.lab14.w > 0.0 { cloud_vars(uv, u.lab15, 2)[0] } else { 0.0 };
+        let [dens, carve, warp, mix_share] = cloud_body_terms(u.lab11, u.lab14, cw, cm);
+        (e.dens, e.carve, e.warp) = (dens, carve, warp);
+        // Without varmix the share is `shapemix` (the march clamps it where it reads it).
+        if u.lab14.w > 0.0 {
+            e.mix_share = mix_share;
+        }
+    }
+    if u.lab12 != Vec4::ZERO {
+        let [feather, _, toe] = cloud_edge_terms(u.lab9, u.lab12, cloud_vars(uv, u.lab15, 0));
+        (e.feather, e.toe) = (feather, toe);
+    }
+    e
+}
+
+/// A column's geometry for one composition: the camera (the shell's bend is about it), the
+/// receivers' plane (the published `plane_height`), the light (unit, toward it) and the samples.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColumnGeom {
+    pub cam_xz: Vec2,
+    pub plane_y: f32,
+    pub light: Vec3,
+    pub steps: u32,
+}
+
+/// The samples a column takes for a slab `h` high under a light whose elevation's sine is `ly`:
+/// at most [`STEP_ALONG`] between two along the ground, [`MIN_STEPS`] to [`MAX_STEPS`].
+pub fn steps_for(h: f32, ly: f32) -> u32 {
+    let ly = ly.clamp(LY_MIN, 1.0);
+    let cot = (1.0 - ly * ly).max(0.0).sqrt() / ly;
+    let n = (h.max(0.0) * cot / STEP_ALONG).ceil();
+    if n.is_finite() { (n as u32).clamp(MIN_STEPS, MAX_STEPS) } else { MAX_STEPS }
+}
+
+/// `v` wrapped into `-half..half` (`half` = `side / 2`).
+fn wrap_signed(v: i64, side: i64) -> i64 {
+    (v + side / 2).rem_euclid(side) - side / 2
+}
+
+/// The camera's position on the maps' lattice: its map coordinates `cam x inv_span + drift`
+/// (unwrapped) and, of the carved map's texels, the one it lies in (wrapped into the map).
+pub fn camera_texel(cam_xz: Vec2, u: &CloudArchetypeUniform) -> ([f64; 2], [i64; 2]) {
+    let inv = f64::from(u.map_xform.z);
+    let uv = [f64::from(cam_xz.x) * inv + f64::from(u.map_xform.x), f64::from(cam_xz.y) * inv + f64::from(u.map_xform.y)];
+    let s = CARVE_SIDE as f64;
+    (uv, uv.map(|c| ((c * s).floor() as i64).rem_euclid(CARVE_SIDE as i64)))
+}
+
+/// The region's centre for a camera in texel `at` (wrapped) when the last one was `last`: kept
+/// while the camera is within [`RECENTRE`] texels of it on both axes, else the camera's texel; and
+/// whether it moved.
+pub fn region_centre(at: [i64; 2], last: Option<[i64; 2]>) -> ([i64; 2], bool) {
+    match last {
+        Some(c) if (0..2).all(|k| wrap_signed(at[k] - c[k], CARVE_SIDE as i64).abs() <= i64::from(RECENTRE)) => (c, false),
+        _ => (at, true),
+    }
+}
+
+/// Everything one carved composition needs, owned (it runs on the compute pool).
+pub struct CarveJob {
+    pub envelope: std::sync::Arc<GroundEnvelope>,
+    pub maps: CloudArchetypeCpuMaps,
+    pub uniform: CloudArchetypeUniform,
+    /// The camera's map coordinates (unwrapped, [`camera_texel`]) and the region's centre texel.
+    pub cam_uv: [f64; 2],
+    pub centre: [i64; 2],
+    pub geom: ColumnGeom,
+    /// The region's side in texels ([`REGION`]; the tests take smaller ones).
+    pub region: i32,
+    pub workers: usize,
+}
+
+/// A carved composition: the map's bytes ([`CARVE_SIDE`] a side, R8, 255 clear), the gain found,
+/// the region's mean transmittance of the envelope and of the carve, whether the gain was held at
+/// an end of its range, the samples a column took, the time it took and whether there was anything
+/// to carve (no cloud column in the region: `empty`, the envelope stays published).
+#[derive(Clone, Debug)]
+pub struct CarvedMap {
+    pub bytes: Vec<u8>,
+    pub gain: f32,
+    pub mean_envelope: f32,
+    pub mean_carved: f32,
+    pub held: bool,
+    pub steps: u32,
+    pub millis: f32,
+    pub empty: bool,
+}
+
+/// The envelope's transmittance at map coordinates `uv` (its 512 map, bilinear, repeating).
+fn envelope_at(env: &GroundEnvelope, uv: Vec2) -> f32 {
+    taps_wrap(ARCHETYPE_SIZE as usize, uv).iter().map(|&(j, t)| t * f32::from(env.bytes[j])).sum::<f32>() / 255.0
+}
+
+/// The envelope's deck optical depth at `uv` (bilinear, repeating; 0 with no deck in play).
+fn deck_at(env: &GroundEnvelope, uv: Vec2) -> f32 {
+    if env.deck_opt.is_empty() {
+        return 0.0;
+    }
+    taps_wrap(ARCHETYPE_SIZE as usize, uv).iter().map(|&(j, t)| t * env.deck_opt[j]).sum()
+}
+
+/// A texel's transmittance at gain `g`: the envelope's own law on the deck's part plus the carved
+/// column (`compose_ground_envelope`: `clamp(exp(-tau clamp(opt, 0, 1.25)) inv_ref, 0, 1)`).
+fn carved_t(env: &GroundEnvelope, deck: f32, tau_c: f32, g: f32) -> f32 {
+    let t = (-env.tau * (deck + g * tau_c).clamp(0.0, OPT_MAX)).exp().clamp(0.0, 1.0);
+    (t * env.inv_ref).clamp(0.0, 1.0)
+}
+
+/// The gain at which `samples` (deck depth, carved depth) have the mean transmittance `target`
+/// under `env`'s law, and whether it is held at an end (the mean is not reachable): the mean falls
+/// as the gain rises, so a bisection on its logarithm, 32 steps.
+pub fn solve_gain(env: &GroundEnvelope, samples: &[[f32; 2]], target: f32) -> (f32, bool) {
+    let mean = |g: f32| {
+        if samples.is_empty() {
+            return 1.0;
+        }
+        samples.iter().map(|s| carved_t(env, s[0], s[1], g)).sum::<f32>() / samples.len() as f32
+    };
+    if mean(0.0) <= target {
+        return (0.0, true);
+    }
+    if mean(GAIN_MAX) > target {
+        return (GAIN_MAX, true);
+    }
+    let (mut lo, mut hi) = (GAIN_MIN.ln(), GAIN_MAX.ln());
+    if mean(GAIN_MIN) <= target {
+        return (GAIN_MIN, false);
+    }
+    for _ in 0..32 {
+        let mid = 0.5 * (lo + hi);
+        if mean(mid.exp()) > target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (hi.exp(), false)
+}
+
+/// Compose the carved map: the envelope (its 512 map, bilinearly to [`CARVE_SIDE`]) everywhere;
+/// in the region around the camera the deck's part plus the carved columns at the gain that keeps
+/// the envelope's mean there, blended into the envelope over [`BAND`] texels at its edge.
+pub fn compose_carved(job: &CarveJob) -> CarvedMap {
+    let start = std::time::Instant::now();
+    let side = CARVE_SIDE;
+    let inv_side = 1.0 / side as f32;
+    let env = &*job.envelope;
+    let carve = job.maps.carve.as_deref();
+    let mut bytes = vec![255u8; side * side];
+    // The envelope, everywhere.
+    crate::cloud_archetypes::par_rows(&mut bytes, side, job.workers, |y, row| {
+        let v = (y as f32 + 0.5) * inv_side;
+        for (x, out) in row.iter_mut().enumerate() {
+            let t = envelope_at(env, Vec2::new((x as f32 + 0.5) * inv_side, v));
+            *out = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    });
+    let empty = |bytes: Vec<u8>| CarvedMap {
+        bytes,
+        gain: 0.0,
+        mean_envelope: 0.0,
+        mean_carved: 0.0,
+        held: false,
+        steps: job.geom.steps,
+        millis: start.elapsed().as_secs_f32() * 1000.0,
+        empty: true,
+    };
+    let Some(carve) = carve else { return empty(bytes) };
+    // The region: per texel the envelope's transmittance, the deck's depth and the carved column.
+    let r = job.region.max(2) as usize;
+    let half = (r / 2) as i64;
+    let span = f64::from(ARCHETYPE_WORLD_SPAN);
+    let rg = &job.maps.rg[..];
+    let mut cells = vec![[0.0f32; 3]; r * r];
+    crate::cloud_archetypes::par_rows(&mut cells, r, job.workers, |row_i, row| {
+        let oy = row_i as i64 - half;
+        for (col, out) in row.iter_mut().enumerate() {
+            let ox = col as i64 - half;
+            let tx = job.centre[0] + ox;
+            let ty = job.centre[1] + oy;
+            // The texel's map coordinates and, from the camera's, its place on the receivers' plane
+            // (the camera's own repeat of the map: the region is under half the map).
+            let uv = Vec2::new(((tx.rem_euclid(side as i64)) as f32 + 0.5) * inv_side, ((ty.rem_euclid(side as i64)) as f32 + 0.5) * inv_side);
+            let du = (tx as f64 + 0.5) / side as f64 - job.cam_uv[0];
+            let dv = (ty as f64 + 0.5) / side as f64 - job.cam_uv[1];
+            let (du, dv) = (du - du.round(), dv - dv.round());
+            let q = job.geom.cam_xz + Vec2::new((du * span) as f32, (dv * span) as f32);
+            *out = [envelope_at(env, uv), deck_at(env, uv), carve.column(rg, &job.uniform, q, &job.geom)];
+        }
+    });
+    if !cells.iter().any(|c| c[2] > 1e-9) {
+        return empty(bytes);
+    }
+    // The gain that keeps the envelope's mean over the region (every second texel each way).
+    let (mut target, mut samples) = (0.0f32, Vec::with_capacity(r * r / 4));
+    for y in (0..r).step_by(2) {
+        for x in (0..r).step_by(2) {
+            let c = cells[y * r + x];
+            target += c[0];
+            samples.push([c[1], c[2]]);
+        }
+    }
+    target /= samples.len().max(1) as f32;
+    let (gain, held) = solve_gain(env, &samples, target);
+    let mean_carved = samples.iter().map(|s| carved_t(env, s[0], s[1], gain)).sum::<f32>() / samples.len().max(1) as f32;
+    // The region into the map, blended into the envelope at its edge.
+    for y in 0..r {
+        for x in 0..r {
+            let c = cells[y * r + x];
+            let (ox, oy) = (x as f32 - half as f32 + 0.5, y as f32 - half as f32 + 0.5);
+            let edge = half as f32 - ox.abs().max(oy.abs());
+            let w = smoothstep(0.0, BAND, edge);
+            let t = mix(c[0], carved_t(env, c[1], c[2], gain), w);
+            let tx = (job.centre[0] + x as i64 - half).rem_euclid(side as i64) as usize;
+            let ty = (job.centre[1] + y as i64 - half).rem_euclid(side as i64) as usize;
+            bytes[ty * side + tx] = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    }
+    CarvedMap {
+        bytes,
+        gain,
+        mean_envelope: target,
+        mean_carved,
+        held,
+        steps: job.geom.steps,
+        millis: start.elapsed().as_secs_f32() * 1000.0,
+        empty: false,
+    }
+}
+
+/// Worker threads for a carved composition: half the machine's, one to four [design: it runs
+/// beside the game's own threads every 2 s].
+pub fn carve_workers() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 4)
+}
+
+/// When the carved map is composed (cloud_shadows.rs keeps one beside the envelope's schedule).
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct CarveSchedule {
+    /// The image holds a carved map for the clouds as they are (since the last reset).
+    pub ready: bool,
+    in_flight: bool,
+    started_at: Option<f64>,
+    /// The envelope generation the last composition started from.
+    env_gen: Option<u64>,
+    /// The region's centre (wrapped texel) of the last composition.
+    pub centre: Option<[i64; 2]>,
+}
+
+impl CarveSchedule {
+    /// Forget the map and any job (a snap, the archetype march stopping, nothing to carve).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether to start a composition now (`now` real seconds) from envelope generation `env_gen`,
+    /// the camera's region having `moved`: never while one is in flight; the first after a reset at
+    /// once; a new envelope or a moved region [`CARVE_FOLLOW_SECS`] after the last start; else
+    /// every [`CARVE_SECS`]; never sooner than `GROUND_RECOMPOSE_SECS` after the last start.
+    pub fn due(&self, env_gen: u64, now: f64, moved: bool) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        let Some(last_gen) = self.env_gen else { return true };
+        let since = self.started_at.map_or(f64::INFINITY, |t| now - t);
+        let wait = if last_gen != env_gen || moved || !self.ready { CARVE_FOLLOW_SECS } else { CARVE_SECS };
+        since >= wait.max(crate::cloud_shadows::GROUND_RECOMPOSE_SECS)
+    }
+
+    pub fn started(&mut self, env_gen: u64, now: f64, centre: [i64; 2]) {
+        (self.in_flight, self.started_at, self.env_gen, self.centre) = (true, Some(now), Some(env_gen), Some(centre));
+    }
+
+    /// The composition in flight landed: the image holds it unless there was nothing to carve.
+    pub fn landed(&mut self, carved: bool) {
+        self.in_flight = false;
+        self.ready = carved;
+    }
+}
+
+/// Which ground map the archetype march's shadows take (`NVF_PLAY_DEBUG_CLOUD_GROUND`, dev-aids
+/// builds only): the carved one (default) or the envelope alone, for before/after stills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroundMode {
+    Carved,
+    Envelope,
+}
+
+/// The aid's value: `envelope` (any case, spaces trimmed) the envelope alone; anything else, or
+/// none, carved.
+pub fn parse_ground_mode(text: Option<&str>) -> GroundMode {
+    if text.is_some_and(|t| t.trim().eq_ignore_ascii_case("envelope")) { GroundMode::Envelope } else { GroundMode::Carved }
+}
+
+/// [`GroundMode`] of this run (read once; logged when the aid asks for the envelope).
+pub fn ground_mode() -> GroundMode {
+    static MODE: std::sync::OnceLock<GroundMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_ground_mode(crate::dev_aids::var("NVF_PLAY_DEBUG_CLOUD_GROUND").as_deref());
+        if mode == GroundMode::Envelope {
+            info!("cloud shadows: the archetype ground map is the envelope alone (NVF_PLAY_DEBUG_CLOUD_GROUND=envelope)");
+        }
+        mode
+    })
+}
+
+/// The aid's strength (`NVF_PLAY_DEBUG_CLOUD_GROUND_STRENGTH`, 0..1): `None` unset or not a finite
+/// number.
+pub fn parse_ground_strength(text: Option<&str>) -> Option<f32> {
+    text.and_then(|t| t.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
+}
+
+/// The archetype ground map's strength: the aid's (dev-aids builds only; logged once) or `shipped`
+/// (the producer's, the flat layers' 0.6, which stays theirs).
+pub fn archetype_strength(shipped: f32) -> f32 {
+    static AID: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let aid = *AID.get_or_init(|| {
+        let v = parse_ground_strength(crate::dev_aids::var("NVF_PLAY_DEBUG_CLOUD_GROUND_STRENGTH").as_deref());
+        if let Some(v) = v {
+            info!("cloud shadows: the archetype ground map's strength {v:.2} (NVF_PLAY_DEBUG_CLOUD_GROUND_STRENGTH; the flat layers keep theirs)");
+        }
+        v
+    });
+    aid.unwrap_or(shipped)
+}
+
+/// Composition times of one kind of ground map: how many, their sum and the worst (ms).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ComposeTimes {
+    pub count: u32,
+    pub total_ms: f64,
+    pub worst_ms: f32,
+}
+
+impl ComposeTimes {
+    /// Count one of `ms`; whether it is the run's first.
+    pub fn add(&mut self, ms: f32) -> bool {
+        self.count += 1;
+        self.total_ms += f64::from(ms);
+        self.worst_ms = self.worst_ms.max(ms);
+        self.count == 1
+    }
+
+    pub fn mean_ms(&self) -> f64 {
+        if self.count == 0 { 0.0 } else { self.total_ms / f64::from(self.count) }
+    }
+}
+
+/// The archetype ground maps' composition times this run (the envelope's and the carved one's),
+/// summed up at exit ([`report_ground_compose`]) [the maintainer's review of #7861 asked for the
+/// compose time].
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub struct GroundComposeStats {
+    pub envelope: ComposeTimes,
+    pub carved: ComposeTimes,
+}
+
+/// The exit summary line, or `None` when no map was composed.
+pub fn summary_line(s: &GroundComposeStats) -> Option<String> {
+    if s.envelope.count == 0 && s.carved.count == 0 {
+        return None;
+    }
+    Some(format!(
+        "cloud shadows: ground map summary: envelope {} composed, mean {:.1} ms, worst {:.1} ms; carved {} composed, mean {:.1} ms, worst {:.1} ms",
+        s.envelope.count,
+        s.envelope.mean_ms(),
+        s.envelope.worst_ms,
+        s.carved.count,
+        s.carved.mean_ms(),
+        s.carved.worst_ms
+    ))
+}
+
+/// At exit: one line with the compositions' count, mean and worst time of each kind.
+pub fn report_ground_compose(mut exit: MessageReader<AppExit>, stats: Res<GroundComposeStats>) {
+    if exit.read().next().is_some() {
+        if let Some(line) = summary_line(&stats) {
+            info!("{line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A uniform with every LAB term off and simple values: fair weather alone, threshold 0.7 over
+    /// a window of 0.3, tops at half the slab, carve 0.8, the detail's means 0.3, 4 stops, density
+    /// 0.002, the slab 20,000 units over a floor at 10,000, no bend to speak of.
+    fn plain_uniform() -> CloudArchetypeUniform {
+        CloudArchetypeUniform {
+            weights: Vec4::new(1.0, 0.0, 0.0, 0.0),
+            map_xform: Vec4::new(0.0, 0.0, 1.0 / ARCHETYPE_WORLD_SPAN, 0.25),
+            domain: Vec4::new(10_000.0, 20_000.0, 1.0e12, 620_000.0),
+            light_dir: Vec4::new(0.0, 1.0, 0.0, 1.0),
+            ground_bounce: Vec4::new(0.0, 0.0, 0.0, 0.002),
+            shape: Vec4::new(1.0, 0.7, 0.3, 0.06),
+            shape2: Vec4::new(0.5, 0.5, 0.5, 0.5),
+            carve: Vec4::new(0.8, 0.3, 0.3, 4.0),
+            lab1: Vec4::new(1.0, 0.0, 0.0, 0.0),
+            lab8: Vec4::new(1.0, 1.0, 0.0, 0.0),
+            lab9: Vec4::new(0.0, 0.0, 0.1, 0.0),
+            ..Default::default()
+        }
+    }
+
+    /// Maps of one value: P 230, V 128 on the fair and broken layers.
+    fn plain_maps() -> Vec<Vec<[u8; 2]>> {
+        let n = (ARCHETYPE_SIZE * ARCHETYPE_SIZE) as usize;
+        vec![vec![[230, 128]; n]; 4]
+    }
+
+    /// The mirror against a column worked by hand (the steps of `arch_density_cells` with
+    /// `detailed` false, every LAB term off). P = 230/255 = 0.901961, so `d_cap` =
+    /// (0.901961 - 0.7) / 0.3 = 0.673203; V = regime = 128/255 = 0.501961, so the top is 0.5 x
+    /// mix(0.84, 1.18, 0.501961) = 0.505333 and at 5,000 units up (h 0.25) `h_local` = 0.494723;
+    /// the LUT at 0 (no raise: `d_prof` = `d_cap`; softness 1; no wisp); the lip 0 at 5,000 units.
+    /// The shape noise 102/255 = 0.4: `c_s` = 0.32, `raw1` = 0.353203 / 0.68 = 0.519416; `f_bil`
+    /// 0.915533, the detail's mean 0.3, `c_d` = 0.6 x 0.3 x 1.6 = 0.288, `s2` = 0.231416; the
+    /// edge 0.45, `s3` = 0.514258; `core_w` = smoothstep(0.25, 0.9, s3) = 0.361460, `core_mod` =
+    /// 1 + 0.114 x 0.361460 = 1.041206 (1.5 - 0.224 - 0.162 = 1.114); the base's ramp 1,132 units,
+    /// passed; the toe passed; 2^(-4 x 0.485742) = 0.260081. sigma = 0.002 x 0.260081 x 1.041206
+    /// = 5.41597e-4.
+    #[test]
+    fn the_cell_density_matches_a_column_worked_by_hand() {
+        let inputs = CarveInputs::constant(128, [0, 0, 0, 0], [128, 128], 102);
+        let (u, rg) = (plain_uniform(), plain_maps());
+        let far = Vec2::splat(1.0e6);
+        let sigma = inputs.cell_sigma(&rg, &u, Vec3::new(0.0, 15_000.0, 0.0), far);
+        assert!((sigma - 5.41597e-4).abs() < 5.41597e-7, "{sigma}");
+        // Steps 3 to 5 are the tests' older mirror (`cell_extinction_share`) times `core_mod`.
+        let e = crate::cloud_archetypes::EdgeLab::OFF;
+        let share = crate::cloud_archetypes::cell_extinction_share(0.673203, 1.0, 0.4, 0.8, [0.3; 4], 0.0, 128.0 / 255.0, 0.45, 4.0, 1.6, 0.0, &e, 1.0, [0.0; 3], [0.0; 3]);
+        assert!((sigma - 0.002 * share * 1.041206).abs() < 1e-6, "{sigma} against {share}");
+        // A shape noise of 1 carves the column away (raw1 = -0.634); outside the slab, nothing.
+        let carved = CarveInputs::constant(128, [0, 0, 0, 0], [128, 128], 255);
+        assert_eq!(carved.cell_sigma(&rg, &u, Vec3::new(0.0, 15_000.0, 0.0), far), 0.0);
+        assert_eq!(inputs.cell_sigma(&rg, &u, Vec3::new(0.0, 9_000.0, 0.0), far), 0.0);
+        assert_eq!(inputs.cell_sigma(&rg, &u, Vec3::new(0.0, 31_000.0, 0.0), far), 0.0);
+        // Under its top only: h_local 1 at 10,106.7 units up.
+        assert_eq!(inputs.cell_sigma(&rg, &u, Vec3::new(0.0, 20_200.0, 0.0), far), 0.0);
+        // A deck alone: no cells.
+        let deck = CloudArchetypeUniform { weights: Vec4::new(0.0, 0.0, 1.0, 0.0), ..u };
+        assert_eq!(inputs.cell_sigma(&rg, &deck, Vec3::new(0.0, 15_000.0, 0.0), far), 0.0);
+    }
+
+    /// The column: 8 samples 2,500 units apart; the four under the top (1,250 to 8,750 units up)
+    /// each the hand-worked 5.41597e-4 (the lip and the base's ramp passed, the LUT and the maps
+    /// flat), so straight up the depth is 4 x 5.41597e-4 x 2,500 = 5.41597; a light at 30 degrees
+    /// over a flat field crosses twice the path, so twice the depth.
+    #[test]
+    fn a_column_integrates_along_the_light() {
+        let inputs = CarveInputs::constant(128, [0, 0, 0, 0], [128, 128], 102);
+        let (u, rg) = (plain_uniform(), plain_maps());
+        let geom = ColumnGeom { cam_xz: Vec2::splat(1.0e6), plane_y: 10_000.0, light: Vec3::Y, steps: 8 };
+        let up = inputs.column(&rg, &u, Vec2::ZERO, &geom);
+        assert!((up - 5.41597).abs() < 5e-3, "{up}");
+        let slant = ColumnGeom { light: Vec3::new(0.0, 0.5, -(0.75f32).sqrt()), ..geom };
+        let tilted = inputs.column(&rg, &u, Vec2::ZERO, &slant);
+        assert!((tilted - 2.0 * up).abs() < 1e-2, "{tilted} against {up}");
+        // The samples: 8 at a high sun, up to 16 at a low one, at most 4,096 units apart.
+        assert_eq!(steps_for(26_000.0, 1.0), MIN_STEPS);
+        assert_eq!(steps_for(26_000.0, 0.5), 11);
+        assert_eq!(steps_for(26_000.0, 0.2), MAX_STEPS);
+        assert_eq!(steps_for(26_000.0, 0.0), MAX_STEPS);
+    }
+
+    /// The march's lines the mirror follows, read from its source: a change there must come here.
+    #[test]
+    fn the_mirror_follows_the_marchs_lines() {
+        let march = include_str!("cloud_archetype_march.wesl");
+        for line in [
+            "const ARCH_INV_SHAPE: f32 = 1.0 / 32768.0;",
+            "let lean = vec2<f32>(1.0, 0.55) * (4200.0 * h_norm);",
+            "let bulge = textureSampleLevel(vc_curl_map, vc_repeat_sampler, (pos.xz * 0.6 + pos.y * vec2<f32>(0.9, -0.7) + vc_arch.wind.xy) * (1.0 / 49152.0), 2.0 + map_mip).rg * 2.0 - 1.0;",
+            "let map_xz = pos.xz + lean + bulge * (3200.0 * vc_arch.lab1.w * smoothstep(0.0, 0.25, h_norm));",
+            "let p_b = clamp(0.5 + (pv.x - 0.5) * vc_arch.shape.x, 0.0, 1.0);",
+            "let d_hi = (p_b - thr) * inv_w + 0.35 * clamp(vc_arch.lab17.x, 0.0, 1.0) + 0.55 * clamp(vc_arch.lab17.y, 0.0, 1.0) + 1e-3;",
+            "let top = clamp(mix(vc_arch.shape2.x, vc_arch.shape2.y, vig) * mix(0.84, 1.18, regime) * form.y, 0.06, 1.0);",
+            "let row = clamp(mix(vc_arch.shape2.z, vc_arch.shape2.w, vig) + (regime - 0.5) * 0.44, 0.0, 1.0);",
+            "let lut = textureSampleLevel(vc_height_lut, vc_clamp_sampler, vec2<f32>(h_local, (4.5 + row * 3.0) / 8.0), 0.0);",
+            "let d_prof = min(d_cap - (1.0 - thr) * inv_w * max(lut.r, 0.55 * lip * lip) - close_k * lut.r, 1.0);",
+            "let z_soft = max(0.35 + 1.4 * lut.g, 1.0);",
+            "let adv = vec3<f32>(vc_arch.wind.x + lean.x, -vc_arch.sun_color.w * 18.0, vc_arch.wind.y + lean.y);",
+            "shape_pos += vec3<f32>(bulge.x, 0.0, bulge.y) * (vc_arch.lab10.w * edge.warp);",
+            "let mix_k = clamp(edge.mix_share, 0.0, 1.0) * smoothstep(0.25, 0.75, regime);",
+            "let carve_k = max(1.0 + vc_arch.lab10.z * mix(2.0 * regime - 1.0, edge.carve, vc_arch.lab14.y), 0.2);",
+            "let c_s = vc_arch.carve.x * carve_k * n_s;",
+            "let raw1 = (d_prof - c_s) / max(z_soft - c_s, ARCH_RAMP_FLOOR);",
+            "let f_bil = clamp(0.5 + 0.8 * s1 - 1.2 * wisp, 0.0, 1.0);",
+            "var n_d = mix(vc_arch.carve.y, vc_arch.carve.z, f_bil);",
+            "let c_d = mix(0.60, 0.80, wisp) * n_d * (ARCH_DETAIL_GAIN * vc_arch.lab1.x);",
+            "s2raw = (s2raw - c_d) / max(1.0 - vc_arch.lab5.z * c_d, 0.25);",
+            "let s3 = clamp((s2raw + vapour * z_c) / (z_c * (1.0 + vapour)), 0.0, 1.0);",
+            "let core_mod = mix(1.0, clamp(1.50 - 0.56 * n_s - 0.54 * n_d_billow, 0.34, 1.42), core_w);",
+            "let base_ramp = mix(420.0, 2200.0, n_s);",
+            "* smoothstep(0.0, edge.toe, s3) * smoothstep(0.0, base_ramp, above_c) * edge.dens * arch_thin_keep(d_cap);",
+            "let cell_base_blend = mix(1.0, smoothstep(0.0, 2200.0, above_mix), smoothstep(0.20, 0.55, w_deck));",
+            "let part_cells = (1.0 - w_deck) * cells.x * cell_base_blend;",
+        ] {
+            assert!(march.contains(line), "the march no longer has: {line}");
+        }
+        // The far taps take the detail at its means: the lookup only when `detailed`.
+        assert!(march.contains("if detailed && detail_mip < 4.5 {"));
+        assert!(include_str!("cloud_shadow_field.wesl").contains("let ly = max(ldir.y, 0.10);"), "LY_MIN is the shadow field's");
+    }
+
+    /// The gain keeps the mean: a field of columns whose mean transmittance is reached in the
+    /// gain's range comes out at it; one with nothing to darken (or too much) is held at an end.
+    #[test]
+    fn the_gain_keeps_the_envelopes_mean() {
+        let env = GroundEnvelope { bytes: Vec::new(), deck_opt: Vec::new(), tau: 3.55, inv_ref: 1.0 };
+        let samples: Vec<[f32; 2]> = (0..400).map(|i| [0.0, if i % 4 == 0 { 10.0 + i as f32 * 0.05 } else { 0.0 }]).collect();
+        let (g, held) = solve_gain(&env, &samples, 0.83);
+        let mean = samples.iter().map(|s| carved_t(&env, s[0], s[1], g)).sum::<f32>() / samples.len() as f32;
+        assert!(!held && (mean - 0.83).abs() < 1e-3, "{g} {mean}");
+        // A quarter of the columns cannot take a mean under 0.75 plus their clamp's floor.
+        let floor = 0.75 + 0.25 * (-3.55f32 * 1.25).exp();
+        assert_eq!(solve_gain(&env, &samples, floor - 0.01), (GAIN_MAX, true));
+        assert_eq!(solve_gain(&env, &samples, 1.0), (0.0, true));
+        // The deck's own part counts: a deck already as dark as the target leaves the gain at 0.
+        let decked: Vec<[f32; 2]> = samples.iter().map(|s| [0.5, s[1]]).collect();
+        assert_eq!(solve_gain(&env, &decked, (-3.55f32 * 0.5).exp() + 1e-4), (0.0, true));
+    }
+
+    /// The region: recentred only off by more than RECENTRE texels (wrapping round the map).
+    #[test]
+    fn the_region_recentres_with_hysteresis() {
+        assert_eq!(region_centre([100, 100], None), ([100, 100], true));
+        assert_eq!(region_centre([164, 36], Some([100, 100])), ([100, 100], false));
+        assert_eq!(region_centre([165, 100], Some([100, 100])), ([165, 100], true));
+        assert_eq!(region_centre([1020, 3], Some([10, 1000])), ([10, 1000], false), "across the map's wrap");
+        let u = plain_uniform();
+        // Texel centres: (512.5 / 1024) and (-255.5 / 1024) of the 280,000-unit repeat.
+        let (uv, t) = camera_texel(Vec2::new(140_136.72, -69_863.28), &u);
+        assert!((uv[0] - 512.5 / 1024.0).abs() < 1e-6 && (uv[1] + 255.5 / 1024.0).abs() < 1e-6, "{uv:?}");
+        assert_eq!(t, [512, 768]);
+    }
+
+    /// The schedule: the first at once, one in flight at a time, every CARVE_SECS, a new envelope or
+    /// a moved region after CARVE_FOLLOW_SECS; a reset forgets everything.
+    #[test]
+    fn the_carved_schedule_follows_its_cadence() {
+        let mut s = CarveSchedule::default();
+        assert!(s.due(1, 0.0, false), "the first: at once");
+        s.started(1, 0.0, [0, 0]);
+        assert!(!s.due(2, 5.0, true), "one in flight");
+        s.landed(true);
+        assert!(s.ready);
+        assert!(!s.due(1, 1.9, false) && s.due(1, 2.0, false));
+        assert!(!s.due(2, 0.9, false) && s.due(2, 1.0, false), "a new envelope");
+        assert!(s.due(1, 1.0, true), "a moved region");
+        s.started(2, 3.0, [0, 0]);
+        s.landed(false);
+        assert!(!s.ready, "nothing carved: not ready");
+        assert!(s.due(2, 4.0, false), "not ready: followed after a second");
+        s.reset();
+        assert_eq!(s, CarveSchedule::default());
+        assert!(s.due(9, 4.1, false));
+    }
+
+    #[test]
+    fn the_aids_parse() {
+        assert_eq!(parse_ground_mode(None), GroundMode::Carved);
+        assert_eq!(parse_ground_mode(Some(" Envelope ")), GroundMode::Envelope);
+        assert_eq!(parse_ground_mode(Some("carved")), GroundMode::Carved);
+        assert_eq!(parse_ground_strength(Some("0.8")), Some(0.8));
+        assert_eq!(parse_ground_strength(Some("3")), Some(1.0));
+        assert_eq!(parse_ground_strength(Some("nan")), None);
+        assert_eq!(parse_ground_strength(None), None);
+        let mut s = GroundComposeStats::default();
+        assert_eq!(summary_line(&s), None);
+        assert!(s.carved.add(120.0) && !s.carved.add(80.0));
+        assert_eq!((s.carved.count, s.carved.mean_ms(), s.carved.worst_ms), (2, 100.0, 120.0));
+        assert!(summary_line(&s).is_some_and(|l| l.contains("carved 2 composed, mean 100.0 ms, worst 120.0 ms")));
+    }
+
+    /// The baked maps and noise at a fair amount of 0.25 with the shipped look: the region's mean
+    /// transmittance is the envelope's (within 0.01), its pattern harder (a larger spread of values
+    /// over the same texels), and outside the region the map is the envelope's.
+    #[test]
+    fn the_carved_map_keeps_the_envelopes_mean_with_harder_patches() {
+        use crate::cloud_archetypes as ca;
+        let baked = ca::bake_all();
+        let maps = CloudArchetypeCpuMaps::from_baked(&baked).with_carve(CarveInputs::new(&baked, crate::cloud_noise::production_volumes().shape.clone()));
+        let weights = [1.0, 0.0, 0.0, 0.0];
+        let amount = 0.25;
+        let lab = ca::CloudLab::shipped();
+        let e = lab.edges;
+        let [l9, l10, l11, l12] = e.uniform();
+        let shape = ca::shape_params(weights, amount);
+        let l15 = ca::day_deal_terms(0.0, e.dayvar);
+        let u = CloudArchetypeUniform {
+            weights: Vec4::from_array(weights),
+            map_xform: Vec4::new(0.0, 0.0, 1.0 / ARCHETYPE_WORLD_SPAN, amount),
+            domain: Vec4::new(24_000.0, ca::slab_height(1.0), 4.2e6, 620_000.0),
+            light_dir: Vec4::new(0.3, 0.9, 0.2, 1.0),
+            ground_bounce: Vec4::new(0.0, 0.0, 0.0, 0.0019),
+            wind: Vec4::new(1_000.0, 2_000.0, lab.detmip, lab.sunset),
+            shape: Vec4::new(1.0, shape.t, shape.window, lab.bodywarp),
+            shape2: Vec4::new(shape.top[0], shape.top[1], shape.row[0], shape.row[1]),
+            carve: Vec4::new(shape.carve, 0.3, 0.3, shape.stops),
+            lab0: Vec4::from_array(lab.lab0),
+            lab1: Vec4::from_array(lab.lab1),
+            lab5: Vec4::from_array(lab.lab5),
+            lab7: Vec4::from_array(lab.lab7),
+            lab8: Vec4::from_array(lab.lab8),
+            lab9: l9,
+            lab10: l10,
+            lab11: l11,
+            lab12: l12,
+            lab14: e.uniform_cloud(lab.dens),
+            lab15: l15,
+            lab16: e.uniform_thin(),
+            lab17: e.uniform_form(),
+            lab19: e.uniform_height(),
+            ..Default::default()
+        };
+        let envelope = std::sync::Arc::new(maps.compose_ground_envelope(weights, amount, &ca::ground_lab(0.0)));
+        let light = Vec3::new(0.3, 0.9, 0.2).normalize();
+        let cam = Vec2::new(10_000.0, -20_000.0);
+        let (cam_uv, at) = camera_texel(cam, &u);
+        let region = 192;
+        let job = CarveJob {
+            envelope: envelope.clone(),
+            maps: maps.clone(),
+            uniform: u,
+            cam_uv,
+            centre: at,
+            geom: ColumnGeom { cam_xz: cam, plane_y: 24_000.0, light, steps: steps_for(u.domain.y, light.y) },
+            region,
+            workers: 2,
+        };
+        let map = compose_carved(&job);
+        assert!(!map.empty, "fair cumulus at 0.25: something to carve");
+        let terms = format!("gain {} held {} means {} against {}", map.gain, map.held, map.mean_carved, map.mean_envelope);
+        assert!(map.held || (map.mean_carved - map.mean_envelope).abs() < 0.01, "{terms}");
+        // The region's texels (inside the band) against the envelope's at the same places.
+        let side = CARVE_SIDE as i64;
+        let inner = (region as i64) / 2 - BAND as i64;
+        let (mut carved, mut plain) = (Vec::new(), Vec::new());
+        for oy in -inner..inner {
+            for ox in -inner..inner {
+                let (tx, ty) = ((at[0] + ox).rem_euclid(side), (at[1] + oy).rem_euclid(side));
+                carved.push(f32::from(map.bytes[(ty * side + tx) as usize]) / 255.0);
+                let uv = Vec2::new((tx as f32 + 0.5) / side as f32, (ty as f32 + 0.5) / side as f32);
+                plain.push(envelope_at(&envelope, uv));
+            }
+        }
+        let spread = |v: &[f32]| {
+            let m = v.iter().sum::<f32>() / v.len() as f32;
+            v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / v.len() as f32
+        };
+        assert!(spread(&carved) > spread(&plain), "harder patches: {} against {}", spread(&carved), spread(&plain));
+        // Outside the region: the envelope, upsampled.
+        let (tx, ty) = ((at[0] + side / 2).rem_euclid(side), (at[1] + side / 2).rem_euclid(side));
+        let uv = Vec2::new((tx as f32 + 0.5) / side as f32, (ty as f32 + 0.5) / side as f32);
+        assert_eq!(map.bytes[(ty * side + tx) as usize], (envelope_at(&envelope, uv) * 255.0 + 0.5) as u8);
+    }
+}

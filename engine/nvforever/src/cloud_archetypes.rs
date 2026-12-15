@@ -393,7 +393,7 @@ fn dither_byte(x: f32, px: usize, py: usize, salt: u32) -> u8 {
 }
 
 /// Fill `buf` row by row (`row_len` items a row) on up to `workers` threads: `fill(y, row)`.
-fn par_rows<T: Send>(buf: &mut [T], row_len: usize, workers: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
+pub(crate) fn par_rows<T: Send>(buf: &mut [T], row_len: usize, workers: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
     let rows = buf.len() / row_len;
     let rows_per_chunk = rows.div_ceil(workers.max(1)).max(1);
     let fill = &fill;
@@ -2365,7 +2365,7 @@ pub fn shape_params(weights: [f32; 4], amount: f32) -> ShapeParams {
 }
 
 #[derive(Resource, Default, Clone)]
-struct MainCloudArchetype {
+pub(crate) struct MainCloudArchetype {
     active: bool,
     uniform: CloudArchetypeUniform,
     archetype_array: Option<Handle<Image>>,
@@ -2373,6 +2373,15 @@ struct MainCloudArchetype {
     curl_map: Option<Handle<Image>>,
     shape: Option<Handle<Image>>,
     detail: Option<Handle<Image>>,
+}
+
+impl MainCloudArchetype {
+    /// The march's uniform as last set (`PostUpdate`, so the frame before to a system in
+    /// `Update`), while the archetype path draws; the carved ground map reads its terms from it
+    /// (cloud_ground_carve.rs), so the two cannot differ.
+    pub(crate) fn drawn_uniform(&self) -> Option<CloudArchetypeUniform> {
+        self.active.then_some(self.uniform)
+    }
 }
 
 #[derive(Resource, Default)]
@@ -2615,6 +2624,9 @@ pub struct CloudArchetypeCpuMaps {
     /// Per layer, `[R, G]` a texel: P and V for the fair and broken layers, coverage and top
     /// height for the overcast and storm layers.
     pub rg: std::sync::Arc<Vec<Vec<[u8; 2]>>>,
+    /// What the carved ground map reads besides (cloud_ground_carve.rs): the shape volume, the
+    /// regime, the height LUT and the curl map's level; `None` until given ([`Self::with_carve`]).
+    pub carve: Option<std::sync::Arc<crate::cloud_ground_carve::CarveInputs>>,
 }
 
 impl CloudArchetypeCpuMaps {
@@ -2635,7 +2647,13 @@ impl CloudArchetypeCpuMaps {
             let mip0 = &baked.archetype_array_bytes[base..base + side * side * 4];
             layers.push(mip0.as_chunks::<4>().0.iter().map(|px| [px[0], px[1]]).collect());
         }
-        Self { rg: std::sync::Arc::new(layers) }
+        Self { rg: std::sync::Arc::new(layers), carve: None }
+    }
+
+    /// These maps with the carved ground map's inputs.
+    pub fn with_carve(mut self, carve: crate::cloud_ground_carve::CarveInputs) -> Self {
+        self.carve = Some(std::sync::Arc::new(carve));
+        self
     }
 
     /// Compose a `512×512` `R8Unorm` ground transmittance map (`255` = clear sun, `0` = opaque)
@@ -2651,7 +2669,15 @@ impl CloudArchetypeCpuMaps {
     /// [`Self::compose_shadow_map`] with the cloud lab's terms that change a cloud's whole column
     /// ([`GroundLab`]: the per-cloud density, the thin fade), so the ground shadows thin where the
     /// clouds do. With them off ([`GroundLab::default`]) the map is the one without the lab.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn compose_shadow_map_lab(&self, weights: [f32; 4], mean_cover: f32, lab: &GroundLab) -> Vec<u8> {
+        self.compose_ground_envelope(weights, mean_cover, lab).bytes
+    }
+
+    /// [`Self::compose_shadow_map_lab`] with the parts the carved ground map takes from it
+    /// ([`GroundEnvelope`]): the deck's optical depth per texel, `tau` and the overcast lift. The
+    /// bytes are the map's, unchanged.
+    pub fn compose_ground_envelope(&self, weights: [f32; 4], mean_cover: f32, lab: &GroundLab) -> GroundEnvelope {
         let n = (ARCHETYPE_SIZE * ARCHETYPE_SIZE) as usize;
         let cover_gain = (0.86 + 0.36 * mean_cover.clamp(0.0, 1.0)).clamp(0.86, 1.24);
         let overcast = (weights[2] + 0.85 * weights[3]).clamp(0.0, 1.0);
@@ -2660,6 +2686,8 @@ impl CloudArchetypeCpuMaps {
         let cells_w: f32 = weights[..2].iter().filter(|w| **w > 1e-4).sum();
         let deck_w = ground_deck_weights(weights);
         let mut raw = vec![1.0f32; n];
+        // The deck's optical depth per texel, kept only when a deck layer is in play.
+        let mut deck_opt = if deck_w.iter().any(|w| *w > 0.0) { vec![0.0f32; n] } else { Vec::new() };
         let mut hist = [0u32; 256];
         for (i, slot) in raw.iter_mut().enumerate() {
             let mut opt = 0.0f32;
@@ -2750,6 +2778,8 @@ impl CloudArchetypeCpuMaps {
                     opt += cell_opt;
                 }
             }
+            // What the cells gave: the rest of `opt` is the deck's (the carved map keeps it).
+            let cells_opt = opt;
             // LAB relief and lidcap: the deck's cover and top factors here (1 and 1 without).
             let deck_k = if lab.deck_on() && weights[2] + weights[3] > 1e-4 {
                 let side = ARCHETYPE_SIZE as usize;
@@ -2779,6 +2809,9 @@ impl CloudArchetypeCpuMaps {
                     opt += w * (((thickness * 255.0 + 0.5) as u8) as f32 * (1.0 / 255.0)) * cover_gain;
                 }
             }
+            if !deck_opt.is_empty() {
+                deck_opt[i] = opt - cells_opt;
+            }
             let t = (-tau * opt.clamp(0.0, 1.25)).exp().clamp(0.0, 1.0);
             *slot = t;
             hist[((t * 255.0 + 0.5) as usize).min(255)] += 1;
@@ -2804,8 +2837,21 @@ impl CloudArchetypeCpuMaps {
             let t = (raw[i] * inv_ref).clamp(0.0, 1.0);
             out[i] = (t * 255.0 + 0.5) as u8;
         }
-        out
+        GroundEnvelope { bytes: out, deck_opt, tau, inv_ref }
     }
+}
+
+/// The ground map of the 2D maps alone ([`CloudArchetypeCpuMaps::compose_ground_envelope`]) with
+/// the parts the carved map (cloud_ground_carve.rs) builds on: the deck's optical depth per texel
+/// (empty with no deck layer in play: zero everywhere), `tau` and the overcast lift `inv_ref`, so
+/// a texel's transmittance is `clamp(exp(-tau clamp(opt, 0, 1.25)) inv_ref, 0, 1)`.
+#[derive(Clone, Debug, Default)]
+pub struct GroundEnvelope {
+    /// The map ([`ARCHETYPE_SIZE`] a side, R8: 255 clear sun).
+    pub bytes: Vec<u8>,
+    pub deck_opt: Vec<f32>,
+    pub tau: f32,
+    pub inv_ref: f32,
 }
 
 /// Bakes started in a run at most: a bake whose thread did not start or failed is started again
@@ -2848,6 +2894,8 @@ fn ensure_cloud_archetypes(
             detail_means: v.detail_means(),
             workers: v.workers,
             millis: v.millis,
+            // Last: the CPU copy the carved ground map reads (moved, after every read of `v`).
+            shape_cpu: v.shape,
         }
     });
     match task {
@@ -2867,6 +2915,8 @@ struct BakedCloudBundle {
     detail_means: [f32; 2],
     workers: usize,
     millis: f32,
+    /// The shape volume's CPU copy (cloud_ground_carve.rs reads it).
+    shape_cpu: crate::cloud_noise::NoiseVolume,
 }
 
 /// The running bake of the archetype maps and 3D noise volumes (removed once adopted).
@@ -2891,7 +2941,7 @@ fn adopt_cloud_volumes(
         warn!("cloud archetypes: the bake thread failed; no archetype clouds until a bake finishes (started again up to {BAKE_ATTEMPTS} times a run)");
         return;
     };
-    let cpu_maps = CloudArchetypeCpuMaps::from_baked(&done.maps);
+    let cpu_maps = CloudArchetypeCpuMaps::from_baked(&done.maps).with_carve(crate::cloud_ground_carve::CarveInputs::new(&done.maps, done.shape_cpu));
     let mut assets = build_gpu_images(&mut images, &done.maps);
     info!(
         "cloud archetypes: baked {}x{}x{} weather maps ({} mips), {}x{} height LUT, {}x{} curl map in {:.1} ms; shape ({}x{}x{} R8) and detail ({}x{}x{} RGBA8) in {:.0} ms on {} threads (means shape {:.3}, wisp {:.3}, billow {:.3})",
@@ -7294,7 +7344,7 @@ mod tests {
         assert_eq!(ground_deck_weights([0.0, 0.0, 0.006, 0.994]), [0.006, 0.994]);
         // The ground map's deck loop takes those weights, not the raw ones.
         let rs = clean(include_str!("cloud_archetypes.rs"));
-        let body = &rs[rs.find("pub fn compose_shadow_map_lab(").expect("compose_shadow_map_lab")..];
+        let body = &rs[rs.find("pub fn compose_ground_envelope(").expect("compose_ground_envelope")..];
         let body = &body[..body.find("\n    }\n").expect("its end")];
         assert!(body.contains("let deck_w = ground_deck_weights(weights);"), "the ground map's deck weights");
         assert!(body.contains("for (k, &w) in deck_w.iter().enumerate().map(|(j, w)| (j + 2, w)) {"), "its deck loop");
