@@ -322,8 +322,8 @@ pub fn sky_heat(sky: &SkyState) -> Heat {
     let sun = sun_heat(sky.sun_elevation(), sky.sun_elevation_at(sky.hour - SUN_LAG_HOURS));
     let at = |w: &Weather| weather_heat(&traits(w, &sky.climate, sky.hour, sky.fog_override));
     let cur = at(&sky.weather);
-    let weather = match &sky.prev {
-        Some(p) => blend(at(p), cur, sky.fade),
+    let weather = match &sky.look.prev {
+        Some(p) => blend(at(p), cur, sky.look.fade),
         None => cur,
     };
     Heat { strength: unit(sun * weather), sun, weather, indoors: false }
@@ -789,7 +789,7 @@ mod tests {
         let mut sky = SkyState::default();
         sky.climate = climate();
         sky.weather = record([255, 227, 170]);
-        sky.fade = 1.0;
+        sky.look.fade = 1.0;
         sky.hour = 13.0;
         let day = sky_heat(&sky);
         assert!(day.strength > 0.99 && day.weather == 1.0 && !day.indoors, "{day:?}");
@@ -797,12 +797,12 @@ mod tests {
         assert_eq!(sky_heat(&sky).strength, 0.0, "night");
         sky.hour = 13.0;
         // Mid-transition into a rainy weather: half.
-        sky.prev = Some(sky.weather.clone());
+        sky.look.prev = Some(sky.weather.clone());
         sky.weather = Weather { rainy: true, ..sky.weather.clone() };
-        sky.fade = 0.5;
+        sky.look.fade = 0.5;
         assert!((sky_heat(&sky).strength - day.strength * 0.5).abs() < 1e-4);
-        sky.prev = None;
-        sky.fade = 1.0;
+        sky.look.prev = None;
+        sky.look.fade = 1.0;
         assert_eq!(sky_heat(&sky).strength, 0.0, "rain");
         sky.weather.rainy = false;
         sky.interior = Some(fnv_world::lighting::CellLighting::default());
