@@ -37,7 +37,9 @@ as the shadow field holds it, its bearing kept (receivers fade the cloud shadow 
 0.10 anyway: sun_visibility.rs `CLOUD_FADE_TO`; none is composed at or under 0.02,
 `CLOUD_FADE_FROM`, where they show none). `arch_above` along the line is a quadratic in `t`; the
 crossings are its rising root (cloud_ground_carve.rs `shell_crossing`), so with no bend `t =
-(floor + a - plane) / L.y` and the column is the flat one. Sampled along the light, not straight
+(floor + a - plane) / L.y` and the column is the first cut's flat one for `L.y` at or over 0.10;
+under it (between the fade's 0.02 and 0.10) the first cut's tilt was `L.xz / 0.10`, this a unit
+vector's on the same bearing (`column_dir`), a reach shorter by under 0.5 %. Sampled along the light, not straight
 up, so a tall or leaning heap casts where its body is, displaced down-sun by its height, as the
 march's light taps step a straight ray through the same shell. [round 3, the review of 15 Dec
 2026: the first cut put each sample at its height over the bent shell but moved it along the light
@@ -218,9 +220,17 @@ for the 1M-texel upsample.
   frame in `Update` is still the old weather's, place's or clock's; the first starts the frame
   after. [design, the review of 15 Dec 2026: the first cut dropped the task, so repeated snaps ran
   several at once, and started at once with the pre-snap uniform.]
-- A composition that panics (its row workers' among them) is caught on the compute pool: one
-  warning (`cloud shadows: a carved ground map composition failed; ...`) and the envelope alone for
-  the rest of the run.
+- A composition that panics (its row workers' among them) stops unwinding at a `catch_unwind` on
+  the compute pool: it does not come back on the main thread, the game goes on with the envelope
+  alone for the rest of the run, and the override logs one warning (`cloud shadows: a carved ground
+  map composition failed; ...`). It is not silent: the process's panic hook (crash.rs `set_hook`)
+  runs before the unwind is stopped, twice (for the row worker's panic, then for
+  `std::thread::scope`'s re-panic on the pool thread), and each time writes a crash report (or keeps
+  the one already written under the same name), logs `error!("panic on thread ...")` and prints
+  `thread ... panicked` to the console, which fails a smoke run; the session's report ends as
+  `panic` (reports/mod.rs `finish_earlier`: a crash report makes it one even when the game went on).
+  [design, later option, not done: a guard the hook honours around the composition, as
+  `nvf_assets::guard` does for a broken file, so a caught carve panic logs a warning only.]
 - Under a frozen scroll clock (`NVF_PLAY_DEBUG_CLOUD_PHASE`, the still scripts) the atmosphere
   snaps on every frame (`CloudAtmosphereState::step`), so in round 1, forgotten on every snap, no
   carved map ever landed (`carved 0 composed`). It is forgotten on a snap for a change only
@@ -242,7 +252,11 @@ for the 1M-texel upsample.
   nothing to carve waits the 2 s too. Not composed again when every input is the last
   composition's (the envelope, the region, the march's uniform and the column's geometry: a frozen
   scroll clock with the camera and the sun still), nor with the sun at or under the receivers'
-  fade (a sine of 0.02). The carved shape lags the march by at most 2 s plus a composition. Upload:
+  fade (a sine of 0.02), where the carved map is also forgotten, so the one composed at sunset
+  (with that hour's envelope in it) is not left published; the envelope until the first carve
+  after the sun is up again. A forget also takes a composition that has finished but was not
+  polled (the carve off, the march stopped) and discards it, so its buffers are not held. The
+  carved shape lags the march by at most 2 s plus a composition. Upload:
   1 MiB every 2 s (the envelope's 256 KiB as before).
 - Memory: 2.8 MiB of CPU copies (the shape volume, the regime, the LUT and the curl map's level),
   built and kept with the archetype maps' bake whenever it runs (Volumetric clouds or Cloud
@@ -293,6 +307,9 @@ for the 1M-texel upsample.
   `a_texel_takes_the_columns_own_transmittance`, `the_region_recentres_with_hysteresis`,
   `the_carved_schedule_follows_its_cadence`, `nothing_starts_on_the_frame_of_a_snap`,
   `a_composition_of_an_epoch_gone_by_is_discarded`, `nothing_is_composed_again_for_nothing`,
+  `the_column_samples_on_its_ray_under_a_bend` (a thin layer in one strip under a shell of radius
+  1e6: shaded where the ray meets the dropped layer, not where the first cut put it),
+  cloud_shadows.rs `the_carved_map_is_held_on_a_snaps_frame_in_source_order`,
   `the_aids_parse` (cloud_archetypes.rs: `a_frozen_clock_snaps_every_frame_but_only_a_change_counts`),
   and
   `the_carved_map_has_harder_patches_and_the_envelope_beyond` (the baked maps and noise, fair

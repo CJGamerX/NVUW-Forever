@@ -389,7 +389,10 @@ impl CarveInputs {
 }
 
 /// The direction a column is traced along: the light (unit, toward it), its elevation's sine held
-/// to at least [`LY_MIN`] with its bearing kept.
+/// to at least [`LY_MIN`] with its bearing kept. With no bend the column is the first cut's
+/// exactly for `L.y >= LY_MIN` only: under it (between the receivers' fade, 0.02, and 0.10) the
+/// first cut took `L.xz / 0.10` as the tilt, this a unit vector's `0.995 / 0.10` on the same
+/// bearing, a reach shorter by under 0.5 %.
 pub fn column_dir(light: Vec3) -> Vec3 {
     let l = light.normalize_or(Vec3::Y);
     if l.y >= LY_MIN {
@@ -1015,6 +1018,39 @@ mod tests {
         let low = column_dir(Vec3::new(0.0, 0.05, -1.0));
         assert!((low.y - LY_MIN).abs() < 1e-6 && low.x.abs() < 1e-6 && low.z < 0.0 && (low.length() - 1.0).abs() < 1e-5);
         assert_eq!(column_dir(Vec3::Y), Vec3::Y);
+    }
+
+    /// The column's samples lie on the ray under a real bend. A thin layer (tops at 0.30 of a
+    /// 4,000-unit slab: about 1,210 units over the shell's floor, its density mostly 500 to 1,200
+    /// up) in one strip of the map (texel columns 183 to 186: world x 100,078 to 102,266, less the
+    /// tops' lean of about 790 at 750 up), the camera at the origin, a shell of radius 1e6: the
+    /// floor there has dropped about 5,100 units, so the layer lies about 4,300 units under the
+    /// receivers' plane. The ray toward a sun to +x (0.75 along a unit up) meets it `0.75 x 4,300`
+    /// to -x of `q`: the shade falls about 3,260 units to +x of the strip (q about 103,700). The
+    /// first cut moved its samples by the height over the plane (750 up: 560 to +x), so it shaded
+    /// about 560 units to -x of the strip (q about 99,800) and left 103,700 lit. With no bend both
+    /// shade the second place.
+    #[test]
+    fn the_column_samples_on_its_ray_under_a_bend() {
+        let inputs = CarveInputs::constant(128, [0, 0, 0, 0], [128, 128], 102);
+        let bent = CloudArchetypeUniform { domain: Vec4::new(10_000.0, 4_000.0, 1.0e6, 620_000.0), shape2: Vec4::new(0.3, 0.3, 0.5, 0.5), ..plain_uniform() };
+        let side = ARCHETYPE_SIZE as usize;
+        let mut rg = plain_maps();
+        for layer in &mut rg {
+            for (j, px) in layer.iter_mut().enumerate() {
+                if !(183..=186).contains(&(j % side)) {
+                    *px = [0, 128];
+                }
+            }
+        }
+        let geom = ColumnGeom { cam_xz: Vec2::ZERO, plane_y: 10_000.0, light: Vec3::new(0.6, 0.8, 0.0), steps: 8 };
+        let on_ray = inputs.column(&rg, &bent, Vec2::new(103_700.0, 0.0), &geom);
+        let off_ray = inputs.column(&rg, &bent, Vec2::new(99_800.0, 0.0), &geom);
+        assert!(on_ray > 0.05, "the shade where the ray meets the dropped layer: {on_ray}");
+        assert_eq!(off_ray, 0.0, "none where the first cut put it");
+        let flat = CloudArchetypeUniform { domain: Vec4::new(10_000.0, 4_000.0, 1.0e12, 620_000.0), ..bent };
+        assert!(inputs.column(&rg, &flat, Vec2::new(99_800.0, 0.0), &geom) > 0.05, "no bend: under the strip, shifted by the height");
+        assert_eq!(inputs.column(&rg, &flat, Vec2::new(103_700.0, 0.0), &geom), 0.0);
     }
 
     /// The march's lines the mirror follows, read from its source: a change there must come here.
