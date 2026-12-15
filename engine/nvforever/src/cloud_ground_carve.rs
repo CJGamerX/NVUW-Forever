@@ -260,7 +260,10 @@ impl CarveInputs {
             cloud_form(l17, cloud_vars(cloud_uv, u.lab15, 3), tv)
         };
         let d_cap0 = (p_b - thr) * inv_w - form[0];
-        let d_cap = if l17.w > 0.0 && d_cap0 <= 0.0 && d_cap0 > -0.5 {
+        // Read only where `arch_frag_cap`'s ring is above 0 (about -0.5..-0.06): elsewhere it
+        // returns `d_cap` before its reads, and `frag_cap` the same.
+        let ring = smoothstep(-0.5, -0.32, d_cap0) * (1.0 - smoothstep(-0.16, -0.06, d_cap0));
+        let d_cap = if l17.w > 0.0 && d_cap0 <= 0.0 && d_cap0 > -0.5 && ring > 0.0 {
             let uv = map_xz * z + xy;
             let uv2 = Vec2::new(3.0 * uv.x + uv.y, 3.0 * uv.y - uv.x) + Vec2::new(0.373, 0.619);
             self.frag_p(rg, w, uv2).map_or(d_cap0, |pf| frag_cap(l17, d_cap0, pf))
