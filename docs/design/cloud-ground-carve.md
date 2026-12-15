@@ -393,6 +393,9 @@ branch at its head 7b67929397 (15 Dec 2026). What it asked of the carve, done:
   four), so the two jobs beside the game's own threads keep to it; on the main thread
   (`ENVELOPE_WORKERS`, 8) as #8203 has it. The bytes do not depend on the count
   (`the_ground_map_does_not_depend_on_its_worker_count`).
+- **The carve's gate reads the drawn uniform's weights** (cloud_shadows.rs
+  `override_archetype_cloud_shadows`), the ones `cell_sigma` reads, not the atmosphere's (a frame
+  ahead of them), so the carve is on exactly while the march it mirrors has cells to draw.
 - Not followed, as before #8203 too: the envelope takes not the march's deck scale between 0.95
   and 0.995 (`mix(w_deck, 1, smoothstep(0.95, 0.995, w_deck))`); its deck is the shaders'
   `arch_deck_gain` share (`ground_deck_weights`).

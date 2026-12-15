@@ -1207,11 +1207,12 @@ pub(crate) fn override_archetype_cloud_shadows(
     let plane_height = base_plane + total_lift;
     let uniform = main_arch.as_deref().and_then(|m| m.drawn_uniform());
     let cam_xz = cam.single().ok().map(|t| Vec2::new(t.translation().x, t.translation().z));
+    // Gated on the drawn uniform's weights, the ones `cell_sigma` reads, so the carve is on exactly
+    // while the march it mirrors has cells to draw (the atmosphere's are a frame ahead of them).
     let carve_on = crate::cloud_ground_carve::ground_mode() == crate::cloud_ground_carve::GroundMode::Carved
-        && weights[0] + weights[1] > crate::cloud_ground_carve::CELLS_CUT
+        && uniform.is_some_and(|u| u.weights.x + u.weights.y > crate::cloud_ground_carve::CELLS_CUT)
         && !cache.carved.failed
         && archetypes.carve.is_some()
-        && uniform.is_some()
         && cam_xz.is_some()
         && cache.envelope.is_some();
     let carved_handle = if carve_on { Some(carve_ground(&mut cache, &archetypes, uniform, cam_xz, plane_height, real.elapsed_secs_f64(), &mut images, stats.as_deref_mut())) } else {
