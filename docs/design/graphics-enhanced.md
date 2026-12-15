@@ -5235,7 +5235,11 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     (`Look::catch_up`, `LOOK_CATCH_UP_SECS`, `SkyState::catch_up_look`), not moved by the clock
     meanwhile, with no snap and not counted as a change at once, and from there is the game's to the bit
     [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079] (test
-    `the_row_off_eases_the_drawn_fade_to_the_games_in_a_second`); the volume shown or dropped, the player
+    `the_row_off_eases_the_drawn_fade_to_the_games_in_a_second`). A drawn fade already over (ended by
+    itself or at once) is left as it is, never eased back; a weather change or a skip of the clock within
+    that second ends the ease with the drawn fade taking the game's first, and the row back on ends it
+    where it stands (tests `the_row_off_eases_nothing_once_the_drawn_fade_is_over`,
+    `a_change_a_skip_or_the_row_on_ends_the_ease`); the volume shown or dropped, the player
     going indoors, the cover gone change nothing; a sky made again in a fade (a door, a climate
     change) carries both fades, the stretch, the TimeScale and the count of instant changes. A save
     holds the game's state alone; a load starts the drawn fade settled with the game's. A sky made again that
@@ -5250,9 +5254,11 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     at its first step, with the overrides of the same frame synced before the clock is read and before a
     script's weather is taken (main.rs `add_play_sky_chain`: a SetWeatherTransitionTimeOverride of the
     same script pass as a SetWeather or ForceWeather keeps main's rules for that fade, test
-    `a_scripts_override_and_weather_in_one_pass_keep_mains_rules_in_the_play_chain`; against main, rows
-    on or off, the order changes one thing: a half-minute step of the game's clock in the very frame of a
-    script pass that sets a transition time takes that time, where main took it from the next frame),
+    `a_scripts_override_and_weather_in_one_pass_keep_mains_rules_in_the_play_chain`; the clock's steps of
+    both fades still take the transition time synced before that frame, as main's order gave it
+    (`SkyState::follow_game_clock_with`, main.rs `sky_follows_game`), so a script pass that sets or clears
+    one times the fades from the next frame, as on main; test
+    `a_transition_time_times_the_clock_from_the_next_frame_as_main`),
     and again whenever it changes: `weather: the drawn fade takes 1.0000 game hours, 120.0 s at TimeScale
     30 (the weather's own 0.2500, lengthened by 90 real seconds while the archetype clouds are drawn)`,
     `weather: the drawn fade under way, 25 % done, now takes ...`; its end: `weather: the stretched drawn
@@ -5332,7 +5338,7 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
         (`SkyState::color`, `color_at`, `fog`, `fog_power`, `cinematic`, `sun_scale`, `light`'s glare,
         `physical_sky_clearness`), the flat cloud layers (`update_clouds`, `CloudLayer::texture`), the
         volumetric and archetype clouds, the cloud shadows and their cover, the cloud bias, the distant
-        lights' overcast, the emittance, the desert haze, the heat haze, the ground dust and mist, the night
+        lights' overcast, the desert haze, the heat haze, the ground dust and mist, the night
         sky, the physical aerial mist, the precipitation drawn and its sound, the lightning drawn and its
         thunder (`weather_fx`), the ripples (`rain_on_water`), the wind of the trees, the grass and every
         drawn thing (`tree::wind_vector`), the dust (`wind_dust::wind_byte`, `wind_velocity`), the weather
@@ -5343,28 +5349,39 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
         `all_color_bytes`, detection.rs), a script's lightning gated on IsRaining (weather_fx.rs), the
         tumbleweeds' wind (`tree::game_wind_vector`, tumble.rs), the Code Mods' weather snapshot
         (transition, outgoing weather, fog, wind: `SkyState::game_fog`, `wind_dust::game_wind_velocity`),
-        their visual API's wind (codemod_visual.rs), the weather quantum of codemod_anim.rs, and the
+        their visual API's wind (codemod_visual.rs), the weather quantum of codemod_anim.rs, the
         base the Code Mods' weather layers fold onto (`VanillaWeatherBase`: `SkyState::game_color`,
-        `game_fog`, the game's wind), so what a layer folds is what the snapshot gives back.
-      - With the rows off the two fades are the same to the bit, and the game's is main's, as it is with
-        the rows on (tests `the_look_stretches_the_game_does_not`,
-        `a_graphics_setting_changes_nothing_scripts_or_code_mods_see`).
+        `game_fog`, the game's wind), so what a layer folds is what the snapshot gives back, the
+        weather-driven lights' colours and their materials (emittance.rs `Source::Weather`: the stealth
+        light, GetActorLightAmount and GetLightAmountAtPoint read those lights, detection.rs), and the
+        grass fires' wind (grass_fire_fx.rs, which steers the spread and so what burns and who is hurt)
+        [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+      - With the rows off the two fades are the same to the bit, and the game's is main's. With the rows
+        on the game's is the one with them off, frame for frame; against main that differs in one way:
+        main moved the game's fade between the half-minute steps while the volume was drawn (the smooth
+        cadence), here only the drawn one moves so (tests `the_look_stretches_the_game_does_not`,
+        `a_graphics_setting_changes_nothing_scripts_or_code_mods_see`,
+        `a_transition_time_times_the_clock_from_the_next_frame_as_main`,
+        `a_weather_lights_colour_follows_the_games_fade`).
     - *Known limits of the two fades* [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079]:
       - Scripts may read a finished fade, IsRaining or IsSnowing up to 90 s before the picture shows it.
-      - The tumbleweeds and the Code Mods' wind follow the game's fade, the foliage, grass and dust the
-        drawn one: in a stretched fade they disagree for up to 90 s.
+      - The tumbleweeds', the grass fires' and the Code Mods' wind follow the game's fade, the foliage,
+        grass and dust the drawn one: in a stretched fade they disagree for up to 90 s.
       - The stealth light and GetCurrentSkyColor are the game's: detection's light can run up to 90 s
-        ahead of the light drawn.
+        ahead of the light drawn. So are the weather-driven lights (emittance.rs): such a light can
+        change up to 90 s ahead of the drawn sky.
       - A third weather in a stretched fade: each fade applies the rule (back to the outgoing weather
         turns it round, under one half keeps the outgoing weather, else fades from the shown one) to its
         own fraction, so the two may fade from different weathers, and the picture may jump as on main.
       - The row switched off while the two fade from different weathers (the case above): no single
         drawn fade leads to the game's without a jump, so the drawn fade is not eased; it goes on by
-        itself at the record's rate, as the row's turn did before, and the two meet when both are over
-        (test `the_row_off_with_different_outgoing_weathers_leaves_the_drawn_fade_on_its_own`). Open.
-      - A Code Mods layer that patches a colour, the fog or the wind with a weight under 1 or a blend over
-        the base blends with the game's fade, which in a stretched fade runs ahead of the drawn one; the
-        fields no layer patches follow the drawn fade.
+        itself at the record's rate, and the two meet when both are over (test
+        `the_row_off_with_different_outgoing_weathers_leaves_the_drawn_fade_on_its_own`) [design,
+        #5492: the pull request author's decision, 15 Dec 2026].
+      - The Code Mods' fold base is the game's fade: a layer that patches a colour, the fog or the wind
+        with a weight under 1 or a blend over the base blends with the game's fade, which in a stretched
+        fade runs ahead of the drawn one; the fields no layer patches follow the drawn fade [design,
+        #5492: the pull request author's decision, 15 Dec 2026].
     - *Exposed by the longer fade and not changed*: the incoming weather's Default and Wind sounds start
       (and the outgoing's stop) at the fade's start; precipitation and lightning switch on whole at their
       share and off at the fade-out byte. The ground dust and mist of the light in the air
@@ -5379,7 +5396,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
       (`SETTLING_TIME_LENGTHENED`; `SETTLING_TIME`'s 1 s otherwise, as before, would be a fifth of the
       share's time in a 105 s fade), so the volume does not go flat while that composition lands.
     - Smoke: `weather-fade-volumetric-clouds-stretched` (the drawn fade's logged length; a reading of
-      GetCurrentWeatherPercent 60 s in, 1.00, the record's fade over; the drawn fade's end logged later;
+      GetCurrentWeatherPercent 90 s after the SetWeather (at 130 s), 1.00, the record's fade over; the
+      drawn fade's end logged later;
       the row is not switched in play, which would need the pause menu and its stopped clock).
   - *Ground shadows* [design, #6078] (cloud_shadows.rs `override_archetype_cloud_shadows`): while the
     archetype march draws, the published cloud shadow is a 512x512 R8 map composed from the archetype
