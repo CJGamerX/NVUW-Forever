@@ -494,7 +494,7 @@ pub fn setup_root(mut commands: Commands) {
 
 /// [`stream`]'s actor resources and the frame's pace, as one parameter (a system takes at
 /// most 16).
-type StreamActors<'w> = (Option<Res<'w, crate::actors::ActorWorld>>, Option<Res<'w, nvf_play::sim::SimState>>, ResMut<'w, crate::readahead::ReadAhead>, Res<'w, crate::stream_pace::StreamPace>);
+type StreamActors<'w> = (Option<Res<'w, crate::actors::ActorWorld>>, Option<Res<'w, nvf_play::sim::SimState>>, ResMut<'w, crate::readahead::ReadAhead>, Res<'w, crate::stream_pace::StreamPace>, Option<Res<'w, nvf_play::seamless::SeamlessSettings>>);
 
 #[allow(clippy::too_many_arguments)]
 pub fn stream(
@@ -510,7 +510,7 @@ pub fn stream(
     mut grass: crate::grass::GrassCtx,
     mut emittance: ResMut<crate::emittance::EmittanceState>,
     time: Res<Time>,
-    (actor_world, sim, mut ahead, pace): StreamActors,
+    (actor_world, sim, mut ahead, pace, seamless): StreamActors,
     mut actor_parts: ResMut<ActorParts>,
     loading: Option<Res<nvf_play::loading::Loading>>,
     children: Query<&Children>,
@@ -531,6 +531,7 @@ pub fn stream(
     let pool_travel = loading.as_deref().is_some_and(|l| travel_pool_cells(stream_pool_wait(), l.travelling()));
     let behind_screen = loading.is_some_and(|l| l.unseen_frames());
     let mut actors = actor_world.as_deref().map(|w| (w, &mut *actor_parts, sim.as_deref().map(|s| &s.world), &mut *ahead));
+    let ajar_doors = crate::doors::ajar_drawn(seamless.as_deref());
     // Before the start square is in, and behind a loading screen, the budgets are whole.
     let paced = streamer.settled && !behind_screen;
     despawn_dying_up_to(&mut commands, &mut streamer.dying, &children, if paced { pace.count(DESPAWN_PER_FRAME) } else { DESPAWN_PER_FRAME });
@@ -556,7 +557,7 @@ pub fn stream(
             };
             let (entity, origin) = (spawn.entity, spawn.origin);
             spawn_until(&spawn.refs, &mut spawn.next, Some(deadline), |r| {
-                spawn_ref(&mut commands, &world, entity, origin, r, &mut models, &mut water, &mut trees, &mut emittance, &mut actors, s);
+                spawn_ref(&mut commands, &world, entity, origin, r, &mut models, &mut water, &mut trees, &mut emittance, &mut actors, s, ajar_doors);
             });
             spawn.ms += frame_start.elapsed().as_secs_f64() * 1000.0;
             if spawn.next == spawn.refs.len() {
@@ -578,7 +579,7 @@ pub fn stream(
     let deadline = frame_start + if paced { pace.time(SPAWN_BUDGET) } else { LOADING_SCREEN_FRAME };
     let frame = CellFrame { start: frame_start, deadline, budgeted: paced, behind_screen, pool_start, pool_travel };
     let radius = streamer.radius;
-    stream_cells(&mut commands, &world, &mut streamer, root, (centre, radius), frame, &time, &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors);
+    stream_cells(&mut commands, &world, &mut streamer, root, (centre, radius), frame, &time, &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, ajar_doors);
     if paced {
         pace.spent(frame_start.elapsed());
     }
@@ -623,6 +624,7 @@ fn stream_cells(
     grass: &mut crate::grass::GrassCtx,
     emittance: &mut crate::emittance::EmittanceState,
     actors: &mut Option<ActorDraw<'_, '_>>,
+    ajar_doors: bool,
 ) {
     let CellFrame { start: frame_start, deadline, budgeted, behind_screen, pool_start, pool_travel } = frame;
     streamer.centre = Some(centre);
@@ -708,7 +710,7 @@ fn stream_cells(
             let _span = info_span!("world::cell_refs").entered();
             let (e, origin) = (sp.entity, sp.origin);
             spawn_until(&sp.refs, &mut sp.next, sliced.then_some(deadline), |r| {
-                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s)
+                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s, ajar_doors)
             });
         }
         // All in but its grass, still on a read thread: the cell waits for it.
@@ -769,7 +771,7 @@ fn stream_cells(
         if started {
             let _span = info_span!("world::cell_refs").entered();
             spawn_until(&sp.refs, &mut sp.next, sliced.then_some(deadline), |r| {
-                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s)
+                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s, ajar_doors)
             });
         }
         let done = started && sp.next >= sp.refs.len() && sp.grown(commands, grass, models);
@@ -821,7 +823,7 @@ pub fn stream_staged(
     mut grass: crate::grass::GrassCtx,
     mut emittance: ResMut<crate::emittance::EmittanceState>,
     time: Res<Time<Real>>,
-    (actor_world, sim, mut ahead, pace): StreamActors,
+    (actor_world, sim, mut ahead, pace, seamless): StreamActors,
     mut actor_parts: ResMut<ActorParts>,
     loading: Option<Res<nvf_play::loading::Loading>>,
     children: Query<&Children>,
@@ -837,12 +839,13 @@ pub fn stream_staged(
     let deadline = frame_start + if holding { pace.time(SPAWN_BUDGET) } else { pace.time(SPAWN_BUDGET) / 2 };
     let before = (s.stats.actors.equipment_spawns, s.stats.actors.record_spawns);
     let mut actors = actor_world.as_deref().map(|w| (w, &mut *actor_parts, sim.as_deref().map(|s| &s.world), &mut *ahead));
+    let ajar_doors = crate::doors::ajar_drawn(seamless.as_deref());
     match s.interior {
-        Some(id) => stream_staged_interior(&mut commands, &world, s, root, id, (deadline, time.elapsed_secs_f64()), &mut models, &mut terrain, &mut water, &mut trees, &mut emittance, &mut actors),
+        Some(id) => stream_staged_interior(&mut commands, &world, s, root, id, (deadline, time.elapsed_secs_f64()), &mut models, &mut terrain, &mut water, &mut trees, &mut emittance, &mut actors, ajar_doors),
         None => {
             let [x, y, _] = p.link.arrival.0;
             let frame = CellFrame { start: frame_start, deadline, budgeted: true, behind_screen: false, pool_start: false, pool_travel: false };
-            stream_cells(&mut commands, &world, s, root, (cell_of(x, y), STAGED_RADIUS), frame, &time.as_generic(), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors);
+            stream_cells(&mut commands, &world, s, root, (cell_of(x, y), STAGED_RADIUS), frame, &time.as_generic(), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, ajar_doors);
         }
     }
     pace.spent(frame_start.elapsed());
@@ -868,6 +871,7 @@ fn stream_staged_interior(
     trees: &mut crate::tree::TreeCtx,
     emittance: &mut crate::emittance::EmittanceState,
     actors: &mut Option<ActorDraw<'_, '_>>,
+    ajar_doors: bool,
 ) {
     if s.settled {
         return;
@@ -894,7 +898,7 @@ fn stream_staged_interior(
         }
     };
     let (e, origin) = (sp.entity, sp.origin);
-    spawn_until(&sp.refs, &mut sp.next, Some(deadline), |r| spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s));
+    spawn_until(&sp.refs, &mut sp.next, Some(deadline), |r| spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s, ajar_doors));
     sp.ms += t0.elapsed().as_secs_f64() * 1000.0;
     sp.frames += 1;
     if sp.next < sp.refs.len() {
@@ -2817,6 +2821,7 @@ fn spawn_ref(
     emittance: &mut crate::emittance::EmittanceState,
     actors: &mut Option<ActorDraw<'_, '_>>,
     streamer: &mut Streamer,
+    ajar_doors: bool,
 ) {
     // Once the start's cells are in, an actor whose parts are not read yet is drawn when
     // they are (`draw_waiting_actors`). Covered interiors also queue unfinished actors.
@@ -2923,7 +2928,7 @@ fn spawn_ref(
         None => base,
     };
     // The reference transform replaces the model root's own (world.md §4).
-    spawn_model(commands, cell_e, world, &p, r, &base, to_cell * ref_affine(&p), models, emittance, hide, stats, SpawnMode::Full);
+    spawn_model(commands, cell_e, world, &p, r, &base, to_cell * ref_affine(&p), models, emittance, hide, stats, SpawnMode::Full, ajar_doors);
 }
 
 /// A placeable water reference (PWAT): the shapes of its model (a flat square, e.g.
@@ -2986,7 +2991,8 @@ pub enum SpawnMode {
 /// transform in the parent's space: an exterior or interior cell, or the world root for
 /// imposters (`imposters.rs`); `mode`: [`SpawnMode`]. Whether a shape of the model was
 /// spawned (false: no model, hidden, a marker, a model that did not load or has no shape;
-/// the full-detail ring's Scenery mode then spawns nothing at all).
+/// the full-detail ring's Scenery mode then spawns nothing at all). `ajar_doors`: whether
+/// a load door with Open/Close is drawn rigged for the seamless ajar pose (doors.rs).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_model(
     commands: &mut Commands,
@@ -3001,6 +3007,7 @@ pub fn spawn_model(
     hide: &[String],
     stats: &mut StreamStats,
     mode: SpawnMode,
+    ajar_doors: bool,
 ) -> bool {
     let scenery = mode == SpawnMode::Scenery;
     // Armour only ever worn (Non-Playable, no world model): its biped model would hang in
@@ -3039,11 +3046,15 @@ pub fn spawn_model(
         return false;
     };
     // A door that opens in place (no XTEL) and has Open/Close sequences: posed from
-    // its state in `nvf_play::doors` (doors.rs). Teleport doors stay static. A container
-    // whose model has them (a locker, a safe) is drawn and timed the same way
+    // its state in `nvf_play::doors` (doors.rs). Teleport doors stay static, except
+    // under the seamless doors' FadeAjar transition (`ajar_doors`, doors.rs `AjarRig`):
+    // then a load door with the sequences is drawn rigged too, to stand a little open
+    // while a crossing takes it, and nothing else changes. A container whose model has
+    // them (a locker, a safe) is drawn and timed the same way
     // (`nvf_play::container_anim`), and so is a terminal whose keyboard and screen come
     // out (`nvf_play::terminal`, #1532).
     let door = model.rig.as_ref().filter(|rig| rig.door.is_some() && ((&base.sig == b"DOOR" && !p.teleport) || &base.sig == b"CONT" || &base.sig == b"TERM"));
+    let ajar = model.rig.as_ref().filter(|rig| ajar_doors && rig.door.is_some() && &base.sig == b"DOOR" && p.teleport);
     // An activator with Open/Close or an idle (a radio, a jukebox): its on and off
     // looks follow its state (activators.rs).
     let activator = model.rig.as_ref().filter(|rig| (rig.door.is_some() || rig.idle.is_some()) && &base.sig == b"ACTI");
@@ -3070,7 +3081,7 @@ pub fn spawn_model(
     // Drawn only (the full-detail ring): a moveable static's idle alone, nothing else rigged.
     let rigged = |rig: &&nvf_assets::model::Rig| match scenery {
         true => &base.sig == b"MSTT" && rig.idle.is_some() && idle.is_some() && !rig.shapes.is_empty(),
-        false => (rig.idle.is_some() && idle.is_some()) || door.is_some() || activator.is_some() || scripted || jointed || wreck,
+        false => (rig.idle.is_some() && idle.is_some()) || door.is_some() || ajar.is_some() || activator.is_some() || scripted || jointed || wreck,
     };
     if let Some(rig) = model.rig.as_ref().filter(rigged) {
         // Animated (Idle sequence): its own node hierarchy per reference.
@@ -3110,6 +3121,10 @@ pub fn spawn_model(
         if door.is_some() {
             commands.entity(root).insert(crate::doors::DoorRig::new(r, model.clone(), &path, nodes.clone(), p.open_by_default));
             stats.refs_doors += 1;
+        } else if ajar.is_some() {
+            // A load door drawn rigged only for the ajar pose: no `Doors` registration,
+            // no stats door count; its stored pose until a crossing takes it (doors.rs).
+            commands.entity(root).insert(crate::doors::AjarRig::new(r, model.clone(), &path, nodes.clone()));
         } else if activator.is_some() {
             commands.entity(root).insert(crate::activators::ActivatorRig::new(r, base.form_id, model.clone(), &path, nodes.clone()));
         }

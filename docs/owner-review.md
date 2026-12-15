@@ -346,6 +346,15 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
+
+- **Seamless doors' Door transition defaults to Instant (#8227).** [design, #8227] The
+  new `seamless-door-transition` row (NVF Features › World Interaction, after Seamless
+  doors; Instant / Fade / Fade, door opens a little) defaults to Instant, so existing
+  behaviour and the ~20 `seamless-door-*` smoke scenarios stay as they are. The video's
+  top request (80 likes) suggests recommending Fade as the default once you have watched
+  it; changing the default means setting the row in those scenarios that check the
+  instant cut. Ruling otherwise changes only that default
+  ([seamless doors §5](design/seamless-doors.md)).
 - **A save made inside a trigger does not enter the trigger again on load (#7353).**
   [design] Ours keeps who is inside each trigger with the save
   ([script_trigger.rs](../engine/nvf-play/src/script_trigger.rs) `SAVE_HOOK`). The

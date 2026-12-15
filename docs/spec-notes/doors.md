@@ -350,3 +350,20 @@ to the player.
 ## Wave 6D-9 Live Observation (2026-11-25)
 
 - **Load door teleport getters & `SetDoorTeleport` degrees / omitted coords** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_28_load_door_teleport_coords_cell_and_setteleport`: `PROBE|w6d9_28_load_door_teleport_coords_cell_and_setteleport|ext(is=1,lk=1,c=0,r=72.8)|int(is=1,lk=1,c=1)|set(0->1,lk=1,c=1,xyz=100.5:200.2:300.0)|r=90.00|om(lk=1,x=2430.0)`]: confirms `GetTeleportCell` returns null (`0`) on an exterior-bound load door (`0x00103E61`) and the interior cell (`1`) on an interior-to-interior load door (`0x000840AC`), confirms `GetDoorTeleportRot` returns **degrees** (`r=90.00` after `SetDoorTeleport ... 90.0`), and confirms omitted coordinates default to the target reference's position (`om(lk=1,x=2430.0)`).
+
+## 8. A load door posed ajar for a seamless crossing (#8227)
+
+- NVForever's own design, not the original's behaviour [design, #8227]: under the
+  Seamless doors Door transition row's third value (Fade, door opens a little;
+  docs/design/seamless-doors.md §5), the door used is drawn a little open before the
+  crossing: a cosmetic render pose at 0.35 (`AJAR_FRACTION`, nvforever `doors.rs`) of
+  its own "Open" sequence time at full progress, easing in over 0.45 s (`AJAR_SECS`,
+  `fade::ajar_progress`), before the black rises (0.35 s to 0.65 s). It is closed again
+  from the swap on.
+- It needs the §1 Open/Close models (263 bases have both). A load door whose model has
+  no "Open" sequence — about 800 of the masters' load doors, most teleport refs
+  [observed: §1 table] — simply gets the fade, with no door motion.
+- The pose touches nothing else: not the door's open state, its collision bodies, the
+  simulation (`nvf_play::doors::Doors`), its locks or its sounds. §2's rule that
+  teleport doors stay static is otherwise unchanged; this pose is the one exception,
+  and it is never walked through. [design, #8227]
