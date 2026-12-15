@@ -8087,4 +8087,33 @@ mod tests {
         }
         assert_eq!(cpu.compose_shadow_map_lab(w, 0.6, &lab), one.bytes, "the main thread's count");
     }
+
+    /// The deck's optical depth the carved map takes ([`GroundEnvelope::deck_opt`]) is the map's
+    /// own: with no cells, every byte is `clamp(exp(-tau clamp(deck_opt, 0, 1.25)) inv_ref, 0, 1)`
+    /// at the same texel. The relief makes the deck differ along x and y, so a texel taken from the
+    /// wrong place (a transposition, a row's offset) shows.
+    #[test]
+    fn the_decks_depth_gives_the_maps_bytes() {
+        let cpu = CloudArchetypeCpuMaps::from_baked(&bake_all());
+        let lab = GroundLab { l18: Vec4::new(0.8, 0.0, 0.0, 0.0), ..GroundLab::default() };
+        let w = [0.0, 0.0, 0.6, 0.4];
+        let env = cpu.compose_ground_envelope(w, 0.9, &lab, 4);
+        let side = ARCHETYPE_SIZE as usize;
+        assert_eq!((env.bytes.len(), env.deck_opt.len()), (side * side, side * side));
+        let mut asymmetric = 0usize;
+        for y in 0..side {
+            for x in 0..side {
+                let i = y * side + x;
+                let t = (-env.tau * env.deck_opt[i].clamp(0.0, 1.25)).exp().clamp(0.0, 1.0);
+                assert_eq!(env.bytes[i], ((t * env.inv_ref).clamp(0.0, 1.0) * 255.0 + 0.5) as u8, "texel {x}, {y}");
+                if env.bytes[i] != env.bytes[x * side + y] {
+                    asymmetric += 1;
+                }
+            }
+        }
+        assert!(asymmetric > side * side / 10, "the deck differs along x and y: {asymmetric}");
+        // Without the relief the deck's depth is the map's too.
+        let plain = cpu.compose_ground_envelope(w, 0.9, &GroundLab::default(), 1);
+        assert_ne!(plain.deck_opt, env.deck_opt, "the relief moves the deck");
+    }
 }

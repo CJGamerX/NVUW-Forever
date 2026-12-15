@@ -1089,6 +1089,8 @@ mod tests {
             "let base_ramp = mix(420.0, 2200.0, n_s);",
             "* smoothstep(0.0, edge.toe, s3) * smoothstep(0.0, base_ramp, above_c) * edge.dens * arch_thin_keep(d_cap);",
             "let cell_base_blend = mix(1.0, smoothstep(0.0, 2200.0, above_mix), smoothstep(0.20, 0.55, w_deck));",
+            "const ARCH_DECK_CUT: f32 = 0.005;",
+            "if w_deck <= ARCH_DECK_CUT {",
             "const ARCH_CELLS_FULL: f32 = 0.88;",
             "const ARCH_CELLS_CUT: f32 = 0.95;",
             "return (1.0 - w_deck) * (1.0 - smoothstep(ARCH_CELLS_FULL, ARCH_CELLS_CUT, w_deck));",
@@ -1099,6 +1101,12 @@ mod tests {
         ] {
             assert!(march.contains(line), "the march no longer has: {line}");
         }
+        // The deck's share `cell_sigma` takes as `w_deck`, and the deck cut it returns the cells
+        // whole under.
+        let share = &march[march.find("fn arch_deck_share() -> f32 {").expect("arch_deck_share")..];
+        let share = &share[..share.find('}').expect("its end")];
+        assert!(share.contains("return clamp(vc_arch.weights.z + vc_arch.weights.w, 0.0, 1.0);"), "{share}");
+        assert_eq!(DECK_CUT, 0.005);
         // The far taps take the detail at its means: the lookup only when `detailed`.
         assert!(march.contains("if detailed && detail_mip < 4.5 {"));
         assert!(include_str!("cloud_shadow_field.wesl").contains("let ly = max(ldir.y, 0.10);"), "LY_MIN is the shadow field's");

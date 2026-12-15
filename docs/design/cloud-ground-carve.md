@@ -383,6 +383,10 @@ branch at its head 7b67929397 (15 Dec 2026). What it asked of the carve, done:
   0.97), cloud_ground_carve.rs `the_ground_map_is_continuous_across_the_cell_cutoff` (just under
   0.95 the carve lands empty and the envelope shown agrees with the one at 0.95 within 0.02 at
   every texel of the region, 2D cells included).
+- **The deck's depth the carve takes** is tested on its own: `the_decks_depth_gives_the_maps_bytes`
+  (cloud_archetypes.rs; a deck alone with the relief on, every byte from `deck_opt` at the same
+  texel, the relief making a transposition show), and `the_mirror_follows_the_marchs_lines` pins
+  `arch_deck_share`'s body and the deck cut (`if w_deck <= ARCH_DECK_CUT {`).
 - **The envelope's threads**: #8203 composes its rows on up to 8 threads when a lab term is on
   (one without). Composed off the main thread on the compute pool (cloud_shadows.rs, the
   `Start` path) it now takes the carve's cap instead (`carve_workers`, half the machine's, one to
