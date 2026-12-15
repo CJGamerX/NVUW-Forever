@@ -956,10 +956,15 @@ pub(crate) struct CarvedGround {
 impl CarvedGround {
     /// Forget the carved map: the envelope is published until a new one lands. A composition in
     /// flight runs to its end (dropping its task would not stop it) and is discarded when it lands
-    /// (`CarveSchedule::reset`), so at most one runs.
+    /// (`CarveSchedule::reset`), so at most one runs. One that has finished is discarded here, so
+    /// it is not held while nothing else polls it (the carve off, the march stopped).
     fn forget(&mut self) {
         self.schedule.reset();
         self.last_inputs = None;
+        if self.job.as_mut().and_then(check_ready).is_some() {
+            self.job = None;
+            self.schedule.landed(false);
+        }
     }
 
     /// The archetype ground map left the slot (the march stopped, the shadows switched off, an
@@ -1305,10 +1310,16 @@ fn carve_ground(
     let (cam_uv, at) = carve::camera_texel(cam_xz, &u);
     let (centre, moved) = carve::region_centre(at, cache.carved.schedule.centre);
     let light = Vec3::new(u.light_dir.x, u.light_dir.y, u.light_dir.z).normalize_or(Vec3::Y);
+    // Under the receivers' fade the ground shows no cloud shadow: nothing is composed, and the
+    // carved map is forgotten (it holds the envelope of a sun gone down: at dawn the envelope, then
+    // a new carve).
+    if !carve::sun_casts(light.y) {
+        cache.carved.forget();
+        return handle;
+    }
     let geom = carve::ColumnGeom { cam_xz, plane_y: plane_height, light, steps: carve::steps_for(u.domain.y, light.y) };
     let unchanged = cache.carved.last_inputs == Some((u, geom));
-    // Under the receivers' fade the ground shows no cloud shadow: nothing is composed.
-    if carve::sun_casts(light.y) && cache.carved.schedule.due(cache.env_gen, now, moved, unchanged) {
+    if cache.carved.schedule.due(cache.env_gen, now, moved, unchanged) {
         let job = carve::CarveJob {
             envelope,
             maps: archetypes.clone(),
@@ -1322,8 +1333,15 @@ fn carve_ground(
         };
         cache.carved.schedule.started(cache.env_gen, now, centre);
         cache.carved.last_inputs = Some((u, geom));
-        // A panic in the composition (its row workers' among them) is caught here, so it does not
-        // come back on the main thread when the task is polled; it lands as `None`.
+        // A panic in the composition (its row workers' among them) stops unwinding here, so it does
+        // not come back on the main thread when the task is polled; it lands as `None` and the
+        // game goes on with the envelope (one `warn!` above). Not silent: the process's panic hook
+        // (crash.rs `set_hook`) runs first, for the row worker's panic and again for
+        // `std::thread::scope`'s re-panic on the pool thread: each writes a crash report (or keeps
+        // the one of the same name), logs `error!("panic on thread ...")` and prints "thread ...
+        // panicked" (which fails a smoke run), and the session's report ends as "panic"
+        // (reports/mod.rs `finish_earlier`). A hook guard is a later option
+        // (docs/design/cloud-ground-carve.md).
         cache.carved.job = Some(AsyncComputeTaskPool::get().spawn(async move { std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| carve::compose_carved(&job))).ok() }));
     }
     handle
@@ -3464,6 +3482,24 @@ mod tests {
         let body = &src[src.find("pub(crate) fn override_archetype_cloud_shadows(").expect("the system")..];
         let early = &body[..body.find("let (Some(sky), Some(archetypes)) = (sky, archetypes)").expect("its early return")];
         assert!(early.contains("cache.job = None;\n        cache.schedule.reset();\n        return;"), "{early}");
+    }
+
+    /// The carved map's turn in the override, in source order: the frame's `new_frame()` comes
+    /// before the snap's `forget()` (else a snap's hold, `CarveSchedule::reset`, would be cleared
+    /// on its own frame and the old uniform used), and both before the carve's turn; under the
+    /// receivers' fade the carved map is forgotten before anything is started.
+    #[test]
+    fn the_carved_map_is_held_on_a_snaps_frame_in_source_order() {
+        let src = crate::lights::unix_lines(include_str!("cloud_shadows.rs"));
+        let body = &src[src.find("\npub(crate) fn override_archetype_cloud_shadows(").expect("the override")..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        let new_frame = body.find("cache.carved.schedule.new_frame();").expect("new_frame");
+        let forget = body.find("s.snapped_by_change()) {\n        cache.carved.forget();").expect("the snap's forget");
+        let turn = body.find("carve_ground(&mut cache").expect("the carve's turn");
+        assert!(new_frame < forget && forget < turn, "{new_frame} {forget} {turn}");
+        let carve = &src[src.find("\nfn carve_ground(").expect("carve_ground")..];
+        let sun = carve.find("if !carve::sun_casts(light.y) {\n        cache.carved.forget();\n        return handle;").expect("forgotten under the fade");
+        assert!(sun < carve.find("schedule.due(").expect("due") && sun < carve.find(".spawn(").expect("the start"));
     }
 
     /// #6078: when the archetype march stops drawing, only an output of the override's still in the
