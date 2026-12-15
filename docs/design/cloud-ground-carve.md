@@ -2,7 +2,9 @@
 
 A follow-up to #7861 (the cloud rework) and #8079 (weather fades under the volumetric clouds).
 Physical lighting with Volumetric clouds on only; both are off by default, and nothing here runs
-otherwise. The description of the ground map this builds on is in
+otherwise, except that the CPU copies the carved map reads (2.8 MiB: Cost and cadence) are built
+and kept whenever the archetype maps are baked, which Cloud shadows alone also asks for. The
+description of the ground map this builds on is in
 [graphics-enhanced.md](graphics-enhanced.md) (*Ground shadows*, under the archetype clouds).
 
 ## The problem
@@ -25,13 +27,26 @@ ground map takes the same 3D carving the march uses.
 
 [design] For a ground point the sun's ray crosses the cloud slab. The map stores, for each point
 `q` of the receivers' plane (the published `plane_height`, the slab's floor), the transmittance of
-the ray from `q` toward the light through the slab, sampled at `N` heights above the floor:
-`pos(a) = (q + L.xz / L.y * (a + floor - plane), floor + a)`, `a_i = (i + 0.5) H / N`,
-`tau_c = sum sigma(pos(a_i)) * H / (N L.y)` (midpoint rule), with `H` the slab's height
-(`domain.y`) and `L.y` held to at least 0.10 as the shadow field holds it (receivers fade the cloud
-shadow out under a sine of 0.10 anyway: sun_visibility.rs `CLOUD_FADE_TO`). Sampled along the
-light, not straight up, so a tall or leaning heap casts where its body is, displaced down-sun by
-its height; the receivers' own projection to the plane carries the rest.
+the straight line through `(q, plane)` along the light, which every receiver that projects to `q`
+lies on (sun_visibility.wesl `nvf_cloud_weather` projects along `L` to the plane): `pos(t) = (q,
+plane) + t L`, from `t0` where it enters the march's bent shell (`arch_above` 0) to `t1` where it
+leaves it (`arch_above` = `H`), `t_i = t0 + (i + 0.5)(t1 - t0) / N`,
+`tau_c = sum sigma(pos(t_i)) (t1 - t0) / N` (midpoint rule), with `H` the slab's height
+(`domain.y`) and `L.y` held to at least 0.10
+as the shadow field holds it, its bearing kept (receivers fade the cloud shadow out under a sine of
+0.10 anyway: sun_visibility.rs `CLOUD_FADE_TO`; none is composed at or under 0.02,
+`CLOUD_FADE_FROM`, where they show none). `arch_above` along the line is a quadratic in `t`; the
+crossings are its rising root (cloud_ground_carve.rs `shell_crossing`), so with no bend `t =
+(floor + a - plane) / L.y` and the column is the flat one. Sampled along the light, not straight
+up, so a tall or leaning heap casts where its body is, displaced down-sun by its height, as the
+march's light taps step a straight ray through the same shell. [round 3, the review of 15 Dec
+2026: the first cut put each sample at its height over the bent shell but moved it along the light
+by its height over the flat plane, off the ray by the shell's drop times the tilt: about 190 units
+70,000 units from the camera at noon, 1,000 at a sine of 0.5, 5,800 at 0.10 [estimate, shell radius
+4.2e6]. What remains: the midpoint rule over `N` steps; the bend about the camera the composition
+started with, where the march bends about each frame's (the drop differs by about `r x c / R`
+for a camera moved `c` since: tens of units at 70,000 for a walk's 1,000 units); the march's
+uniform of the frame before the job starts.]
 
 `sigma` is the march's own density function in the form its far and light taps use
 (`detailed = false`), mirrored on the CPU line for line (cloud_ground_carve.rs `cell_sigma`) and
@@ -40,7 +55,7 @@ the march has the ground map has, with the same values:
 
 | March term | Mirrored | Note |
 |---|---|---|
-| the shell's bend (`arch_above`) | yes | 580 units at 70,000 from the camera [estimate] |
+| the shell's bend (`arch_above`) | yes, the column follows the straight ray through it | 580 units at 70,000 from the camera [estimate] |
 | the lean of the tops, the bulge (curl map level 2, `bend`) | yes | the curl map's level 2 kept on the CPU (16 KiB) |
 | P, V and the regime (maps' R, G, B, bilinear, level 0) | yes | the regime channel B kept on the CPU (0.5 MiB); the march reads level 0 within 220,000 units of the camera |
 | varsize, tufts, varflat (`arch_cloud_form`) | yes | |
@@ -156,8 +171,13 @@ they are given. The cloud IBL and the shadow field read the archetype maps, not 
   smallest lobe, 2,048 units, is 7.5 texels; 2048 texels a side would be 4 MiB an upload].
 - A camera-centred region of 512 x 512 texels (140,000 units) is carved; the rest of the image is
   the envelope (the 512 map, bilinearly to 1024), so far land keeps exactly today's shadows; a band
-  of 32 texels (8,750 units) at the region's edge blends from carved to envelope. Both have the
-  same mean over the region, so the band shows no brightness step, only the pattern turning soft.
+  of 32 texels (8,750 units) at the region's edge blends from carved to envelope. The two means
+  are not the same (the mean is reported, not held: "The land's brightness" above): in fair
+  weather the carved region is lighter, so across the band the land's mean brightness falls as the
+  pattern turns soft, from the carved region's to the envelope's (the logged 0.903 against 0.769:
+  `K` about 0.92 against 0.82 at strength 0.8), over 8,750 units at least 43,750 units from the
+  camera [estimate from the logged means; not seen in stills, hypothesis that aerial perspective
+  hides it there].
 - Recentred, in whole texels of the map's own lattice, when the camera's map position is more than
   64 texels (17,500 units) from the region's centre: the carve is fully there at least 160 texels
   (43,750 units) from the camera in every direction, about 61,000 typically. The texels sit on the
@@ -175,7 +195,11 @@ they are given. The cloud IBL and the shadow field read the archetype maps, not 
 
 [estimate, not measured] A column takes `N` samples, 8 at a high sun and up to 16 at a low one
 (`N = clamp(ceil(H cot(e) / 4,096), 8, 16)`: at most 4,096 units between samples along the ground,
-half the largest lobe, so a heap's shadow is not cut into copies); clear-sky samples stop after the
+half the largest lobe, so a heap's shadow is not cut into copies, while 16 samples are enough:
+`H cot(e) / 16`, so for a slab of 26,000 units above an elevation of about 21.6 degrees; under it
+the spacing grows to about 16,200 units at the least sine of 0.10, twice the largest lobe, where a
+heap's shadow can show in pieces [the 16 cap is a cost bound; hypothesis that the low sun's long,
+faint shadows hide it]); clear-sky samples stop after the
 2D maps' read (about 40 ns), cloud samples read the LUT, the lattices and the shape volume once or
 twice (about 0.3 to 0.5 us). At amount 0.25 to 0.5, about 2 us a column: 262,144 columns, about
 0.5 s of one thread, on 4 worker threads (half the machine's, at most 4) about 0.13 s, plus 10 ms
@@ -184,36 +208,58 @@ for the 1M-texel upsample.
 - Off the main thread always: the carved map is a second job on the compute pool, one at a time.
   The first map after a load or a snap is the envelope, composed at once as before; the carved one
   follows as soon as its job lands (about 0.15 s later).
+- A snap (ForceWeather, a wait or sleep, a fast travel, an interior exit, a load), the march
+  stopping, the cloud shadows switched off or nothing published, an interior: the carved map is
+  forgotten (`CarveSchedule::reset`, a new epoch) and the envelope published until a new one lands.
+  A composition in flight then is not dropped: it is one synchronous block on the compute pool
+  (with its own row threads) that dropping its task cannot stop, so it runs to its end, nothing
+  else starts meanwhile, and it is discarded when it lands (its epoch is gone). Nothing starts on
+  the frame of the snap either: the march's uniform is set in `PostUpdate`, so the one read that
+  frame in `Update` is still the old weather's, place's or clock's; the first starts the frame
+  after. [design, the review of 15 Dec 2026: the first cut dropped the task, so repeated snaps ran
+  several at once, and started at once with the pre-snap uniform.]
+- A composition that panics (its row workers' among them) is caught on the compute pool: one
+  warning (`cloud shadows: a carved ground map composition failed; ...`) and the envelope alone for
+  the rest of the run.
 - Under a frozen scroll clock (`NVF_PLAY_DEBUG_CLOUD_PHASE`, the still scripts) the atmosphere
-  snaps on every frame (`CloudAtmosphereState::step`); a snap drops the carved map (it is for the
-  clouds gone by), so in round 1 no carved map ever landed (`carved 0 composed`). A snap drops it
-  only with the clock running now; under the frozen clock the clouds stand still, a change of the
-  envelope is followed by its generation, and the carved map composes and stays as in play
-  [observed bug, round 2; fixed in code, not yet run].
-- After a load the first carved composition starts on the first frame the envelope, the march's
-  uniform and the camera are all there and lands one composition later (about 0.13 s); the lead
-  saw it about 2 s after the envelope, which the load's own snaps explain if each dropped the job
-  in flight [hypothesis].
+  snaps on every frame (`CloudAtmosphereState::step`), so in round 1, forgotten on every snap, no
+  carved map ever landed (`carved 0 composed`). It is forgotten on a snap for a change only
+  (`CloudAtmosphereState::snapped_by_change`: the first step, an interior exit, a clock jump, an
+  instant weather change), the same as every snap with the clock running; under the frozen clock
+  the clouds stand still and the carved map composes and stays as in play [observed bug, round 2;
+  fixed in code, not yet run].
+- After a load the first carved composition starts the frame after the last snap, once the
+  envelope, the march's uniform and the camera are all there, and lands one composition later
+  (about 0.13 s); the lead saw it about 2 s after the envelope, which the load's own snaps explain
+  (each discarded the job in flight) [hypothesis].
 - Composed again every 2.0 s (`CARVE_SECS`) [design: the march's carve changes in the clouds' own
   frame by the boil (`0.72` units a second of the cloud clock plus the weather's drift x 7,560),
   the bulge field sliding through the clouds at 0.67 x the wind (about 140 units a second: the
   shapewarp moves a heap's lobes by up to 6,000 units as it passes) and the sun (at 30 degrees the
   in-slab offsets move by about 110 units a second at timescale 30); 2 s keeps each within about a
-  texel], at most 1.0 s after a new envelope lands (a weight or the cover moved 1/64), and never
-  sooner than `GROUND_RECOMPOSE_SECS` after the last start. The carved shape lags the march by at
-  most 2 s plus a composition. Upload: 1 MiB every 2 s (the envelope's 256 KiB as before).
+  texel], at most 1.0 s after a new envelope lands (a weight or the cover moved 1/64) or the region
+  recentres, and never sooner than `GROUND_RECOMPOSE_SECS` after the last start. A region with
+  nothing to carve waits the 2 s too. Not composed again when every input is the last
+  composition's (the envelope, the region, the march's uniform and the column's geometry: a frozen
+  scroll clock with the camera and the sun still), nor with the sun at or under the receivers'
+  fade (a sine of 0.02). The carved shape lags the march by at most 2 s plus a composition. Upload:
+  1 MiB every 2 s (the envelope's 256 KiB as before).
 - Memory: 2.8 MiB of CPU copies (the shape volume, the regime, the LUT and the curl map's level),
-  the 1 MiB image on both sides, about 3 MiB of job buffers while one runs.
+  built and kept with the archetype maps' bake whenever it runs (Volumetric clouds or Cloud
+  shadows on, Physical lighting or not), used only by the carved map; the 1 MiB image on both
+  sides; about 4 MiB of job buffers while one runs (the 1 MiB map and the region's 512 x 512
+  texels of three floats, 3 MiB).
 - Logged: the first envelope and the first carved composition of a run with their times
   (`cloud shadows: first ground map composed in <ms> ms (the envelope, 512x512)`, `cloud shadows:
   first carved ground map composed in <ms> ms on <w> workers (1024x1024, region 512x512, <n> samples a column,
   depth scale <d>, mean transmittance <m> against the envelope's <e>)`), the switch of the published map
   (`cloud shadows: the ground map carved by the clouds' shape noise near the camera ...` and back,
   `... is the envelope of the archetype maps alone`), and at exit one line counting both kinds:
-  count, mean and worst, and the carved maps' rate a minute of the run's real time (`cloud shadows:
-  ground map summary: envelope <n> composed, mean <ms> ms, worst <ms> ms; carved <n> composed (<r> a
-  minute over <s> s), ...`; cloud_ground_carve.rs `report_ground_compose`, in `Last`) [the
-  maintainer's review of #7861 asked for the compose time].
+  count, mean and worst, and the carved maps' rate a minute of the run's real time, then the carved
+  compositions that found nothing to carve (`cloud shadows: ground map summary: envelope <n>
+  composed, mean <ms> ms, worst <ms> ms; carved <n> composed (<r> a minute over <s> s), mean <ms>
+  ms, worst <ms> ms; <n> with nothing to carve, mean <ms> ms`; cloud_ground_carve.rs
+  `report_ground_compose`, in `Last`) [the maintainer's review of #7861 asked for the compose time].
 
 ## Aids (dev-aids builds only, through `crate::dev_aids::var`)
 
@@ -241,9 +287,14 @@ for the 1M-texel upsample.
 - cloud_ground_carve.rs: `the_cell_density_matches_a_column_worked_by_hand` (every step of the
   density on flat synthetic inputs, worked in its comment, and steps 3 to 5 against
   `cell_extinction_share`), `a_column_integrates_along_the_light`,
+  `a_cloud_shades_the_ground_away_from_the_sun` (a strip of cloud under a slanting sun: the side
+  away from the sun shaded, the sun's side not), `the_column_crosses_the_bent_shell_on_its_ray`,
   `the_mirror_follows_the_marchs_lines` (the march's lines read from its source),
   `a_texel_takes_the_columns_own_transmittance`, `the_region_recentres_with_hysteresis`,
-  `the_carved_schedule_follows_its_cadence`, `the_aids_parse`, and
+  `the_carved_schedule_follows_its_cadence`, `nothing_starts_on_the_frame_of_a_snap`,
+  `a_composition_of_an_epoch_gone_by_is_discarded`, `nothing_is_composed_again_for_nothing`,
+  `the_aids_parse` (cloud_archetypes.rs: `a_frozen_clock_snaps_every_frame_but_only_a_change_counts`),
+  and
   `the_carved_map_has_harder_patches_and_the_envelope_beyond` (the baked maps and noise, fair
   weather at 0.25, a 192-texel region: more edge per unit of shade than the envelope's over the
   same texels, the envelope outside). The measure is the mean absolute step between neighbouring
