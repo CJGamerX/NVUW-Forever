@@ -68,7 +68,7 @@ the march has the ground map has, with the same values:
 | the carve, the ramp floor, vapour | yes | |
 | detail noise, curl on the detail, fringe | no: the detail at its measured mean, as the march's far and light taps take it | the detail's features (4,096 units and less, wisps) are near or under the map's texel; their mean is what a 273-unit texel sees |
 | edge ramp (`edge`, `edgetop`/`edgebot`), feather, toe, `core_mod`, the base's ramp, vardens, thinfade | yes | |
-| the deck's share: `(1 - w_deck)`, `cell_base_blend` | yes | |
+| the cells' share beside the deck: `arch_cells_gain` (`(1 - w_deck)` eased to 0 over 0.88..0.95), `cell_base_blend`, no cells from a deck share of 0.95 or where the share is at most 1e-4 | yes | since #8203 (below) |
 | the overcast and storm deck's density | no: the deck keeps the envelope's own part (below) | |
 
 Tests pin the mirror: hand-worked values on synthetic inputs, the shader's lines read from its
@@ -190,8 +190,9 @@ they are given. The cloud IBL and the shadow field read the archetype maps, not 
 - Beyond the region the envelope (not a constant). [known limit, hypothesis that it is not
   readable] The image repeats every 280,000 units, so the carved region's copy lies one repeat
   away, under clouds of the same map but other noise.
-- Under a deck alone (the fair and broken weights at or under 0.005, where the march skips the
-  cells) the carved map is not made and the envelope image is published exactly as before.
+- Under a deck alone (the fair and broken weights at or under 0.05, a deck share of 0.95 or more,
+  where the march evaluates no cells since #8203) the carved map is not made and the envelope image
+  is published exactly as before.
 
 ## Cost and cadence
 
@@ -339,68 +340,35 @@ for the 1M-texel upsample.
   clock (`NVF_PLAY_DEBUG_CLOUD_PHASE`), and a strength ladder
   (`NVF_PLAY_DEBUG_CLOUD_GROUND_STRENGTH` 0.6, 0.8, 1.0).
 
-## When #8203 is in
+## #8203 merged in
 
-Upstream draft #8203 ("Clouds: cut heavy-overcast and transition GPU/CPU cost", stacked on #7861,
-not in this branch's base) read at 31f43e968c against its base 9cdf8e674e (an ancestor of this
-branch) [observed: git diff, 15 Dec 2026].
+Upstream #8203 ("Clouds: cut heavy-overcast and transition GPU/CPU cost") was merged into this
+branch at its head 7b67929397 (15 Dec 2026). What it asked of the carve, done:
 
-**The march's density the mirror follows.** `arch_density_cells`' body, `arch_cloud_form`,
-`arch_frag_cap`, `arch_edge_terms`, `arch_cloud_raise`, `arch_raise_field`, `arch_lattice`,
-`arch_hash3`, `arch_hash3_deal`, `arch_thin_keep`, `arch_sample_cells` and `arch_above` are byte
-for byte the same there. Of the lines `the_mirror_follows_the_marchs_lines` pins, one moves:
-`let part_cells = (1.0 - w_deck) * cells.x * cell_base_blend;`, in `arch_sample_density`. The
-rest of #8203's march changes do not touch the density the column integrates:
-
-| #8203 change | Density? |
-|---|---|
-| `ARCH_CELLS_FULL` 0.88 / `ARCH_CELLS_CUT` 0.95, `arch_cells_gain`: the cells' share `(1 - w_deck)(1 - smoothstep(0.88, 0.95, w_deck))`, no cells from 0.95, the deck alone scaled by `mix(w_deck, 1, smoothstep(0.95, 0.995, w_deck))` there | yes: the cells' share (below); the deck's scale is the deck's, which the carve does not mirror |
-| cells skipped when `cell_w <= 1e-4` | no: their product is 0 anyway |
-| removed `arch_sample_shape`, the unused base and erosion parameters | no (not read; signatures only) |
-| scalar hash `arch_hash1_salt` in `arch_value2` | no: bit-identical, and the deck's relief only |
-| thin-veil gating (`dense_hit`, `sigma x base_dt > 0.08`), `arch_prepare_ray_light`, the light's taps for faint steps, the high layer's `highbreak` branch | no: stepping and lighting |
-
-**The edits owed in the mirror** (cloud_ground_carve.rs), all in two places:
-
-1. `CELLS_OFF_AT`: 0.995 becomes 0.95 (`ARCH_CELLS_CUT`). With it `CELLS_CUT` (the carve off)
-   becomes 0.05 of the fair and broken weights, and `cell_sigma` returns 0 from a deck share of
-   0.95.
-2. `cells_share`: `(1.0 - w_deck) * cell_base_blend` becomes
-   `(1.0 - w_deck) * (1.0 - smoothstep(0.88, 0.95, w_deck)) * cell_base_blend` (constants
-   `CELLS_FULL` 0.88, `CELLS_CUT_DECK` 0.95 beside the others, citing `ARCH_CELLS_FULL` /
-   `ARCH_CELLS_CUT`); the return of 1 at or under the deck cut is unchanged.
-3. The test's pinned line becomes `"let cell_w = arch_cells_gain(w_deck) * cell_base_blend;"`,
-   `"let part_cells = cell_w * cells.x;"` and the two constants'
-   `"const ARCH_CELLS_FULL: f32 = 0.88;"`, `"const ARCH_CELLS_CUT: f32 = 0.95;"`, plus
-   `fn arch_cells_gain`'s return line; and `the_archetype_map_ships_at_its_own_strength`'s share
-   checks gain one at 0.9 (`0.1 x (1 - smoothstep(0.88, 0.95, 0.9))` times the blend).
-
-Made already, safe on both sides: the share and the cut are each in one place (`cells_share`,
-`CELLS_OFF_AT`), so the edit above is two lines and a test. No constant of #8203 exists in this
-base, so nothing reads one yet.
-
-Not the carve's, noted for the merge: the envelope (`compose_ground_envelope`'s deck loop,
-`ground_deck_weights`) does not follow #8203's deck scale between 0.95 and 0.995 either, before or
-after this branch; #8203 synced the shadow field and the cloud IBL, not the ground map.
-
-**`compose_shadow_map_lab` against `compose_ground_envelope`.** #8203 rewrites the same loop:
-`par_rows` over the rows (up to 8 workers when a lab term is on, 1 without), hoisted constants
-(`inv_cells`, `inv_side`, `inv_window`, `march_cov_scale`, `deck_lab_on`), `smooth_field_xy` (the
-raise and the tufts from one lattice evaluation) and the histogram after the loop. This branch
-renamed the loop's function to `compose_ground_envelope` (returning `GroundEnvelope`: the bytes,
-the deck's depth per texel, `tau`, `inv_ref`) with `compose_shadow_map_lab` its wrapper, and records
-`deck_opt[i] = opt - cells_opt` inside the loop; it also made `par_rows` `pub(crate)`. The merge:
-
-- #8203's structure wins (the parallel loop, the hoisted terms, `smooth_field_xy`, the histogram
-  after the loop, its `par_rows` with the one-worker path), under this branch's name and return:
-  the body moves into `compose_ground_envelope`, `compose_shadow_map_lab` stays the wrapper.
-- Re-applied by this branch: the deck's depth cannot be written to a second vector from inside a
-  row closure, so `par_rows` fills `[f32; 2]` a texel, `[t, opt - cells_opt]` (with `let cells_opt =
-  opt;` after the cells' block as now), and the two are split after it (the deck's vector kept
-  only when a deck layer is in play, `deck_active`); `GroundEnvelope { bytes, deck_opt, tau,
-  inv_ref }` returned; `par_rows` stays `pub(crate)` (cloud_ground_carve.rs calls it). The deck-loop
-  test's anchor stays on `compose_ground_envelope`.
-- The bytes are the same either way (the order of the additions into `opt` is unchanged in both).
+- **The mirror follows the march's cell cutoff** (cloud_ground_carve.rs). `CELLS_OFF_AT` is the
+  march's `ARCH_CELLS_CUT`, 0.95 (was 0.995), with `CELLS_FULL` 0.88 (`ARCH_CELLS_FULL`);
+  `cells_share` is `arch_cells_gain` times the base's blend, `(1 - w_deck)(1 - smoothstep(0.88,
+  0.95, w_deck))`, still 1 at or under the deck cut; and `cell_sigma` returns 0 where that share is
+  at most 1e-4 (`CELLS_SKIP`, the march's `cell_w > 1e-4`: the march then skips the cells, so their
+  density is 0, not the share times it, as the draft of this note had it). The carve's gate,
+  `CELLS_CUT = 1 - CELLS_OFF_AT`, is now 0.05 of the fair and broken weights: nothing is carved from
+  a deck share of 0.95, where the march draws no cells. `the_mirror_follows_the_marchs_lines` pins
+  the march's new lines; `the_archetype_map_ships_at_its_own_strength` checks the share at 0.9
+  (0.080175 at 5,000 units up, was 0.1) and none from 0.95.
+- **The ground map's loop** (cloud_archetypes.rs): #8203's structure (`par_rows` over the rows,
+  the hoisted terms, `smooth_field_xy`, the histogram after the loop, its one-worker path) under
+  this branch's `compose_ground_envelope`, `compose_shadow_map_lab` its wrapper. A texel of the
+  pass is `[transmittance, opt - cells_opt]`, split after it (the deck's depth kept only with a deck
+  layer in play); `par_rows` stays `pub(crate)`. The bytes are those of either side.
+- **The picture changes under a heavy deck, as #8203 meant**: the drawn cells, and with them the
+  carved columns, thin to none over a deck share of 0.88 to 0.95 (at 0.9 to 80 % of their share
+  before); from 0.95 the ground map is the envelope alone. Fair weather (a deck share under 0.88)
+  is unchanged; no number measured in this note was taken under a deck that heavy (all in fair
+  weather, amount 0.25 to 0.29), so none was measured before #8203 in a way the cutoff moves.
+- Not followed, as before #8203 too: the envelope (`compose_ground_envelope`) takes neither the
+  march's deck scale between 0.95 and 0.995 (`mix(w_deck, 1, smoothstep(0.95, 0.995, w_deck))`)
+  nor the cell cutoff: its 2D cell term still takes the fair and broken weights as they are. #8203
+  synced the shadow field and the cloud IBL, not the ground map.
 
 **The timing commit on that head** (fde7681c5e, "Clouds: log the archetype ground map's compose
 time", on a base before #8079's off-thread schedule): it times the composition and the write to

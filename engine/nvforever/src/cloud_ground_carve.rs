@@ -57,11 +57,16 @@ pub const MAX_STEPS: u32 = 16;
 /// 0.10 (sun_visibility.rs `CLOUD_FADE_TO`) [design].
 pub const LY_MIN: f32 = 0.10;
 /// The deck's share of the sky at or over which the march evaluates no cells
-/// (`arch_sample_density`; #8203 moves it to `ARCH_CELLS_CUT`, 0.95: docs/design/cloud-ground-carve.md,
-/// "When #8203 is in").
-const CELLS_OFF_AT: f32 = 0.995;
+/// (`arch_sample_density`, `ARCH_CELLS_CUT`).
+const CELLS_OFF_AT: f32 = 0.95;
+/// The deck's share from which the cells' share eases out, reaching 0 at [`CELLS_OFF_AT`]
+/// (`ARCH_CELLS_FULL`, `arch_cells_gain`).
+const CELLS_FULL: f32 = 0.88;
+/// The cells' share at or under which the march does not evaluate the cells (`cell_w > 1e-4` in
+/// `arch_sample_density`): their density there is 0, not the share times it.
+const CELLS_SKIP: f32 = 1e-4;
 /// The fair and broken weights' sum at or under which nothing is carved: the march's cells off
-/// [design].
+/// (the weights sum to 1, so this is the deck's share at or over [`CELLS_OFF_AT`]) [design].
 pub const CELLS_CUT: f32 = 1.0 - CELLS_OFF_AT;
 /// The archetype ground map's strength, the carved region and the envelope beyond it alike, so the
 /// blend band and the carved map's landing after a load show no step in strength
@@ -235,6 +240,11 @@ impl CarveInputs {
         if above <= 0.0 || above >= domain_h {
             return 0.0;
         }
+        // The march skips the cells when their share is this small (`cell_w`).
+        let share = cells_share(w_deck, above);
+        if share <= CELLS_SKIP {
+            return 0.0;
+        }
         let h_norm = above / domain_h;
         let lean = Vec2::new(1.0, 0.55) * (4200.0 * h_norm);
         // 1. The map, its lookup moved by the bulge.
@@ -362,7 +372,7 @@ impl CarveInputs {
             * smoothstep(0.0, base_ramp, above_c)
             * edge.dens
             * thin_keep(u.lab16, d_cap);
-        sigma * cells_share(w_deck, above)
+        sigma * share
     }
 
     /// The optical depth along the light through the slab of the ray that crosses the receivers'
@@ -424,15 +434,15 @@ pub fn shell_crossing(u: &CloudArchetypeUniform, q: Vec2, geom: &ColumnGeom, dir
 }
 
 /// The cells' share of the density beside the deck at `above` over the floor for the deck's share
-/// `w_deck` (`arch_sample_density`): 1 at or under the deck cut, else `(1 - w_deck)` times the
-/// base's blend. The one place #8203's cell cutoff changes (docs/design/cloud-ground-carve.md,
-/// "When #8203 is in").
+/// `w_deck` (`arch_sample_density`, `cell_w`): 1 at or under the deck cut, else
+/// `(1 - w_deck)(1 - smoothstep(CELLS_FULL, CELLS_OFF_AT, w_deck))` (`arch_cells_gain`) times the
+/// base's blend, so none from the march's cell cutoff.
 fn cells_share(w_deck: f32, above: f32) -> f32 {
     if w_deck <= DECK_CUT {
         return 1.0;
     }
     let cell_base_blend = mix(1.0, smoothstep(0.0, 2200.0, above), smoothstep(0.20, 0.55, w_deck));
-    (1.0 - w_deck) * cell_base_blend
+    (1.0 - w_deck) * (1.0 - smoothstep(CELLS_FULL, CELLS_OFF_AT, w_deck)) * cell_base_blend
 }
 
 /// One cloud's edge and body terms (`arch_edge_terms`).
@@ -1084,7 +1094,13 @@ mod tests {
             "let base_ramp = mix(420.0, 2200.0, n_s);",
             "* smoothstep(0.0, edge.toe, s3) * smoothstep(0.0, base_ramp, above_c) * edge.dens * arch_thin_keep(d_cap);",
             "let cell_base_blend = mix(1.0, smoothstep(0.0, 2200.0, above_mix), smoothstep(0.20, 0.55, w_deck));",
-            "let part_cells = (1.0 - w_deck) * cells.x * cell_base_blend;",
+            "const ARCH_CELLS_FULL: f32 = 0.88;",
+            "const ARCH_CELLS_CUT: f32 = 0.95;",
+            "return (1.0 - w_deck) * (1.0 - smoothstep(ARCH_CELLS_FULL, ARCH_CELLS_CUT, w_deck));",
+            "if w_deck >= ARCH_CELLS_CUT {",
+            "let cell_w = arch_cells_gain(w_deck) * cell_base_blend;",
+            "if cell_w > 1e-4 {",
+            "let part_cells = cell_w * cells.x;",
         ] {
             assert!(march.contains(line), "the march no longer has: {line}");
         }
@@ -1206,9 +1222,16 @@ mod tests {
         let src = include_str!("cloud_shadows.rs").replace('\r', "");
         let body = &src[src.find("pub(crate) fn override_archetype_cloud_shadows(").expect("the override")..];
         assert!(body.contains("strength: crate::cloud_ground_carve::archetype_strength()\n            * crate::cloud_archetypes::drawn_share(mean_cover),"));
-        // The cells' share: whole under the deck cut, none from the march's cell cutoff.
+        // The cells' share: whole under the deck cut, eased out over 0.88..0.95 (at 0.9:
+        // 0.1 x (1 - smoothstep(0.88, 0.95, 0.9)) = 0.1 x 0.801749, the blend 1 at 5,000 units up
+        // and 0.5 at 1,100), none from the march's cell cutoff.
         assert_eq!(cells_share(0.0, 100.0), 1.0);
         assert!((cells_share(0.5, 5_000.0) - 0.5).abs() < 1e-6);
+        assert!((cells_share(0.9, 5_000.0) - 0.080_175).abs() < 1e-6, "{}", cells_share(0.9, 5_000.0));
+        assert!((cells_share(0.9, 1_100.0) - 0.040_087).abs() < 1e-6, "{}", cells_share(0.9, 1_100.0));
+        assert_eq!(cells_share(CELLS_OFF_AT, 5_000.0), 0.0);
+        assert_eq!(cells_share(0.97, 5_000.0), 0.0);
+        assert_eq!((CELLS_FULL, CELLS_OFF_AT, CELLS_SKIP), (0.88, 0.95, 1e-4), "the march's constants");
         assert_eq!(CELLS_CUT, 1.0 - CELLS_OFF_AT);
     }
 
