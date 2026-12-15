@@ -135,7 +135,8 @@ motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4
   `[CodeModPermissions]` in `<home>\codemods.ini`. The first stores `<id>=0|1`, the
   second the accepted permission list. An installed package needs both an enabled
   entry and approval of its current permissions in `codemods.ini`. A missing or
-  unreadable file leaves installed packages off. The explicit developer
+  unreadable file leaves installed packages off. The launcher reads the same file and
+  turns a mod off there when it installs, updates, rolls back or removes it. The explicit developer
   `--codemod` override still applies.
 - [design, M3b] On/off choices apply when the next game session starts through Load or
   New Game. Editing an enabled mod's config in an existing session updates the running
@@ -191,6 +192,7 @@ motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4
 | Time per visual tick | 1 ms target per mod | Cooperative **epoch interruption**. One shared thread advances the engine epoch every 0.5 ms during active ticks. The thread shuts down and joins when its last host lease ends. |
 | Visual scheduling budget per frame | 2 ms, `[CodeMods] VisualBudgetMs` in `NVForever.ini` | Start a tick when its full slot fits. Rotate the starting mod each frame. |
 | Motion budget per frame (API 0.4) | 4 ms, Settings › Code Mods › Motion budget › Frame time (`codemod-motion-frame-ms`) | Both motion stages and all motion mods together (code-mods-0.4-animation.md §5.2) |
+| Motion instances per mod (API 0.4) | 2, Motion instances (`codemod-motion-instances`, 1–4) | Only for a mod that asks with `motion-workers`; calls are split between them (code-mods-0.4-animation.md §19) |
 | Motion cache per mod (API 0.4) | 512 MiB, Cache per mod (`codemod-motion-cache-mb`) | `anim-assets` cache files; each file at most 64 MiB (code-mods-0.4-animation.md §17) |
 | Script-function call depth across mods | 8 | §9.2 |
 | Save data | 1 MB per mod | §10.3 |
