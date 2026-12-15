@@ -996,6 +996,78 @@ mod tests {
         assert_eq!(inputs.column(&rg, &u, Vec2::new(-4_000.0, 1_000.0), &up), 0.0);
     }
 
+    /// Cloud height (#8151) merged in: with the row above Default the march's slab (its floor
+    /// `domain.x` and the bend's radius `domain.z`, cloud_archetypes.rs `archetype_plane`) and the
+    /// plane the carved columns are traced from (the published plane, cloud_shadows.rs
+    /// `archetype_shadow_plane`) rise together. The strip of `a_cloud_shades_the_ground_away_from_the_sun`
+    /// under the same sun, the camera at the origin (a real bend), raised by High's 10,000 units:
+    /// - in the plane's coordinates the column is the one of before (the same cells over the same
+    ///   point, the bend's change a few units here), so the map is re-placed on the raised plane
+    ///   without a recompose during the row's ease;
+    /// - on the ground the shadow moves away from the sun by the raise times the light's cotangent:
+    ///   the receiver that projects onto the raised plane at that point reads what the march's own
+    ///   ray from it meets in the raised slab, and the receiver under the old plane's shadow is clear
+    ///   (what an un-raised plane under the raised clouds would have shaded);
+    /// - the job's inputs change with the raise, so a height change counts for a recompose;
+    /// - the override hands the carve the raised plane and publishes the same one.
+    #[test]
+    fn the_carve_follows_the_cloud_height_row() {
+        use crate::cloud_archetypes::archetype_plane;
+        use crate::cloud_shadows::{archetype_shadow_plane, projected_uv, PLANE_ABOVE_GROUND};
+        let inputs = CarveInputs::constant(128, [0, 0, 0, 0], [128, 128], 102);
+        let side = ARCHETYPE_SIZE as usize;
+        let mut rg = plain_maps();
+        for layer in &mut rg {
+            for (j, px) in layer.iter_mut().enumerate() {
+                if j % side >= 8 {
+                    *px = [0, 128];
+                }
+            }
+        }
+        let (cover_plane, lift) = (10_000.0f32, 0.0f32);
+        let raise = crate::cloud_height::raise_for(crate::cloud_height::CHOICES[1].1, PLANE_ABOVE_GROUND);
+        assert_eq!(raise, 10_000.0, "High raises the base by half the plane's height");
+        let at = |r: f32| {
+            let p = archetype_plane(cover_plane, PLANE_ABOVE_GROUND, lift, r);
+            let u = CloudArchetypeUniform { domain: Vec4::new(p.plane_height, 20_000.0, p.shell_radius, 620_000.0), ..plain_uniform() };
+            let light = Vec3::new(0.6, 0.8, 0.0);
+            let geom = ColumnGeom { cam_xz: Vec2::ZERO, plane_y: archetype_shadow_plane(cover_plane, lift, r), light, steps: steps_for(u.domain.y, light.y) };
+            assert_eq!(geom.plane_y, u.domain.x, "the plane traced from is the slab's floor at the camera");
+            (u, geom)
+        };
+        let (u0, g0) = at(0.0);
+        let (u1, g1) = at(raise);
+        assert_eq!((g0.plane_y, g1.plane_y), (10_000.0, 20_000.0));
+        let q = Vec2::new(-4_000.0, 1_000.0);
+        let before = inputs.column(&rg, &u0, q, &g0);
+        let raised = inputs.column(&rg, &u1, q, &g1);
+        assert!(before > 0.5, "the strip's shadow at the point: {before}");
+        assert!((raised - before).abs() <= 0.01 * before, "the same column in the plane's coordinates: {raised} against {before}");
+        // On the ground (y 0): the receiver that reads the point through the raised plane, 0.75 x
+        // 20,000 to -x, against the march's ray from it (a column traced from the receiver itself).
+        let to_light = g1.light;
+        let lit_from = |plane: f32| Vec3::new(q.x - 0.75 * plane, 0.0, q.y);
+        let p1 = lit_from(g1.plane_y);
+        let hit = projected_uv(p1, to_light, g1.plane_y, Vec2::ONE, Vec2::ZERO).expect("under the plane");
+        assert!((hit - q).length() < 0.5, "the receiver projects onto the point: {hit}");
+        let ray = inputs.column(&rg, &u1, Vec2::new(p1.x, p1.z), &ColumnGeom { plane_y: p1.y, ..g1 });
+        assert!((ray - raised).abs() <= 1e-3 * (1.0 + raised), "the carved column is the receiver's own ray: {raised} against {ray}");
+        // The receiver under the un-raised plane's shadow (7,500 units nearer the sun): its ray
+        // passes under the raised strip.
+        let p0 = lit_from(g0.plane_y);
+        let old = inputs.column(&rg, &u1, Vec2::new(p0.x, p0.z), &ColumnGeom { plane_y: p0.y, ..g1 });
+        assert!(old < 0.5 * raised, "the old place is clear under the raised clouds: {old} against {raised}");
+        // A height change is new input for the carve (`CarveSchedule::due`'s `unchanged`).
+        assert_ne!((u0, g0), (u1, g1));
+        let src = include_str!("cloud_shadows.rs").replace('\r', "");
+        let body = &src[src.find("pub(crate) fn override_archetype_cloud_shadows(").expect("the override")..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        assert!(body.contains("let plane_height = archetype_shadow_plane(base_plane, total_lift, raise);"), "the raised plane");
+        assert!(body.contains("carve_ground(&mut cache, &archetypes, uniform, cam_xz, plane_height,"), "handed to the carve");
+        assert!(body.contains("        plane_height,\n"), "and published");
+        assert!(!body.contains("base_plane + total_lift"), "no un-raised plane left");
+    }
+
     /// The column follows the straight ray through the bent shell: where it enters and leaves the
     /// slab `arch_above` is 0 and the slab's height on the ray itself (the old placement moved the
     /// samples off the ray by the shell's drop times the tilt: about 5,800 units 70,000 from the

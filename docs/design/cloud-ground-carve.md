@@ -316,6 +316,8 @@ for the 1M-texel upsample.
   `a_composition_of_an_epoch_gone_by_is_discarded`, `nothing_is_composed_again_for_nothing`,
   `the_column_samples_on_its_ray_under_a_bend` (a thin layer in one strip under a shell of radius
   1e6: shaded where the ray meets the dropped layer, not where the first cut put it),
+  `the_carve_follows_the_cloud_height_row` (the raised plane, below: "Cloud height (#8151) merged
+  in"),
   cloud_shadows.rs `the_carved_map_is_held_on_a_snaps_frame_in_source_order`,
   `a_failed_carve_taken_by_a_forget_still_ends_the_carve`,
   `the_aids_parse` (cloud_archetypes.rs: `a_frozen_clock_snaps_every_frame_but_only_a_change_counts`),
@@ -407,3 +409,53 @@ leaves the slot and at exit). This branch times the envelope and the carved map 
 thread (`GroundComposeStats`, `report_ground_compose`). Kept both, the envelope is counted twice
 under two names. When both meet: one resource, this branch's (it covers both maps and the compute
 pool), taking from that commit the write time and the summary when the map leaves the slot.
+
+## Cloud height (#8151) merged in
+
+Upstream #8151 (the Cloud height row, head c21bba6895) came in through `cloud-transitions-5492-fix`
+(#8079), merged into this branch on 15 Dec 2026. The row raises the archetype slab's base by
+`raise = (factor - 1) x 20,000` over the weather's lift (cloud_archetypes.rs `archetype_plane`; 0 at
+Default, where every value below is the one of before bit for bit). The carve's heights after the
+merge, each the march's:
+
+- **The plane the columns are traced from** (`ColumnGeom.plane_y`) and **the published plane** are
+  one value, `archetype_shadow_plane(base_plane, total_lift, raise)` (cloud_shadows.rs
+  `override_archetype_cloud_shadows`; it was `base_plane + total_lift`, the un-raised plane, which
+  would have put the carved map, the envelope and the receivers' plane under clouds standing higher).
+- **The slab's floor** (`domain.x`) and **the bend's radius** (`domain.z`, from the whole height over
+  the reference) come from the drawn uniform (`drawn_uniform()`), which `update_cloud_archetype_uniform`
+  fills from `archetype_plane` with the raise, as the march reads them; the mirror's `above`
+  (`cell_sigma`) and `shell_crossing` read those two, so they follow by themselves.
+- **The slab's thickness** (`domain.y`, `slab_height`) and the column's samples (`steps_for` of it):
+  the row does not move them.
+- **The lift**: the atmosphere's `total_lift` for the plane, the same value the uniform's lift is.
+- **The envelope** has no height of its own (map space); it is placed at the published plane.
+
+`the_carve_follows_the_cloud_height_row` (cloud_ground_carve.rs) pins it: with High's raise the plane
+traced from equals the slab's floor at the camera, the column in the plane's coordinates is the one at
+Default (within 1 %), the receiver that projects onto a point through the raised plane reads the
+march's own ray from it, the place the un-raised plane would have shaded is clear under the raised
+clouds, the job's inputs change with the raise, and the override hands the raised plane to the carve
+and publishes it.
+
+**During the row's ease** (1.5 real seconds, the raise moving every frame) nothing is recomposed for
+the height as such: the override publishes the new plane each frame it moves (a plane change
+publishes), so the envelope and the carved map shown are re-placed on it at once. That is right
+because the plane and the slab rise together: in the plane's coordinates a column meets the same
+cells (only the bend's radius changes, a drop of `d^2 / 2R` that differs by a few units within the
+region), and on the ground the shadow moves away from the sun by the raise times the light's
+cotangent, as the raised clouds' does. The job's inputs (the uniform and `ColumnGeom`) change with the
+raise, so the next carved composition comes at the usual cadence (`CARVE_SECS`; under a running clock
+the drift changes them every frame anyway). A height change is not counted as a snap [design]: a snap
+forgets the carved map and shows the envelope until the next one lands, a visible change for a map
+that stays right. Known limits [hypothesis, read from the code, not looked at]: the drawn uniform read
+in `Update` is the frame before's, so a composition started during the ease traces from this frame's
+plane through the frame before's slab, one frame's step of the ease apart (at most about 1,000 units
+from Default to Highest at 60 fps, the shadow about 750 units off at a sun of 53 degrees, until the
+next composition; the weather's lift has the same one-frame gap, smaller); and the region is centred
+on the camera's own point of the map, not on where the ground around the camera projects onto the
+plane (`(plane - y) x cot` toward the sun), so with the plane raised that point leaves the part
+of the region that is fully carved (at least 43,750 units from the camera, "The map") at a higher
+sun than before: in fair weather (its 3,500-unit lift) under a sun of about 28 degrees at Default,
+about 62 at Highest; the ground near the camera then reads the band and the envelope. The region is
+not moved for it here.

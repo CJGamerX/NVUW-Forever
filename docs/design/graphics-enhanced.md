@@ -5572,7 +5572,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     veil and the high layer (their offsets above the slab, which the march measures from the base it is
     given), the bend (its radius from the whole height, so the base still meets the reference's
     horizontal at 420,000 units), the lightning strikes (base plus 0.28 to 0.72 of the slab), the
-    archetype ground map's plane (cloud_shadows.rs `archetype_shadow_plane`) and through it the sun
+    archetype ground map's plane (cloud_shadows.rs `archetype_shadow_plane`; the carved ground map's
+    columns are traced from it through the raised slab, docs/design/cloud-ground-carve.md) and through it the sun
     visibility and the light in the air, the cloud image-based light (at its next periodic refresh,
     within 12 frames, physical_ibl.rs) and the water's mirrored clouds (both read the same uniform). The maps' spans do not scale [design]: the clouds keep their real
     size, so higher clouds read smaller and more of them are in view. The height in force is a resource
