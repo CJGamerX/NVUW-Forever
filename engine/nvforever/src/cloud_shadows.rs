@@ -1181,10 +1181,11 @@ pub(crate) fn override_archetype_cloud_shadows(
         uv_scale: Vec2::splat(inv_span),
         uv_offset: drift_uv,
         plane_height,
-        // The ground shadow fades with the clouds over the amounts just above the march's cut
-        // (cloud_archetypes.rs `drawn_share`, #5492), from the producer's strength (our own output
-        // of the frame before already holds the share), or the aid's for the archetype map.
-        strength: crate::cloud_ground_carve::archetype_strength(cache.producer.as_ref().map_or(current.strength, |p| p.strength))
+        // The archetype map's own strength (0.8, the owner's decision of 15 Dec 2026; the flat
+        // layers keep their 0.6), one for the carved region and the envelope alike, faded with the
+        // clouds over the amounts just above the march's cut (cloud_archetypes.rs `drawn_share`,
+        // #5492); the aid's in a dev-aids build.
+        strength: crate::cloud_ground_carve::archetype_strength()
             * crate::cloud_archetypes::drawn_share(mean_cover),
     };
     let moved = (current.uv_offset - out.uv_offset).abs();

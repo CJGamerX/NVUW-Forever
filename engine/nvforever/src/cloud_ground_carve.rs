@@ -56,9 +56,19 @@ pub const MAX_STEPS: u32 = 16;
 /// (cloud_shadow_field.wesl `march_sun_slice`); receivers fade the cloud shadow out under a sine of
 /// 0.10 (sun_visibility.rs `CLOUD_FADE_TO`) [design].
 pub const LY_MIN: f32 = 0.10;
-/// The fair and broken weights' sum at or under which nothing is carved (the march skips the
-/// cells at a deck share of 0.995) [design].
-pub const CELLS_CUT: f32 = 0.005;
+/// The deck's share of the sky at or over which the march evaluates no cells
+/// (`arch_sample_density`; #8203 moves it to `ARCH_CELLS_CUT`, 0.95: docs/design/cloud-ground-carve.md,
+/// "When #8203 is in").
+const CELLS_OFF_AT: f32 = 0.995;
+/// The fair and broken weights' sum at or under which nothing is carved: the march's cells off
+/// [design].
+pub const CELLS_CUT: f32 = 1.0 - CELLS_OFF_AT;
+/// The archetype ground map's strength, the carved region and the envelope beyond it alike, so the
+/// blend band and the carved map's landing after a load show no step in strength
+/// [design, decided by the fork's owner on 15 Dec 2026 from stills at 0.6, 0.8 and 1.0: his eye
+/// preferred 1.0, 0.8 chosen to be safe]. The flat cloud layers keep their 0.6
+/// (cloud_shadows.rs `STRENGTH`).
+pub const ARCHETYPE_STRENGTH: f32 = 0.8;
 /// The envelope's clamp on its optical depth (`compose_ground_envelope`).
 const OPT_MAX: f32 = 1.25;
 /// The depth scale's range for the aid (`NVF_PLAY_DEBUG_CLOUD_GROUND_DEPTH`) [design].
@@ -215,7 +225,7 @@ impl CarveInputs {
     pub fn cell_sigma(&self, rg: &[Vec<[u8; 2]>], u: &CloudArchetypeUniform, pos: Vec3, cam_xz: Vec2) -> f32 {
         let w = u.weights;
         let w_deck = (w.z + w.w).clamp(0.0, 1.0);
-        if w_deck >= 0.995 {
+        if w_deck >= CELLS_OFF_AT {
             return 0.0;
         }
         let domain_h = u.domain.y.max(1.0);
@@ -349,12 +359,7 @@ impl CarveInputs {
             * smoothstep(0.0, base_ramp, above_c)
             * edge.dens
             * thin_keep(u.lab16, d_cap);
-        // The cells' share of the sky beside the deck (`arch_sample_density`).
-        if w_deck <= DECK_CUT {
-            return sigma;
-        }
-        let cell_base_blend = mix(1.0, smoothstep(0.0, 2200.0, above), smoothstep(0.20, 0.55, w_deck));
-        (1.0 - w_deck) * sigma * cell_base_blend
+        sigma * cells_share(w_deck, above)
     }
 
     /// The optical depth along the light through the slab of the ray that crosses the receivers'
@@ -379,6 +384,18 @@ impl CarveInputs {
         }
         tau * da / ly
     }
+}
+
+/// The cells' share of the density beside the deck at `above` over the floor for the deck's share
+/// `w_deck` (`arch_sample_density`): 1 at or under the deck cut, else `(1 - w_deck)` times the
+/// base's blend. The one place #8203's cell cutoff changes (docs/design/cloud-ground-carve.md,
+/// "When #8203 is in").
+fn cells_share(w_deck: f32, above: f32) -> f32 {
+    if w_deck <= DECK_CUT {
+        return 1.0;
+    }
+    let cell_base_blend = mix(1.0, smoothstep(0.0, 2200.0, above), smoothstep(0.20, 0.55, w_deck));
+    (1.0 - w_deck) * cell_base_blend
 }
 
 /// One cloud's edge and body terms (`arch_edge_terms`).
@@ -687,9 +704,9 @@ pub fn parse_ground_strength(text: Option<&str>) -> Option<f32> {
     text.and_then(|t| t.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
 }
 
-/// The archetype ground map's strength: the aid's (dev-aids builds only; logged once) or `shipped`
-/// (the producer's, the flat layers' 0.6, which stays theirs).
-pub fn archetype_strength(shipped: f32) -> f32 {
+/// The archetype ground map's strength: the aid's (dev-aids builds only; logged once) or
+/// [`ARCHETYPE_STRENGTH`] (0.8; the flat layers keep their own 0.6).
+pub fn archetype_strength() -> f32 {
     static AID: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     let aid = *AID.get_or_init(|| {
         let v = parse_ground_strength(crate::dev_aids::var("NVF_PLAY_DEBUG_CLOUD_GROUND_STRENGTH").as_deref());
@@ -698,7 +715,7 @@ pub fn archetype_strength(shipped: f32) -> f32 {
         }
         v
     });
-    aid.unwrap_or(shipped)
+    aid.unwrap_or(ARCHETYPE_STRENGTH)
 }
 
 /// The aid's depth scale (`NVF_PLAY_DEBUG_CLOUD_GROUND_DEPTH`, held to 0.25..4): `None` unset or
@@ -961,6 +978,21 @@ mod tests {
         s.reset();
         assert_eq!(s, CarveSchedule::default());
         assert!(s.due(9, 4.1, false));
+    }
+
+    /// The owner's decision of 15 Dec 2026: the archetype ground map at 0.8, the flat layers at 0.6;
+    /// one strength for the whole published map (the override takes it, not the producer's).
+    #[test]
+    fn the_archetype_map_ships_at_its_own_strength() {
+        assert_eq!(ARCHETYPE_STRENGTH, 0.8);
+        assert_eq!(crate::cloud_shadows::STRENGTH, 0.6, "the flat layers keep theirs");
+        let src = include_str!("cloud_shadows.rs").replace('\r', "");
+        let body = &src[src.find("pub(crate) fn override_archetype_cloud_shadows(").expect("the override")..];
+        assert!(body.contains("strength: crate::cloud_ground_carve::archetype_strength()\n            * crate::cloud_archetypes::drawn_share(mean_cover),"));
+        // The cells' share: whole under the deck cut, none from the march's cell cutoff.
+        assert_eq!(cells_share(0.0, 100.0), 1.0);
+        assert!((cells_share(0.5, 5_000.0) - 0.5).abs() < 1e-6);
+        assert_eq!(CELLS_CUT, 1.0 - CELLS_OFF_AT);
     }
 
     #[test]
