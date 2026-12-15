@@ -40,7 +40,7 @@ pub(super) struct Scan {
 
 impl Scan {
     fn covers(&self, name: &str) -> bool {
-        self.folders.contains_key(name) || self.gone.contains_key(&name.to_ascii_lowercase())
+        self.folders.keys().any(|k| k.eq_ignore_ascii_case(name)) || self.gone.contains_key(&name.to_ascii_lowercase())
     }
 }
 
@@ -58,7 +58,14 @@ pub(super) fn scan(home: &EngineHome, game: Option<&GameInstall>, names: &[Strin
             }
             Some(found) => {
                 out.found = found.clone();
-                out.new_folders = found.into_iter().filter(|f| !names.iter().any(|n| n.eq_ignore_ascii_case(f))).collect();
+                // A row may name its folder in another letter case than the disk does; the
+                // scan goes by the disk's name, so the folder is found and keyed by it.
+                for name in &mut all {
+                    if let Some(disk) = found.iter().find(|f| f.eq_ignore_ascii_case(name)) {
+                        *name = disk.clone();
+                    }
+                }
+                out.new_folders = found.iter().filter(|f| !names.iter().any(|n| n.eq_ignore_ascii_case(f))).cloned().collect();
                 all.extend(out.new_folders.iter().cloned());
             }
         }
@@ -86,10 +93,12 @@ pub(super) fn scan(home: &EngineHome, game: Option<&GameInstall>, names: &[Strin
         let note = std::fs::read_to_string(home.root.join("mod-meta").join(&name).join("note.txt")).unwrap_or_default();
         let source = source_line(home, &name);
         let found = plugins::plugins_in_tree(&folder);
-        let mut listed: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
-        listed.sort();
-        // A plugin replaced in place keeps its name: its size and time say so.
-        let stamps: Vec<(u64, Option<std::time::SystemTime>)> = found.iter().map(|(_, p)| std::fs::metadata(p).map_or((0, None), |m| (m.len(), m.modified().ok()))).collect();
+        // Name and stamp together, sorted by name: the order the folder was read in must
+        // not change the print. A plugin replaced in place keeps its name: its size and
+        // time say so.
+        let mut stamped: Vec<(String, (u64, Option<std::time::SystemTime>))> = found.iter().map(|(n, p)| (n.clone(), std::fs::metadata(p).map_or((0, None), |m| (m.len(), m.modified().ok())))).collect();
+        stamped.sort();
+        let (listed, stamps): (Vec<String>, Vec<(u64, Option<std::time::SystemTime>)>) = stamped.into_iter().unzip();
         add(&|h| (&name, &files, kind, &note, &source, &listed, &stamps).hash(h));
         out.folders.insert(name, Folder { files, kind, note, source, plugins: listed });
     }
@@ -180,7 +189,9 @@ impl App {
                 self.mod_missing.insert(key);
                 continue;
             }
-            let Some(f) = folders.remove(&row.name) else { continue };
+            // The folder may be keyed by the disk's letter case, the row by another.
+            let disk_key = folders.keys().find(|k| k.eq_ignore_ascii_case(&row.name)).cloned();
+            let Some(f) = disk_key.and_then(|k| folders.remove(&k)) else { continue };
             if f.plugins.is_empty() {
                 record.remove(&key);
             } else {
@@ -250,9 +261,18 @@ impl App {
         if self.page != Page::Mods {
             self.auto_scan = None;
         }
+        // Coming back to the Mods page is a focus regain of its own: a refresh deferred
+        // while another page was open (or a folder copied in meanwhile) is not lost.
+        let on_mods = self.page == Page::Mods;
+        if on_mods && !self.was_mods {
+            self.auto_wanted = true;
+            self.auto_retries = 0;
+        }
+        self.was_mods = on_mods;
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         if focused && !self.was_focused {
             self.auto_wanted = true;
+            self.auto_retries = 0;
         }
         self.was_focused = focused;
         if self.page != Page::Mods {
@@ -275,10 +295,22 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The thread went away without sending (a panic in the scan): try
+                    // again after a pause, a few times, then wait for the next focus.
                     self.auto_scan = None;
-                    self.auto_wanted = true;
+                    self.auto_retries = self.auto_retries.saturating_add(1);
+                    if self.auto_retries < 5 {
+                        self.auto_wanted = true;
+                        self.auto_retry_in = 60;
+                    } else {
+                        self.auto_wanted = false;
+                    }
                 }
             }
+        }
+        if self.auto_retry_in > 0 {
+            self.auto_retry_in -= 1;
+            return;
         }
         if !self.auto_wanted || self.auto_scan.is_some() {
             return;
@@ -307,6 +339,7 @@ impl App {
             said.push("profiles changed".into());
         }
         if !s.unread {
+            self.auto_retries = 0;
             // The rows moved on while it ran (a rename, an install): scan again.
             if self.mod_rows.iter().any(|r| !r.separator && !s.covers(&r.name) && !s.new_folders.iter().any(|n| n.eq_ignore_ascii_case(&r.name))) {
                 self.auto_wanted = true;
@@ -331,6 +364,14 @@ impl App {
                 if added > 0 {
                     said.push(format!("{added} new plugin{}", if added == 1 { "" } else { "s" }));
                 }
+            }
+        } else {
+            // The mods folder could not be read (it is being replaced, perhaps): try
+            // again after a pause, a few times, then wait for the next focus.
+            self.auto_retries = self.auto_retries.saturating_add(1);
+            if self.auto_retries < 5 {
+                self.auto_wanted = true;
+                self.auto_retry_in = 60;
             }
         }
         if !said.is_empty() && !self.message.as_ref().is_some_and(|(_, bad)| *bad) {
@@ -418,5 +459,18 @@ mod tests {
         assert_eq!(added, 1);
         let seen: Vec<(&str, bool)> = rows.iter().map(|r| (r.name.as_str(), r.on)).collect();
         assert_eq!(seen, [("foo", true), ("Sep", false), ("New", false)]);
+    }
+
+    #[test]
+    fn a_folder_named_in_another_case_than_its_row_is_found_not_gone() {
+        let (home, root) = home("case");
+        std::fs::create_dir_all(home.mods().join("Foo")).unwrap();
+        std::fs::write(home.mods().join("Foo").join("Foo.esp"), b"TES4").unwrap();
+        // The row says `foo`, the disk says `Foo`: a full scan goes by the disk.
+        let s = scan(&home, None, &["foo".to_string()], true);
+        assert!(!s.gone.contains_key("foo"), "the folder is there, in another case");
+        assert_eq!(s.folders["Foo"].plugins, ["Foo.esp"]);
+        assert!(s.covers("foo"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

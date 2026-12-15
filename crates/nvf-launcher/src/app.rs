@@ -280,6 +280,13 @@ pub struct App {
     auto_scan: Option<Receiver<scan::Scan>>,
     /// `notes_gen` when that scan was started.
     auto_gen: u64,
+    /// The Mods page was open at the last frame.
+    was_mods: bool,
+    /// Scans of a refresh by itself that failed in a row (a thread that sent nothing, or a
+    /// mods folder that could not be read); at the limit the refresh waits for the next focus.
+    auto_retries: u8,
+    /// Frames to wait before a failed scan is tried again.
+    auto_retry_in: u32,
     /// What the last scan put on the page said; a scan that says the same changes nothing.
     scan_print: u64,
     /// Plugin name, then the ticked mods that contain it, top of the mod list first.
@@ -1025,6 +1032,9 @@ impl App {
             auto_wanted: false,
             auto_scan: None,
             auto_gen: 0,
+            was_mods: false,
+            auto_retries: 0,
+            auto_retry_in: 0,
             scan_print: 0,
             plugin_folders: HashMap::new(),
             plugin_masters: HashMap::new(),
