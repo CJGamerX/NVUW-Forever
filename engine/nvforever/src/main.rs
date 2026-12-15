@@ -4156,12 +4156,13 @@ fn keys(
 /// - Then the scripts' weather and sky, and the game's clock last (`sky_follows_game`).
 ///
 /// The game's fade, the one the scripts and Code Mods see, is the same with the graphics rows on
-/// or off. Against main, with the rows off too, this order changes one thing: a half-minute step
-/// of the game's clock in the very frame of a script pass that sets a transition time takes that
-/// time (main took it from the next frame, the override being synced after the clock). Nothing
-/// else in `script_weather` or `script_sky` reads an override, and the colours, fog, image-space
-/// adapters and transition time are read by `update_sky` and later, after the whole chain, as
-/// before.
+/// or off, and with them off the same as main's: the clock's steps in `sky_follows_game` take the
+/// transition time synced before this frame's chain, as main's order (the clock before
+/// `sync_weather_visuals`) gave it, so a script pass that sets or clears one times the fades from
+/// the next frame, as on main (test `a_transition_time_times_the_clock_from_the_next_frame_as_main`).
+/// Nothing else in `script_weather` or `script_sky` reads an override, and the colours, fog,
+/// image-space adapters and transition time are read by `update_sky` and later, after the whole
+/// chain, as before.
 pub(crate) fn add_play_sky_chain(app: &mut App) {
     app.add_systems(
         Update,
@@ -4223,7 +4224,20 @@ fn report_script_weather(g: &mut fnv_game::Game<'_>, sky: &sky::SkyState) {
     g.set_shown_weather_sample(sky.fade, sky.weather.classification, sky.prev.is_none());
 }
 
-pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sky::SkyState>, args: Res<Args>, mut shown: Local<Option<f32>>, hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>) {
+pub(crate) fn sky_follows_game(
+    mut sim: ResMut<nvf_play::sim::SimState>,
+    mut sky: ResMut<sky::SkyState>,
+    args: Res<Args>,
+    mut shown: Local<Option<f32>>,
+    mut synced: Local<Option<Option<f32>>>,
+    hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>,
+) {
+    // The transition time the clock's steps take this frame: the one synced before this frame's
+    // chain, as main's order (the clock, then `sync_weather_visuals`) gave it, so a script pass
+    // that sets or clears one times the fades from the next frame, as on main; this frame's is kept
+    // for the next (#5492).
+    let now = sky.weather_visual_overrides.transition_seconds;
+    let step_transition = synced.replace(now).unwrap_or(now);
     // A short fast travel under the player's Improved Weather tweak keeps the weather.
     if let Some(mut h) = hold.filter(|h| h.0) {
         h.0 = false;
@@ -4261,7 +4275,7 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
     if let Ok(c) = sim.world.calendar() {
         sky.note_calendar(&c, sim.world.instance_id());
         if !set_by_hand {
-            sky.follow_game_clock(c.hour, c.days_passed);
+            sky.follow_game_clock_with(c.hour, c.days_passed, step_transition);
         }
     }
     *shown = Some(sky.hour);

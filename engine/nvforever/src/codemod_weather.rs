@@ -549,7 +549,8 @@ pub fn sync_and_fold(
         // below): its folded fog and wind are what the snapshot gives back, the same with the
         // graphics rows on or off. A layer that patches a colour with a weight under 1 or a blend
         // over the base so blends with the game's fade, which in a stretched fade runs up to 90 s
-        // ahead of the drawn one; the fields no layer patches follow the drawn fade [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+        // ahead of the drawn one; the fields no layer patches follow the drawn fade [design, #5492:
+        // the pull request author's decision, 15 Dec 2026].
         let fog_base = sky.game_fog().unwrap_or((500.0, 10_000.0, 1.0));
         let wind_bevy = crate::wind_dust::game_wind_velocity(&sky).unwrap_or(Vec2::ZERO);
         let base = VanillaWeatherBase {

@@ -826,12 +826,15 @@ impl Default for Look {
 
 impl Look {
     /// Take a change of the weather shown from `old` to FormID `to` ([`fade_change`]): a fade from
-    /// the start takes the stretch `stretch_ready`, a turned one keeps its own.
+    /// the start takes the stretch `stretch_ready`, a turned one keeps its own, a change at once
+    /// leaves none. The caller ends a catch-up first ([`SkyState::end_catch_up`]).
     fn change(&mut self, old: &Weather, to: u32, instant: bool, stretch_ready: bool) {
         let (prev, fade, change) = fade_change(self.prev.take(), self.fade, old, to, instant);
         (self.prev, self.fade) = (prev, fade);
-        if change == FadeChange::Started {
-            self.stretched = stretch_ready;
+        match change {
+            FadeChange::Started => self.stretched = stretch_ready,
+            FadeChange::AtOnce => self.stretched = false,
+            FadeChange::TurnedRound => {}
         }
         if !instant {
             self.length_logged = None;
@@ -862,12 +865,14 @@ impl Look {
         }
     }
 
-    /// End the drawn fade at once; whether one was under way.
+    /// End the drawn fade at once; whether one was under way. No stretch is left on it, so the row
+    /// switched off later eases nothing back ([`fade_cadence`]).
     fn finish(&mut self) -> bool {
         let fading = self.prev.take().is_some();
         if fading {
             self.fade = 1.0;
         }
+        (self.stretched, self.catch_up) = (false, None);
         fading
     }
 
@@ -1611,6 +1616,9 @@ impl SkyState {
     /// different outgoing weather for each, and the picture jump as on main [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
     /// The game's fade is never stretched.
     fn fade_to(&mut self, w: Weather, instant: bool) {
+        // A change in the second the drawn fade eases to the game's ends the ease: the drawn fade
+        // takes the game's first, so with the row off the two stay the same [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+        self.end_catch_up();
         let old = std::mem::replace(&mut self.weather, w);
         let to = self.weather.form_id;
         (self.prev, self.fade, _) = fade_change(self.prev.take(), self.fade, &old, to, instant);
@@ -1656,6 +1664,7 @@ impl SkyState {
     /// script's override, else the weather's own, lengthened by 90 real seconds at
     /// [`Self::time_scale_now`] while [`Look::stretched`]. The game's fade takes the same
     /// without the stretch ([`Self::advance_fade`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn look_fade_length_hours(&self) -> f32 {
         fade_length_hours(&self.weather, self.weather_visual_overrides.transition_seconds, self.look.stretched, self.time_scale_now())
     }
@@ -1907,8 +1916,22 @@ impl SkyState {
 
     /// `--play`: the sky shows the game's time of day (GameHour, which the simulation
     /// advances at TimeScale). Steps of half a game minute, so the weather is not
-    /// re-evaluated every frame.
+    /// re-evaluated every frame. The fades' clock steps take the transition time in the sky now
+    /// ([`Self::follow_game_clock_with`]). The play loop calls that one; this is the tests' and the
+    /// tools' way.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn follow_game_clock(&mut self, hour: f32, days_passed: f32) {
+        self.follow_game_clock_with(hour, days_passed, self.weather_visual_overrides.transition_seconds);
+    }
+
+    /// [`Self::follow_game_clock`], the clock's steps of both fades at the transition time
+    /// `step_transition` (a script's SetWeatherTransitionTimeOverride, real seconds; `None`: the
+    /// weathers' own). The play loop passes the one synced before this frame's chain, as main's
+    /// chain order gave the clock (main.rs `sky_follows_game`), so a script pass that sets or
+    /// clears a transition time times the fades from the next frame, as on main; the decisions
+    /// taken when a weather changes (the drawn fade lengthened, its rain latched, ForceWeather) read
+    /// the time in the sky now [design, #5492].
+    pub fn follow_game_clock_with(&mut self, hour: f32, days_passed: f32, step_transition: Option<f32>) {
         self.clock_seen = true;
         let h_now = hour.rem_euclid(24.0);
         let day = days_passed.floor();
@@ -1929,15 +1952,15 @@ impl SkyState {
             let give = (ahead - self.clock_ahead).min(ahead - self.look.fade_given);
             if self.smooth_fade && give > 0.0 && self.look.catch_up.is_none() {
                 self.look.fade_given += give;
-                self.advance_look(give);
+                self.advance_look_with(give, step_transition);
             }
             self.clock_ahead = ahead;
         }
         if whole_day_wait {
             self.days_passed = day;
             self.days_at_step = Some(days_passed);
-            self.advance_fade(total_forward.max(0.0));
-            self.advance_look_skipped((total_forward - self.look.fade_given).max(0.0));
+            self.advance_fade_with(total_forward.max(0.0), step_transition);
+            self.advance_look_skipped((total_forward - self.look.fade_given).max(0.0), step_transition);
             self.set_hour(hour, true);
         } else if (1.0 / 120.0..12.0).contains(&ahead) {
             self.days_passed = day;
@@ -1945,12 +1968,13 @@ impl SkyState {
             // The game's fade at its own rate, as main. The drawn one: a wait, a sleep or a fast
             // travel skips time at the weather's own rate; the half-minute steps of play are
             // watched, at the stretched one.
-            self.advance_fade(ahead);
+            self.advance_fade_with(ahead, step_transition);
+            // Skipped or watched by the clock's step itself, not by what smooth readings left of it.
             let hours = (ahead - self.look.fade_given).max(0.0);
-            if hours >= fade_skip_hours(self.time_scale_now()) {
-                self.advance_look_skipped(hours);
+            if ahead >= fade_skip_hours(self.time_scale_now()) {
+                self.advance_look_skipped(hours, step_transition);
             } else {
-                self.advance_look(hours);
+                self.advance_look_with(hours, step_transition);
             }
             self.set_hour(hour, false);
         } else if ahead >= 12.0 {
@@ -1994,8 +2018,13 @@ impl SkyState {
     /// Advance the game's weather fade by `hours` of game time at the weather's own rate or a
     /// script's transition time, as main: never stretched, whatever is drawn [design, #5492].
     fn advance_fade(&mut self, hours: f32) {
+        self.advance_fade_with(hours, self.weather_visual_overrides.transition_seconds);
+    }
+
+    /// [`Self::advance_fade`] at the transition time `transition` ([`Self::follow_game_clock_with`]).
+    fn advance_fade_with(&mut self, hours: f32, transition: Option<f32>) {
         if self.prev.is_some() {
-            let length = fade_length_hours(&self.weather, self.weather_visual_overrides.transition_seconds, false, self.time_scale_now());
+            let length = fade_length_hours(&self.weather, transition, false, self.time_scale_now());
             self.fade = if length > 0.0 { (self.fade + hours / length).min(1.0) } else { 1.0 };
             if self.fade >= 1.0 {
                 self.prev = None;
@@ -2012,10 +2041,15 @@ impl SkyState {
     /// included); a fade never stretched logs nothing, as before [design, #5492]. Still while it
     /// catches up with the game's ([`Look::catch_up`]).
     fn advance_look(&mut self, hours: f32) {
+        self.advance_look_with(hours, self.weather_visual_overrides.transition_seconds);
+    }
+
+    /// [`Self::advance_look`] at the transition time `transition` ([`Self::follow_game_clock_with`]).
+    fn advance_look_with(&mut self, hours: f32, transition: Option<f32>) {
         if self.look.prev.is_none() || self.look.catch_up.is_some() {
             return;
         }
-        let length = self.look_fade_length_hours();
+        let length = fade_length_hours(&self.weather, transition, self.look.stretched, self.time_scale_now());
         if self.look.length_logged != Some(length) && (self.look.stretched || self.look.length_logged.is_some()) {
             let real = fade_length_words(length, self.time_scale_now());
             match self.look.length_logged {
@@ -2031,9 +2065,14 @@ impl SkyState {
     /// [`fade_skip_hours`] or more in one step) at the weather's own rate, as the game's: the 90 s
     /// of the stretch are for watching, so a wait or a trip longer than the record's fade still
     /// ends it [design, #5492].
-    fn advance_look_skipped(&mut self, hours: f32) {
-        if self.look.prev.is_some() && self.look.catch_up.is_none() {
-            let length = fade_length_hours(&self.weather, self.weather_visual_overrides.transition_seconds, false, self.time_scale_now());
+    /// A skip in the second the drawn fade eases to the game's ([`Look::catch_up`]) ends the ease
+    /// instead: the screen is away for a wait, a sleep or a trip, and the drawn fade takes the
+    /// game's, which the skip has moved already [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+    fn advance_look_skipped(&mut self, hours: f32, transition: Option<f32>) {
+        if self.look.catch_up.is_some() {
+            self.end_catch_up();
+        } else if self.look.prev.is_some() {
+            let length = fade_length_hours(&self.weather, transition, false, self.time_scale_now());
             self.advance_look_over(hours, length);
         }
     }
@@ -2069,23 +2108,32 @@ impl SkyState {
     /// ease the drawn fade to the game's over [`LOOK_CATCH_UP_SECS`], `dt` real seconds at a time,
     /// with no snap and no change counted at once [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
     /// Possible without a jump while both fade from the same weather (the drawn fraction eases to
-    /// the game's), while only the drawn one fades (to 1) and while only the game's does (the drawn
-    /// one takes its outgoing weather at 1 and eases down). When they fade from different weathers
+    /// the game's) and while only the drawn one fades (to 1); a drawn fade already over is left
+    /// settled, never eased back towards the game's outgoing weather. When they fade from different weathers
     /// (a third weather taken in a stretched fade, each by its own fraction) no single drawn fade
-    /// leads from one to the other without a jump: that case is open (#5492); the drawn fade then
-    /// goes on by itself at the weather's own rate, as the row's turn did before, and the two meet
-    /// when both are over.
+    /// leads from one to the other without a jump: the drawn fade then goes on by itself at the
+    /// weather's own rate, and the two meet when both are over [design, #5492: the pull request
+    /// author's decision, 15 Dec 2026].
+    /// End a catch-up under way ([`Look::catch_up`]) at once: the drawn fade takes the game's to the
+    /// bit. Nothing when none is under way.
+    fn end_catch_up(&mut self) {
+        if self.look.catch_up.is_some() {
+            (self.look.prev, self.look.fade) = (self.prev.clone(), self.fade);
+            (self.look.latched, self.look.length_logged, self.look.fade_given, self.look.catch_up) = (false, None, 0.0, None);
+            self.changed = true;
+        }
+    }
+
     pub(crate) fn catch_up_look(&mut self, dt: f32) {
         let Some(left) = self.look.catch_up else { return };
         let target = match (&self.look.prev, &self.prev) {
             (Some(l), Some(g)) if l.form_id == g.form_id => self.fade,
             (Some(_), None) => 1.0,
-            (None, Some(g)) => {
-                self.look.prev = Some(g.clone());
-                self.look.fade = 1.0;
-                self.fade
+            // The drawn fade over (a skip, ForceWeather): settled, nothing to ease back.
+            (None, _) => {
+                self.look.catch_up = None;
+                return;
             }
-            (None, None) => 1.0,
             (Some(_), Some(_)) => {
                 info!("weather: the row is off and the drawn fade, from another weather than the game's, goes on by itself");
                 self.look.catch_up = None;
@@ -2094,8 +2142,7 @@ impl SkyState {
         };
         if dt >= left || left <= 0.0 || !dt.is_finite() {
             // Caught up: the game's fade to the bit from here on.
-            (self.look.prev, self.look.fade) = (self.prev.clone(), self.fade);
-            (self.look.latched, self.look.length_logged, self.look.fade_given, self.look.catch_up) = (false, None, 0.0, None);
+            self.end_catch_up();
         } else {
             let step = if dt > 0.0 { dt / left } else { 0.0 };
             self.look.fade += (target - self.look.fade) * step;
@@ -4109,9 +4156,12 @@ pub(crate) fn apply_cell_fog_scaled(
 /// dropped to the legacy light, costlier still]. The fade takes it when it starts
 /// ([`SkyState::fade_to`]) and keeps it: the march drawn and the cloud amount it is chosen by do
 /// not turn it, since the stretch's curve moves that amount (a fade from or to a weather of
-/// almost no cover had the marches and the rate take turns). The row switched off ends a stretch
-/// in a fade, which keeps its fraction, only its rate changing, its next step logging the new
-/// length. Run wherever the sky runs (main.rs: before a script's weather and the game's clock are
+/// almost no cover had the marches and the rate take turns). The row switched off ends a stretch:
+/// a drawn fade under way then eases to the game's over [`LOOK_CATCH_UP_SECS`] of `Time`
+/// ([`SkyState::catch_up_look`]; at once without a clock), a settled one is left as it is, and
+/// the row back on within that second ends the ease where it stands [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+/// The game's fade, the one scripts read, has no stretch and no cadence of its own here: it takes
+/// the clock's half-minute steps. Run wherever the sky runs (main.rs: before a script's weather and the game's clock are
 /// read under `--play`, so a fade started in the frame the row turns takes this frame's row,
 /// before `update_sky` otherwise), so the time-lapse of `--explore` stretches as play does.
 pub fn fade_cadence(
@@ -4134,7 +4184,12 @@ pub fn fade_cadence(
     // second ([`SkyState::catch_up_look`]). Without a clock (a test's world) it is caught up at once.
     if !row && sky.look.stretched {
         sky.look.stretched = false;
-        sky.look.catch_up = Some(LOOK_CATCH_UP_SECS);
+        if sky.look.prev.is_some() {
+            sky.look.catch_up = Some(LOOK_CATCH_UP_SECS);
+        }
+    }
+    if row && sky.look.catch_up.is_some() {
+        sky.look.catch_up = None;
     }
     if sky.look.catch_up.is_some() {
         let dt = time.map_or(LOOK_CATCH_UP_SECS, |t| t.delta_secs());
@@ -5528,6 +5583,7 @@ mod tests {
         let mut sky = region_fade();
         sky.set_hour(sky.hour, true);
         assert!(sky.look.prev.is_none() && sky.look.fade == 1.0 && sky.prev.is_none() && sky.fade == 1.0);
+        assert!(!sky.look.stretched, "no stretch left");
         assert_eq!(sky.instant_changes, 8);
         sky.set_hour(sky.hour, true);
         assert_eq!(sky.instant_changes, 8, "no fade under way: nothing counted");
@@ -5818,6 +5874,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A row-on sky of [`lockstep_apps`] with `Time`, in a stretched fade to 0x1234 that `steps`
+    /// half-minute steps of 0.009 game hours have moved (the game's fade 0.036 a step, the drawn
+    /// one 0.009).
+    fn stretched_app(steps: u32) -> App {
+        let (mut app, _) = lockstep_apps();
+        app.insert_resource(Time::<()>::default());
+        let mut sky = app.world_mut().resource_mut::<SkyState>();
+        sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
+        for k in 1..=steps {
+            sky.follow_game_clock(12.0 + 0.009 * k as f32, 25.0);
+        }
+        assert!(sky.look.stretched && sky.look.prev.is_some());
+        app
+    }
+
+    /// Switch the row of `app` and run `frames` frames of `secs` real seconds each.
+    fn row_frames(app: &mut App, row: bool, frames: u32, secs: f32) {
+        app.world_mut().resource_mut::<crate::graphics::Graphics>().volumetric_clouds = row;
+        for _ in 0..frames {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(secs));
+            app.update();
+        }
+    }
+
+    /// #5492: a drawn fade ended at once (ForceWeather to the weather fading in under the stretch)
+    /// keeps no stretch, so the row switched off later eases nothing back towards the game's fade;
+    /// a settled drawn fade (its stretched fade over) arms no ease and marks nothing changed.
+    #[test]
+    fn the_row_off_eases_nothing_once_the_drawn_fade_is_over() {
+        let mut app = stretched_app(5);
+        app.world_mut().resource_mut::<SkyState>().script_weather(Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() }, [None; 6], true, true);
+        {
+            let s = app.world().resource::<SkyState>();
+            assert!(s.look.prev.is_none() && !s.look.stretched && s.prev.is_some(), "the drawn fade ended, the game's goes on");
+        }
+        row_frames(&mut app, false, 3, 0.25);
+        let s = app.world().resource::<SkyState>();
+        assert!(s.look.catch_up.is_none() && s.look.prev.is_none() && s.look.fade == 1.0, "settled, not eased back");
+        // A stretched fade over by itself: the row off arms nothing.
+        let mut app = stretched_app(5);
+        app.world_mut().resource_mut::<SkyState>().follow_game_clock(13.5, 25.0);
+        {
+            let mut s = app.world_mut().resource_mut::<SkyState>();
+            assert!(s.look.prev.is_none() && s.prev.is_none() && s.look.stretched, "both over, the stretch kept for the clouds' tail");
+            s.changed = false;
+        }
+        row_frames(&mut app, false, 1, 0.25);
+        let s = app.world().resource::<SkyState>();
+        assert!(s.look.catch_up.is_none() && !s.look.stretched && !s.changed, "no ease, nothing changed");
+    }
+
+    /// #5492: in the second the drawn fade eases to the game's, a weather change, a skip (a wait)
+    /// and the row back on end the ease: the change and the skip with the drawn fade taking the
+    /// game's first (so with the row off the two stay the same), the row on where it stands.
+    #[test]
+    fn a_change_a_skip_or_the_row_on_ends_the_ease() {
+        let eased = || {
+            let mut app = stretched_app(5);
+            row_frames(&mut app, false, 1, 0.25);
+            let s = app.world().resource::<SkyState>();
+            assert!(s.look.catch_up.is_some() && s.look.fade < s.fade, "easing");
+            app
+        };
+        let same = |app: &App, what: &str| {
+            let s = app.world().resource::<SkyState>();
+            assert!(s.look.catch_up.is_none() && s.look.prev == s.prev && s.look.fade.to_bits() == s.fade.to_bits(), "{what}: the game's fade, {} against {}", s.look.fade, s.fade);
+        };
+        let mut app = eased();
+        app.world_mut().resource_mut::<SkyState>().script_weather(Weather { form_id: 0x5678, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
+        same(&app, "a change");
+        let mut app = eased();
+        app.world_mut().resource_mut::<SkyState>().follow_game_clock(12.2, 25.0);
+        same(&app, "a skip");
+        let mut app = eased();
+        let before = app.world().resource::<SkyState>().look.fade;
+        row_frames(&mut app, true, 1, 0.25);
+        let s = app.world().resource::<SkyState>();
+        assert!(s.look.catch_up.is_none() && s.look.fade == before && s.look.fade < s.fade, "the row on: where it stands");
+    }
+
+    /// #5492: whether the clock's step is a skip is the step's own length, not what smooth
+    /// readings left of it: a step of 0.052 game hours after 0.008 given smoothly is skipped
+    /// (record's rate), though only 0.044 is left to give.
+    #[test]
+    fn a_skip_after_smooth_readings_is_the_steps_own_length() {
+        let mut sky = fading_sky();
+        (sky.smooth_fade, sky.look.stretched) = (true, true);
+        sky.follow_game_clock(12.008, 25.0);
+        assert!((sky.look.fade - 0.008).abs() < 1e-5, "smooth, stretched: {}", sky.look.fade);
+        sky.follow_game_clock(12.052, 25.0);
+        assert!(0.052 >= fade_skip_hours(30.0) && 0.044 < fade_skip_hours(30.0));
+        assert!((sky.look.fade - (0.008 + 0.044 / 0.25)).abs() < 1e-4, "the rest at the record's rate: {}", sky.look.fade);
+        assert!((sky.fade - 0.052 / 0.25).abs() < 1e-4, "the game's: {}", sky.fade);
     }
 
     /// #5492: the drawn fade's ease to the game's when they fade from different weathers (a third
