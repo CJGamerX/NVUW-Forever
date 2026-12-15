@@ -633,7 +633,17 @@ pub fn carve_workers() -> usize {
 pub struct CarveSchedule {
     /// The image holds a carved map for the clouds as they are (since the last reset).
     pub ready: bool,
-    in_flight: bool,
+    /// The epoch the composition in flight was started in. A reset begins a new epoch and keeps
+    /// what is in flight: a composition is one synchronous block on the compute pool that dropping
+    /// its task cannot stop, so it runs to its end, nothing else starts meanwhile (one at a time),
+    /// and it is discarded when it lands ([`Self::landed`]).
+    in_flight: Option<u32>,
+    epoch: u32,
+    /// The march's uniform of this frame is from before the last reset: it is set in `PostUpdate`
+    /// (cloud_archetypes.rs `update_cloud_archetype_uniform`), so on the frame the clouds snap the
+    /// one read in `Update` is still the old weather's, place's or clock's. Nothing starts until
+    /// the next frame ([`Self::new_frame`]).
+    stale_uniform: bool,
     started_at: Option<f64>,
     /// The envelope generation the last composition started from.
     env_gen: Option<u64>,
@@ -642,34 +652,60 @@ pub struct CarveSchedule {
 }
 
 impl CarveSchedule {
-    /// Forget the map and any job (a snap, the archetype march stopping, nothing to carve).
+    /// Forget the map (a snap, the archetype march stopping, nothing to carve): a new epoch, so a
+    /// composition in flight is discarded when it lands, and nothing starts this frame.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self { in_flight: self.in_flight, epoch: self.epoch.wrapping_add(1), stale_uniform: true, ..Self::default() };
+    }
+
+    /// A new frame: the march's uniform read now was set after any reset of an earlier frame.
+    pub fn new_frame(&mut self) {
+        self.stale_uniform = false;
     }
 
     /// Whether to start a composition now (`now` real seconds) from envelope generation `env_gen`,
-    /// the camera's region having `moved`: never while one is in flight; the first after a reset at
-    /// once; a new envelope or a moved region [`CARVE_FOLLOW_SECS`] after the last start; else
-    /// every [`CARVE_SECS`]; never sooner than `GROUND_RECOMPOSE_SECS` after the last start.
-    pub fn due(&self, env_gen: u64, now: f64, moved: bool) -> bool {
-        if self.in_flight {
+    /// the camera's region having `moved`, the job's other inputs (the march's uniform, the
+    /// column's geometry) `unchanged` since the last start: never while one is in flight (also
+    /// one of an epoch gone by) or on the frame of a reset; the first after a reset at once
+    /// (the frame after); a new envelope or a moved region [`CARVE_FOLLOW_SECS`] after the last
+    /// start; nothing when every input is the last composition's (a frozen scroll clock with the
+    /// camera and the sun still: it would compose the same map); else every [`CARVE_SECS`], also
+    /// after one that found nothing to carve; never sooner than `GROUND_RECOMPOSE_SECS` after the
+    /// last start.
+    pub fn due(&self, env_gen: u64, now: f64, moved: bool, unchanged: bool) -> bool {
+        if self.in_flight.is_some() || self.stale_uniform {
             return false;
         }
         let Some(last_gen) = self.env_gen else { return true };
+        let new_envelope = last_gen != env_gen;
+        if unchanged && !new_envelope && !moved {
+            return false;
+        }
         let since = self.started_at.map_or(f64::INFINITY, |t| now - t);
-        let wait = if last_gen != env_gen || moved || !self.ready { CARVE_FOLLOW_SECS } else { CARVE_SECS };
+        let wait = if new_envelope || moved { CARVE_FOLLOW_SECS } else { CARVE_SECS };
         since >= wait.max(crate::cloud_shadows::GROUND_RECOMPOSE_SECS)
     }
 
     pub fn started(&mut self, env_gen: u64, now: f64, centre: [i64; 2]) {
-        (self.in_flight, self.started_at, self.env_gen, self.centre) = (true, Some(now), Some(env_gen), Some(centre));
+        (self.in_flight, self.started_at, self.env_gen, self.centre) = (Some(self.epoch), Some(now), Some(env_gen), Some(centre));
     }
 
-    /// The composition in flight landed: the image holds it unless there was nothing to carve.
-    pub fn landed(&mut self, carved: bool) {
-        self.in_flight = false;
-        self.ready = carved;
+    /// The composition in flight landed: whether it is of this epoch (else it is for terms gone by
+    /// and is discarded). The image holds one of this epoch unless there was nothing to carve.
+    pub fn landed(&mut self, carved: bool) -> bool {
+        let fresh = self.in_flight.take() == Some(self.epoch);
+        if fresh {
+            self.ready = carved;
+        }
+        fresh
     }
+}
+
+/// Whether the sun is high enough for the ground to show a cloud shadow: the receivers fade it out
+/// to nothing at a sine of [`crate::sun_visibility::CLOUD_FADE_FROM`] (sun_visibility.wesl
+/// `nvf_cloud_weather`), so under it no carved map is composed.
+pub fn sun_casts(light_y: f32) -> bool {
+    light_y > crate::sun_visibility::CLOUD_FADE_FROM
 }
 
 /// Which ground map the archetype march's shadows take (`NVF_PLAY_DEBUG_CLOUD_GROUND`, dev-aids
@@ -762,24 +798,25 @@ impl ComposeTimes {
     }
 }
 
-/// The archetype ground maps' composition times this run (the envelope's and the carved one's),
-/// summed up at exit ([`report_ground_compose`]) [the maintainer's review of #7861 asked for the
-/// compose time].
+/// The archetype ground maps' composition times this run (the envelope's, the carved one's and
+/// the carved compositions that found nothing to carve in the region), summed up at exit
+/// ([`report_ground_compose`]) [the maintainer's review of #7861 asked for the compose time].
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
 pub struct GroundComposeStats {
     pub envelope: ComposeTimes,
     pub carved: ComposeTimes,
+    pub empty: ComposeTimes,
 }
 
 /// The exit summary line after `run_secs` of real time, or `None` when no map was composed. The
 /// carved maps' rate is per minute of the run's real time (its loading included).
 pub fn summary_line(s: &GroundComposeStats, run_secs: f64) -> Option<String> {
-    if s.envelope.count == 0 && s.carved.count == 0 {
+    if s.envelope.count == 0 && s.carved.count == 0 && s.empty.count == 0 {
         return None;
     }
     let per_minute = if run_secs > 0.0 { f64::from(s.carved.count) * 60.0 / run_secs } else { 0.0 };
     Some(format!(
-        "cloud shadows: ground map summary: envelope {} composed, mean {:.1} ms, worst {:.1} ms; carved {} composed ({:.1} a minute over {:.0} s), mean {:.1} ms, worst {:.1} ms",
+        "cloud shadows: ground map summary: envelope {} composed, mean {:.1} ms, worst {:.1} ms; carved {} composed ({:.1} a minute over {:.0} s), mean {:.1} ms, worst {:.1} ms; {} with nothing to carve, mean {:.1} ms",
         s.envelope.count,
         s.envelope.mean_ms(),
         s.envelope.worst_ms,
@@ -787,7 +824,9 @@ pub fn summary_line(s: &GroundComposeStats, run_secs: f64) -> Option<String> {
         per_minute,
         run_secs,
         s.carved.mean_ms(),
-        s.carved.worst_ms
+        s.carved.worst_ms,
+        s.empty.count,
+        s.empty.mean_ms()
     ))
 }
 
@@ -959,25 +998,74 @@ mod tests {
     }
 
     /// The schedule: the first at once, one in flight at a time, every CARVE_SECS, a new envelope or
-    /// a moved region after CARVE_FOLLOW_SECS; a reset forgets everything.
+    /// a moved region after CARVE_FOLLOW_SECS; a reset forgets the map.
     #[test]
     fn the_carved_schedule_follows_its_cadence() {
         let mut s = CarveSchedule::default();
-        assert!(s.due(1, 0.0, false), "the first: at once");
+        assert!(s.due(1, 0.0, false, false), "the first: at once");
         s.started(1, 0.0, [0, 0]);
-        assert!(!s.due(2, 5.0, true), "one in flight");
-        s.landed(true);
+        assert!(!s.due(2, 5.0, true, false), "one in flight");
+        assert!(s.landed(true), "of this epoch");
         assert!(s.ready);
-        assert!(!s.due(1, 1.9, false) && s.due(1, 2.0, false));
-        assert!(!s.due(2, 0.9, false) && s.due(2, 1.0, false), "a new envelope");
-        assert!(s.due(1, 1.0, true), "a moved region");
+        assert!(!s.due(1, 1.9, false, false) && s.due(1, 2.0, false, false));
+        assert!(!s.due(2, 0.9, false, false) && s.due(2, 1.0, false, false), "a new envelope");
+        assert!(s.due(1, 1.0, true, false), "a moved region");
         s.started(2, 3.0, [0, 0]);
-        s.landed(false);
+        assert!(s.landed(false));
         assert!(!s.ready, "nothing carved: not ready");
-        assert!(s.due(2, 4.0, false), "not ready: followed after a second");
         s.reset();
-        assert_eq!(s, CarveSchedule::default());
-        assert!(s.due(9, 4.1, false));
+        assert!(!s.ready && s.centre.is_none());
+        s.new_frame();
+        assert!(s.due(9, 4.1, false, false));
+    }
+
+    /// A snap (finding of the review, 15 Dec 2026): nothing starts on the frame of the reset (the
+    /// march's uniform of that frame is the old one), the frame after at once.
+    #[test]
+    fn nothing_starts_on_the_frame_of_a_snap() {
+        let mut s = CarveSchedule::default();
+        s.started(1, 0.0, [0, 0]);
+        s.landed(true);
+        s.reset();
+        assert!(!s.due(2, 10.0, false, false), "the snap's frame");
+        s.new_frame();
+        assert!(s.due(2, 10.0, false, false), "the frame after");
+        // A frame with no reset does not hold.
+        let mut t = CarveSchedule::default();
+        t.new_frame();
+        assert!(t.due(1, 0.0, false, false));
+    }
+
+    /// A composition in flight at a reset runs to its end and is discarded when it lands; nothing
+    /// else starts meanwhile, so one runs at a time; a later reset discards it as well.
+    #[test]
+    fn a_composition_of_an_epoch_gone_by_is_discarded() {
+        let mut s = CarveSchedule::default();
+        s.started(1, 0.0, [0, 0]);
+        s.reset();
+        s.new_frame();
+        assert!(!s.due(2, 0.5, false, false), "the old one still runs: none beside it");
+        s.reset();
+        s.new_frame();
+        assert!(!s.landed(true), "for terms gone by: discarded");
+        assert!(!s.ready, "nothing published from it");
+        assert!(s.due(2, 0.6, false, false), "then a new one at once");
+        s.started(2, 0.6, [0, 0]);
+        assert!(s.landed(true) && s.ready);
+    }
+
+    /// The cadence when there is nothing new: a region with nothing to carve waits the long
+    /// interval; a composition whose inputs are all the last one's is not started (a frozen clock
+    /// with the camera and the sun still); none under the receivers' fade.
+    #[test]
+    fn nothing_is_composed_again_for_nothing() {
+        let mut s = CarveSchedule::default();
+        s.started(1, 0.0, [0, 0]);
+        assert!(s.landed(false), "nothing to carve");
+        assert!(!s.due(1, 1.5, false, false) && s.due(1, CARVE_SECS, false, false), "the long interval");
+        assert!(!s.due(1, 60.0, false, true), "the same inputs: never");
+        assert!(s.due(2, 60.0, false, true) && s.due(1, 60.0, true, true), "a new envelope or region still counts");
+        assert!(!sun_casts(crate::sun_visibility::CLOUD_FADE_FROM) && !sun_casts(0.0) && sun_casts(0.05));
     }
 
     /// The owner's decision of 15 Dec 2026: the archetype ground map at 0.8, the flat layers at 0.6;
@@ -1008,7 +1096,9 @@ mod tests {
         assert_eq!(summary_line(&s, 60.0), None);
         assert!(s.carved.add(120.0) && !s.carved.add(80.0));
         assert_eq!((s.carved.count, s.carved.mean_ms(), s.carved.worst_ms), (2, 100.0, 120.0));
-        assert!(summary_line(&s, 60.0).is_some_and(|l| l.contains("carved 2 composed (2.0 a minute over 60 s), mean 100.0 ms, worst 120.0 ms")));
+        assert!(summary_line(&s, 60.0).is_some_and(|l| l.contains("carved 2 composed (2.0 a minute over 60 s), mean 100.0 ms, worst 120.0 ms; 0 with nothing to carve")));
+        let empty = GroundComposeStats { empty: ComposeTimes { count: 1, total_ms: 50.0, worst_ms: 50.0 }, ..Default::default() };
+        assert!(summary_line(&empty, 60.0).is_some_and(|l| l.contains("; 1 with nothing to carve, mean 50.0 ms")));
     }
 
     /// The baked maps and noise at a fair amount of 0.25 with the shipped look, a 192-texel region

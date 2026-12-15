@@ -942,16 +942,31 @@ pub(crate) struct ArchetypeShadowCache {
 #[derive(Default)]
 pub(crate) struct CarvedGround {
     image: Option<Handle<Image>>,
-    job: Option<Task<crate::cloud_ground_carve::CarvedMap>>,
+    /// The composition in flight: `None` when it failed (a panic caught on the compute pool).
+    job: Option<Task<Option<crate::cloud_ground_carve::CarvedMap>>>,
     schedule: crate::cloud_ground_carve::CarveSchedule,
     shown: bool,
+    /// The last composition's inputs besides the envelope and the region (the march's uniform, the
+    /// column's geometry): one with the same is not started again.
+    last_inputs: Option<(crate::cloud_archetypes::CloudArchetypeUniform, crate::cloud_ground_carve::ColumnGeom)>,
+    /// A composition failed: the envelope alone for the rest of the run (logged once).
+    failed: bool,
 }
 
 impl CarvedGround {
-    /// Forget the carved map and its job: the envelope is published until a new one lands.
+    /// Forget the carved map: the envelope is published until a new one lands. A composition in
+    /// flight runs to its end (dropping its task would not stop it) and is discarded when it lands
+    /// (`CarveSchedule::reset`), so at most one runs.
     fn forget(&mut self) {
-        self.job = None;
         self.schedule.reset();
+        self.last_inputs = None;
+    }
+
+    /// The archetype ground map left the slot (the march stopped, the shadows switched off, an
+    /// interior): forgotten, and no switch is logged on the return.
+    fn stop(&mut self) {
+        self.forget();
+        self.shown = false;
     }
 }
 
@@ -1021,17 +1036,22 @@ pub(crate) fn override_archetype_cloud_shadows(
         // The map is not kept for a return of the march (an interior exit, the row on again, the
         // amount rising past the cut): what it holds and any job in flight are for terms gone by,
         // so the first map after a return is composed at once, as the first ever is (#5492).
-        cache.carved.forget();
+        cache.carved.stop();
         cache.job = None;
         cache.schedule.reset();
         return;
     }
     let (Some(sky), Some(archetypes)) = (sky, archetypes) else { return };
     if sky.interior.is_some() {
+        cache.carved.stop();
         return;
     }
+    // Nothing published: the cloud shadows switched off (Volumetric clouds staying on), indoors or
+    // no cloud layers. The carved map is for the clouds as they were: forgotten, so a return
+    // (another place, another weather) never shows it.
     let Some(current) = published.0.as_ref() else {
         cache.producer = None;
+        cache.carved.stop();
         return;
     };
 
@@ -1119,14 +1139,15 @@ pub(crate) fn override_archetype_cloud_shadows(
     let snapped = atmo.as_deref().is_some_and(|s| s.initialized && s.snapped());
     if snapped {
         cache.job = None;
-        // The carved map is for the clouds gone by too: the envelope until a new one lands. Not
-        // under a frozen scroll clock (`NVF_PLAY_DEBUG_CLOUD_PHASE`), where the atmosphere snaps on
-        // every frame (`CloudAtmosphereState::step`) and the clouds stand still: forgotten each
-        // frame, no carved map ever landed (round 2). A change of the envelope is followed there by
-        // its generation (`CarveSchedule::due`).
-        if frozen_phase().is_none() {
-            cache.carved.forget();
-        }
+    }
+    // The carved map is for the clouds gone by too: the envelope until a new one lands, started
+    // the frame after (the march's uniform of this frame is the old one: `CarveSchedule::reset`).
+    // Only on a snap for a change (`snapped_by_change`): under a frozen scroll clock
+    // (`NVF_PLAY_DEBUG_CLOUD_PHASE`) the atmosphere snaps on every frame and the clouds stand
+    // still, and a carved map forgotten each frame never landed (round 2).
+    cache.carved.schedule.new_frame();
+    if atmo.as_deref().is_some_and(|s| s.initialized && s.snapped_by_change()) {
+        cache.carved.forget();
     }
     match cache.schedule.next(key, real.elapsed_secs_f64(), snapped) {
         GroundCompose::Wait => {}
@@ -1157,6 +1178,7 @@ pub(crate) fn override_archetype_cloud_shadows(
     let cam_xz = cam.single().ok().map(|t| Vec2::new(t.translation().x, t.translation().z));
     let carve_on = crate::cloud_ground_carve::ground_mode() == crate::cloud_ground_carve::GroundMode::Carved
         && weights[0] + weights[1] > crate::cloud_ground_carve::CELLS_CUT
+        && !cache.carved.failed
         && archetypes.carve.is_some()
         && uniform.is_some()
         && cam_xz.is_some()
@@ -1240,10 +1262,25 @@ fn carve_ground(
             h
         }
     };
-    if let Some(map) = cache.carved.job.as_mut().and_then(check_ready) {
+    if let Some(landed) = cache.carved.job.as_mut().and_then(check_ready) {
         cache.carved.job = None;
+        let Some(map) = landed else {
+            // A composition failed (caught on the compute pool): the envelope alone from now on.
+            warn!("cloud shadows: a carved ground map composition failed; the envelope of the archetype maps alone for the rest of the run");
+            cache.carved.failed = true;
+            cache.carved.forget();
+            return handle;
+        };
         let carved = !map.empty;
-        if carved {
+        // Of this epoch, or for terms gone by (a snap, the march stopping, its inputs leaving):
+        // discarded then.
+        let fresh = cache.carved.schedule.landed(carved);
+        if !carved && fresh {
+            if let Some(s) = stats.as_mut() {
+                s.empty.add(map.millis);
+            }
+        }
+        if carved && fresh {
             if let Some(s) = stats.as_mut() {
                 if s.carved.add(map.millis) {
                     info!(
@@ -1263,26 +1300,31 @@ fn carve_ground(
                 img.data = Some(map.bytes);
             }
         }
-        cache.carved.schedule.landed(carved);
     }
     let (Some(u), Some(cam_xz), Some(envelope)) = (uniform, cam_xz, cache.envelope.clone()) else { return handle };
     let (cam_uv, at) = carve::camera_texel(cam_xz, &u);
     let (centre, moved) = carve::region_centre(at, cache.carved.schedule.centre);
-    if cache.carved.schedule.due(cache.env_gen, now, moved) {
-        let light = Vec3::new(u.light_dir.x, u.light_dir.y, u.light_dir.z).normalize_or(Vec3::Y);
+    let light = Vec3::new(u.light_dir.x, u.light_dir.y, u.light_dir.z).normalize_or(Vec3::Y);
+    let geom = carve::ColumnGeom { cam_xz, plane_y: plane_height, light, steps: carve::steps_for(u.domain.y, light.y) };
+    let unchanged = cache.carved.last_inputs == Some((u, geom));
+    // Under the receivers' fade the ground shows no cloud shadow: nothing is composed.
+    if carve::sun_casts(light.y) && cache.carved.schedule.due(cache.env_gen, now, moved, unchanged) {
         let job = carve::CarveJob {
             envelope,
             maps: archetypes.clone(),
             uniform: u,
             cam_uv,
             centre,
-            geom: carve::ColumnGeom { cam_xz, plane_y: plane_height, light, steps: carve::steps_for(u.domain.y, light.y) },
+            geom,
             region: carve::REGION,
             workers: carve::carve_workers(),
             depth: carve::depth_scale(),
         };
         cache.carved.schedule.started(cache.env_gen, now, centre);
-        cache.carved.job = Some(AsyncComputeTaskPool::get().spawn(async move { carve::compose_carved(&job) }));
+        cache.carved.last_inputs = Some((u, geom));
+        // A panic in the composition (its row workers' among them) is caught here, so it does not
+        // come back on the main thread when the task is polled; it lands as `None`.
+        cache.carved.job = Some(AsyncComputeTaskPool::get().spawn(async move { std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| carve::compose_carved(&job))).ok() }));
     }
     handle
 }
