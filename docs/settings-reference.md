@@ -2189,19 +2189,23 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 - On the page: On: light bounces around rooms; outdoors only with its own row on (not with
   Physical lighting yet). Needs ray tracing. Takes effect at the next start.
 - In full: Lamp and Pip-Boy light bounce around rooms. Indoors, each room's bounce light is
-  solved on the GPU by ray tracing under its
-  loading screen (the screen waits for it up to 1.5 s, else the visit keeps the stock
-  light), and a lamp switched, moved or recoloured, or the Pip-Boy light, lights the room
-  again in play. Outdoors, with Bounce light outdoors on, a grid around the camera measures
-  how much of the sky each spot sees and takes the sky's light away where it is hidden
-  (alleys, porches, under roofs); not under Physical lighting yet. Needs a GPU and driver
-  with ray queries; on one without them, or short of a limit, the run keeps the stock light
-  and the row says the reason for the rest of the run (nothing is saved of it): while on it
-  can still be turned off, and once off it is greyed, so it cannot be turned on again on that
-  GPU (the same for the other three rows). Under Physical lighting it acts
-  with Reflections on authored materials on or off, and leaves a pack's reflections as they
-  are; with them on, in a view with the reflection cube a NIF surface that is not an authored
-  material gets no indirect light under Physical lighting, hence no bounce either. Read at the start. Off by default and in every preset; the original has no bounce light.
+  solved on the GPU by ray tracing under its loading screen (the screen waits for it up to 1.5
+  s, else the visit keeps the stock light), and a lamp switched, moved or recoloured, or the
+  Pip-Boy light, lights the room again in play. Outdoors, with Bounce light outdoors on, a
+  grid around the camera measures how much of the sky each spot sees and takes the sky's light
+  away where it is hidden (alleys, porches, under roofs); not under Physical lighting yet.
+  Needs a GPU and driver with ray queries; on one without them, or short of a limit, the run
+  keeps the stock light and the row says the reason for the rest of the run (nothing is saved
+  of it): while on it can still be turned off, and once off it is greyed, so it cannot be
+  turned on again on that GPU (the same for the other three rows). On AMD integrated graphics
+  under Windows the four rows say `Off on this graphics driver (known crash)` from the first
+  start (#8069); their note, in place of the row's own, names `rt-ignore-known-crash=1`, a
+  `[Settings]` key of the file alone (no row), which admits that adapter anyway at the
+  player's own risk (the game may crash). Under Physical lighting it acts with Reflections on
+  authored materials on or off, and leaves a pack's reflections as they are; with them on, in
+  a view with the reflection cube a NIF surface that is not an authored material gets no
+  indirect light under Physical lighting, hence no bounce either. Read at the start. Off by
+  default and in every preset; the original has no bounce light.
 - Command-line switches: `--graphics-only` (`rt-bounce-light`)
 - More: docs/design/rtgi-entry.md, docs/design/rtgi-live.md, docs/design/rtgi-volume.md
 - Registered in `engine/nvforever/src/rt_settings.rs`
@@ -2426,6 +2430,25 @@ graphics preset leaves the switch off. Enhanced turns it on.
   `NVF_TEXTURE_SIZE` (a choice's name, or 0, 1, 2) overrides the saved row for a run. The
   original's `iTexMipMapSkip` is not read.
 - Registered in `engine/nvforever/src/texture_size.rs`
+
+### `texture-streaming`: Texture streaming
+
+- On the page: On: world textures load small and sharpen as you get close, which lowers
+  video memory use. Textures may be seen sharpening. Takes effect at the next start.
+- In full: [design] On: a texture a world model asks for first loads two mip levels
+  blurrier than Texture size allows (keeping at least 3 levels), and is reloaded sharper,
+  within about a second, once its object is seen big on screen; while video memory is tight
+  a texture not seen for 10 seconds steps back one level at a time. Landscape, interface,
+  cube map, first-person and Pip-Boy textures load as before. Off by default; no quality
+  preset sets it and a benchmark does not read it. Read once at the start, so a change
+  applies at the next start. Kept in the INI as `1` or `0`. The test aid
+  `NVF_TEXTURE_STREAMING` (`1` on, `0` off) overrides the saved row for a run; it stays
+  off while `NVF_PLAY_TEST_TEXTURE_SWAP` is set. On a GPU that draws the world's materials
+  without bindless textures, streaming stays off whatever the row or the test aid asks, the
+  log says why, and the row is greyed ("Needs a GPU with bindless textures."); with no
+  render device it also stays off, with a warning. Not in the original.
+- More: docs/design/streaming-hitches.md
+- Registered in `engine/nvforever/src/texture_streaming.rs`
 
 ### `anisotropic`: Anisotropic filtering 16x
 
@@ -3351,3 +3374,23 @@ asks for consent to the permission list. Load a game or start a new game to appl
 selection. Config rows for enabled packages come from their `config.toml`. Values are
 saved to `codemods.ini` and delivered to running mods when changed. Only the asset, shader and motion budget
 rows belong to the game-wide settings registry.
+
+[design, #8110] An enabled API 0.4 code mod that requests `net.localhost` or `net.http`
+(`external-bridge`, [code-mods-0.4.md](design/code-mods-0.4.md)) also shows a per-mod
+**Network access** row, **Off** by default even after the mod is enabled. Its detail
+lists the exact `host:port` entries declared in `[network].allow_hosts` inside
+`codemod.toml`. Turning **Network access** on opens a confirmation prompt showing that
+host list and writes a canonical signature of `allow_hosts` to `[CodeModNetworkApproved]`
+in `codemods.ini`; if a mod update changes `allow_hosts`, the saved approval lapses
+automatically and returns to **Off** until re-confirmed. Only cleartext `http://` and
+`ws://` are supported (no automatic redirects). `net.localhost` permits loopback only
+(`127.0.0.0/8`, `::1`, IPv4-mapped `::ffff:127.0.0.0/104`, and loopback UDP telemetry).
+`net.http` permits public hosts only and blocks every non-public IP range after DNS
+resolution: IPv4 `0.0.0.0/8`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`, `192.0.0.0/24` (RFC 6890),
+`198.18.0.0/15` (RFC 2544), `224.0.0.0/4`, `240.0.0.0/4` (RFC 1112), and
+`255.255.255.255`; and IPv6 `::1`, `::`, `ff00::/8`, `fc00::/7`, `fe80::/10`,
+`fec0::/10`, `2001:db8::/32`, IPv4-mapped `::ffff:0:0/96` and IPv4-compatible `::/96`
+when the embedded IPv4 is non-public, IPv4-translated `::ffff:0:0:0/96`, 6to4
+`2002::/16`, NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`, and Teredo
+`2001::/32`.
