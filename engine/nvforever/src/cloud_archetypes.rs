@@ -2464,7 +2464,7 @@ impl CloudMarch {
 /// LUT in force (outdoors, under Physical lighting, the camera's atmospheric fog), the conditions
 /// of [`CloudMarch::decide`] without the medium's trace and the amount, which both follow the
 /// cover. A stretched weather fade is decided from it once, when the fade starts (sky.rs
-/// `fade_cadence`, `SkyState::stretch_fade`): decided from [`CloudMarch`], the stretch and the
+/// `fade_cadence`, `sky::Look::stretched`, the drawn fade's): decided from [`CloudMarch`], the stretch and the
 /// shaped curve it brings fed back on the amount the march is chosen by, and in a fade from or
 /// to a weather of almost no cover the marches and the fade's rate took turns [design, #5492].
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2487,7 +2487,7 @@ fn follow_cloud_march(
     if *march != now {
         // With the amount it was chosen at and the weather fade's fraction (1 with none under
         // way), so a handover in a fade can be placed in it (#5492).
-        let fade = sky.as_deref().map_or(1.0, |s| if s.prev.is_some() { s.fade } else { 1.0 });
+        let fade = sky.as_deref().map_or(1.0, |s| if s.look.prev.is_some() { s.look.fade } else { 1.0 });
         info!("volumetric clouds: drawn by {} (cloud amount {amount:.4}, fade {fade:.3})", now.line());
         *march = now;
     }
@@ -3117,11 +3117,11 @@ pub(crate) fn cloud_fade_shares(fade: f32, cur_cls: u8, prev_cls: u8, curve: f32
 }
 
 /// The [`CloudLab::fadecurve`] the cloud terms take now: the lab's in a stretched fade of the
-/// lengthened length (`SkyState::fade_lengthened`: the stretch decided when the fade starts and
+/// lengthened length (`SkyState::look_lengthened`, the drawn fade's: the stretch decided when the fade starts and
 /// never from the amount this curve moves, and no script's transition time, which keeps its
 /// length), 0 (the fade's own fraction, as before) otherwise [design, #5492].
 pub(crate) fn fade_curve_for(sky: &crate::sky::SkyState) -> f32 {
-    if sky.fade_lengthened() { cloud_lab().fadecurve } else { 0.0 }
+    if sky.look_lengthened() { cloud_lab().fadecurve } else { 0.0 }
 }
 
 /// While the cloud terms follow the shaped path ([`cloud_fade_shares`] with a curve) in a fade
@@ -3458,9 +3458,9 @@ pub(crate) fn shaped_contributors(sky: &crate::sky::SkyState, cover: &crate::clo
     if curve <= 0.0 || live != crate::cloud_shadows::live_weathers(sky) {
         return live;
     }
-    match sky.prev.as_ref().filter(|_| sky.fade < 1.0) {
+    match sky.look.prev.as_ref().filter(|_| sky.look.fade < 1.0) {
         Some(prev) => {
-            let share = cloud_fade_shares(sky.fade, sky.weather.classification, prev.classification, curve).0;
+            let share = cloud_fade_shares(sky.look.fade, sky.weather.classification, prev.classification, curve).0;
             [(live[0].0, share), (live[1].0, 1.0 - share)]
         }
         None => live,
@@ -3483,7 +3483,7 @@ fn advance_cloud_atmosphere(
     // At debug level: it turns at every fade's start and end, stretched or not.
     if let (Some((_, from_mean)), Some(c), None) = (target, composed, sky.interior.as_ref()) {
         if state.last_target.is_none_or(|(_, was)| was != from_mean) {
-            let fade = if sky.prev.is_some() { sky.fade } else { 1.0 };
+            let fade = if sky.look.prev.is_some() { sky.look.fade } else { 1.0 };
             let covers = c.weathers.map(|w| w.map(|w| (format!("{:08X}", w.id), w.mean)));
             let live = shaped_contributors(&sky, c, curve).map(|(id, w)| (id.map(|id| format!("{id:08X}")), w));
             if from_mean {
@@ -3509,10 +3509,10 @@ fn advance_cloud_atmosphere(
         game_hours,
         interior: sky.interior.is_some(),
         weather_id: sky.weather.form_id,
-        prev_id: sky.prev.as_ref().map(|p| p.form_id),
-        fade: sky.fade,
+        prev_id: sky.look.prev.as_ref().map(|p| p.form_id),
+        fade: sky.look.fade,
         cur_classification: sky.weather.classification,
-        prev_classification: sky.prev.as_ref().map(|p| p.classification),
+        prev_classification: sky.look.prev.as_ref().map(|p| p.classification),
         target_amount,
         instant_changes: sky.instant_changes,
         curve,
@@ -3608,11 +3608,11 @@ impl LoggedTerms {
 }
 
 /// The cloud terms' line is logged finely ([`LoggedTerms::due`] with `fine`) only while a stretched
-/// fade runs: `stretch_fade` stays as decided after its fade has ended (the fade's tail takes the
+/// drawn fade runs: `Look::stretched` stays as decided after its fade has ended (the fade's tail takes the
 /// shaped rates by it, [`fade_curve_for`]), and the finer lines went on through the steady sky
 /// after it [design, #5492].
 fn fine_terms_logging(sky: &crate::sky::SkyState) -> bool {
-    sky.stretch_fade && sky.prev.is_some()
+    sky.look.stretched && sky.look.prev.is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3652,9 +3652,9 @@ fn update_cloud_archetype_uniform(
     } else {
         let mc = c.mean_cover.clamp(0.0, 1.0);
         let w_cur = lab_archetype_weights(mc, sky.weather.classification);
-        let w = if let Some(prev) = sky.prev.as_ref().filter(|_| sky.fade < 1.0) {
+        let w = if let Some(prev) = sky.look.prev.as_ref().filter(|_| sky.look.fade < 1.0) {
             let w_prev = lab_archetype_weights(mc, prev.classification);
-            let f = smoothstep(0.0, 1.0, sky.fade.clamp(0.0, 1.0));
+            let f = smoothstep(0.0, 1.0, sky.look.fade.clamp(0.0, 1.0));
             Vec4::new(
                 w_prev[0] + (w_cur[0] - w_prev[0]) * f,
                 w_prev[1] + (w_cur[1] - w_prev[1]) * f,
@@ -3788,7 +3788,7 @@ fn update_cloud_archetype_uniform(
     // lines keep main's rule (the amount moved by more than 0.05 since the last of them); the finer
     // ones, 30 to 50 a stretched fade, are at debug level, and only while that fade runs
     // ([`fine_terms_logging`]).
-    let fade = if sky.prev.is_some() { sky.fade } else { 1.0 };
+    let fade = if sky.look.prev.is_some() { sky.look.fade } else { 1.0 };
     let now_terms = LoggedTerms { amount, weights: weights.to_array(), step: (fade.clamp(0.0, 1.0) * 20.0).floor() as i32 };
     let coarse = logged_amount.0.is_none_or(|last| last.due(&now_terms, false));
     let fine = fine_terms_logging(&sky) && logged_amount.1.is_none_or(|last| last.due(&now_terms, true));
@@ -3813,7 +3813,7 @@ fn update_cloud_archetype_uniform(
             target,
             if from_mean { " (the composed mean)" } else { "" },
             march.as_deref().copied().unwrap_or_default(),
-            sky.stretch_fade
+            sky.look.stretched
         );
         if coarse {
             info!("{line}");
@@ -6220,16 +6220,16 @@ mod tests {
     }
 
     /// #5492: the cloud terms' finer lines (debug level) only while a stretched fade runs, not after
-    /// it, where `stretch_fade` stays as decided; main's coarser rule (info) is the amount alone.
+    /// it, where `Look::stretched` stays as decided; main's coarser rule (info) is the amount alone.
     #[test]
     fn the_fine_cloud_lines_only_in_a_stretched_fade() {
         use fnv_world::sky::Weather;
         let mut sky = crate::sky::SkyState::default();
-        (sky.stretch_fade, sky.prev) = (true, Some(Weather { form_id: 1, ..Default::default() }));
+        (sky.look.stretched, sky.look.prev) = (true, Some(Weather { form_id: 1, ..Default::default() }));
         assert!(fine_terms_logging(&sky), "a stretched fade");
-        sky.prev = None;
-        assert!(sky.stretch_fade && !fine_terms_logging(&sky), "its fade over, the stretch kept: no finer lines");
-        (sky.stretch_fade, sky.prev) = (false, Some(Weather { form_id: 1, ..Default::default() }));
+        sky.look.prev = None;
+        assert!(sky.look.stretched && !fine_terms_logging(&sky), "its fade over, the stretch kept: no finer lines");
+        (sky.look.stretched, sky.look.prev) = (false, Some(Weather { form_id: 1, ..Default::default() }));
         assert!(!fine_terms_logging(&sky), "a fade not stretched");
         let last = LoggedTerms { amount: 0.30, weights: [1.0, 0.0, 0.0, 0.0], step: 4 };
         let now = LoggedTerms { amount: 0.33, weights: [0.97, 0.03, 0.0, 0.0], step: 5 };
@@ -6870,7 +6870,7 @@ mod tests {
         let own = |id: u32, mean: f32| WeatherCover { id, mean, shares: [mean, 0.0, 0.0, 0.0] };
         let mut sky = crate::sky::SkyState::default();
         sky.weather = Weather { form_id: RAIN, classification: 4, ..Default::default() };
-        sky.prev = Some(Weather { form_id: CLEAR, classification: 1, ..Default::default() });
+        sky.look.prev = Some(Weather { form_id: CLEAR, classification: 1, ..Default::default() });
         let mut cover = CloudCoverOutput {
             settling: Some((RAIN, CLEAR)),
             uv_scale: Vec2::splat(1.0 / crate::cloud_shadows::REPEAT_UNITS),
@@ -6909,15 +6909,15 @@ mod tests {
         for frame in 1..=frames + (FADE_FOLLOW_TAIL_SECS / DT) as u32 {
             let t = frame as f32 * DT;
             let fade = (frame as f32 / frames as f32).min(1.0);
-            sky.fade = fade;
+            sky.look.fade = fade;
             if fade >= 1.0 {
-                sky.prev = None;
+                sky.look.prev = None;
             }
             // The producer: the incoming cover lands after the hold; the composed mean moves only
             // at each 1/64 of weight.
             if t >= HOLD_SECS {
                 cover.settling = None;
-                cover.weathers = if sky.prev.is_some() { [Some(own(RAIN, rain_amount)), Some(own(CLEAR, clear_amount))] } else { [Some(own(RAIN, rain_amount)), None] };
+                cover.weathers = if sky.look.prev.is_some() { [Some(own(RAIN, rain_amount)), Some(own(CLEAR, clear_amount))] } else { [Some(own(RAIN, rain_amount)), None] };
                 if (fade - composed_at).abs() >= 1.0 / 64.0 || fade >= 1.0 {
                     composed_at = fade;
                     cover.mean_cover = clear_amount + (rain_amount - clear_amount) * composed_at;
@@ -6935,10 +6935,10 @@ mod tests {
                 real_secs: f64::from(t),
                 game_hours: 15.0 + f64::from(t) * 30.0 / 3600.0,
                 weather_id: RAIN,
-                prev_id: sky.prev.as_ref().map(|p| p.form_id),
+                prev_id: sky.look.prev.as_ref().map(|p| p.form_id),
                 fade,
                 cur_classification: 4,
-                prev_classification: sky.prev.as_ref().map(|p| p.classification),
+                prev_classification: sky.look.prev.as_ref().map(|p| p.classification),
                 target_amount,
                 ..base
             });
@@ -7307,7 +7307,7 @@ mod tests {
     fn the_fade_curve_needs_the_volume() {
         let mut sky = crate::sky::SkyState::default();
         assert_eq!(fade_curve_for(&sky), 0.0);
-        sky.stretch_fade = true;
+        sky.look.stretched = true;
         assert_eq!(fade_curve_for(&sky), cloud_lab().fadecurve);
         // A script's transition time is not stretched: the linear path, with the sky.
         sky.weather_visual_overrides.transition_seconds = Some(10.0);
@@ -7325,7 +7325,7 @@ mod tests {
         let own = |id: u32, mean: f32| Some(WeatherCover { id, mean, shares: [mean, 0.0, 0.0, 0.0] });
         for u in [0.1f32, 0.3, 0.5, 0.77] {
             let mut sky = crate::sky::SkyState::default();
-            (sky.weather, sky.prev, sky.fade) = (rain.clone(), Some(clear.clone()), u);
+            (sky.weather, sky.look.prev, sky.look.fade) = (rain.clone(), Some(clear.clone()), u);
             let cover = CloudCoverOutput {
                 settling: None,
                 uv_scale: Vec2::splat(1.0 / crate::cloud_shadows::REPEAT_UNITS),
@@ -7338,7 +7338,7 @@ mod tests {
                 left_out: Vec::new(),
             };
             let before = (atmosphere_target_amount(&sky, &cover, 1.0), cloud_fade_shares(u, 4, 1, 1.0).1);
-            (sky.weather, sky.prev, sky.fade) = (clear.clone(), Some(rain.clone()), 1.0 - u);
+            (sky.weather, sky.look.prev, sky.look.fade) = (clear.clone(), Some(rain.clone()), 1.0 - u);
             let turned = CloudCoverOutput { layer_weathers: [Some(10), Some(20)], weathers: [own(10, 0.28), own(20, 0.85)], ..cover.clone() };
             let after = (atmosphere_target_amount(&sky, &turned, 1.0), 1.0 - cloud_fade_shares(1.0 - u, 1, 4, 1.0).1);
             assert!((before.0 - after.0).abs() < 1e-5 && (before.1 - after.1).abs() < 1e-5, "at {u}: {before:?} -> {after:?}");
@@ -7355,9 +7355,9 @@ mod tests {
         const DT: f32 = 1.0 / 60.0;
         let own = |id: u32, mean: f32| Some(WeatherCover { id, mean, shares: [mean, 0.0, 0.0, 0.0] });
         let mut sky = crate::sky::SkyState::default();
-        sky.stretch_fade = true;
+        sky.look.stretched = true;
         sky.weather = Weather { form_id: 20, classification: 4, ..Default::default() };
-        sky.prev = Some(Weather { form_id: 10, classification: 1, ..Default::default() });
+        sky.look.prev = Some(Weather { form_id: 10, classification: 1, ..Default::default() });
         let mut cover = CloudCoverOutput {
             settling: None,
             uv_scale: Vec2::splat(1.0 / crate::cloud_shadows::REPEAT_UNITS),
@@ -7391,9 +7391,9 @@ mod tests {
         for frame in 1..=frames + (FADE_FOLLOW_TAIL_SECS / DT) as u32 {
             let t = frame as f32 * DT;
             let fade = (frame as f32 / frames as f32).min(1.0);
-            sky.fade = fade;
+            sky.look.fade = fade;
             if fade >= 1.0 {
-                sky.prev = None;
+                sky.look.prev = None;
                 cover.weathers = [own(20, 0.85), None];
             }
             let target_amount = atmosphere_target_amount(&sky, &cover, fade_curve_for(&sky));
@@ -7401,10 +7401,10 @@ mod tests {
                 real_secs: f64::from(t),
                 game_hours: 15.0 + f64::from(t) * 30.0 / 3600.0,
                 weather_id: 20,
-                prev_id: sky.prev.as_ref().map(|p| p.form_id),
+                prev_id: sky.look.prev.as_ref().map(|p| p.form_id),
                 fade,
                 cur_classification: 4,
-                prev_classification: sky.prev.as_ref().map(|p| p.classification),
+                prev_classification: sky.look.prev.as_ref().map(|p| p.classification),
                 target_amount,
                 ..base
             });
@@ -7477,11 +7477,11 @@ mod tests {
             for frame in 1..=frames {
                 // The archetype march's readiness flickering in the fade does not turn the stretch.
                 app.world_mut().resource_mut::<CloudArchetypeReady>().0 = ready && frame % 7 != 0;
-                app.world_mut().resource_mut::<crate::sky::SkyState>().fade = frame as f32 * DT / 120.0;
+                app.world_mut().resource_mut::<crate::sky::SkyState>().look.fade = frame as f32 * DT / 120.0;
                 app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(DT));
                 app.update();
             }
-            let stretched = app.world().resource::<crate::sky::SkyState>().stretch_fade;
+            let stretched = app.world().resource::<crate::sky::SkyState>().look.stretched;
             let s = app.world().resource::<CloudAtmosphereState>();
             (s.amount, s.weights, stretched)
         };

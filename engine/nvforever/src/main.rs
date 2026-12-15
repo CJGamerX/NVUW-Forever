@@ -4142,23 +4142,26 @@ fn keys(
 
 /// The sky's part of the play loop (`--play`): one chain, before the code mods' weather fold and
 /// `update_sky`, in this order [design, #5492]:
-/// - `fade_cadence` first: a script's fade takes the stretch with this frame's Volumetric clouds
-///   row (the row switched off in the frame of a SetWeather left a stale stretch decided, then
-///   dropped, and its rain's moment latched).
+/// - `fade_cadence` first: a script's fade takes the drawn stretch with this frame's Volumetric
+///   clouds row (the row switched off in the frame of a SetWeather left a stale stretch decided,
+///   then dropped, and its drawn rain's moment latched).
 /// - The scripts' weather overrides next (`sync_weather_fog`, `sync_weather_visuals`), so a
 ///   SetWeatherTransitionTimeOverride of the same script pass as a SetWeather or ForceWeather is
-///   in the sky when `script_weather` takes the weather: a fade of a script's length keeps main's
-///   rules (`SkyState::fade_lengthened`), its rain's moment not latched at the fade's start and a
-///   ForceWeather to the weather fading in leaving the fade going; read a frame late, the override
-///   let both happen. The fade's first step (sky.rs `advance_fade`, in `update_sky`) has it too.
-///   Nothing after needs them later: they read only the game's overrides, never the sky's
-///   weather, and a sky `script_sky` makes again carries them (worldspace.rs `carry_sky`).
+///   in the sky when `script_weather` takes the weather: a drawn fade of a script's length keeps
+///   main's rules (`SkyState::look_lengthened`), its drawn rain's moment not latched at the fade's
+///   start and a ForceWeather to the weather fading in leaving the drawn fade going; read a frame
+///   late, the override let both happen. Nothing after needs them later: they read only the
+///   game's overrides, never the sky's weather, and a sky `script_sky` makes again carries them
+///   (worldspace.rs `carry_sky`).
 /// - Then the scripts' weather and sky, and the game's clock last (`sky_follows_game`).
 ///
-/// With the Volumetric clouds row off (every preset), or without the archetype march, this order
-/// changes nothing, not even for a frame: no fade is stretched, so nothing in `script_weather` or
-/// `script_sky` reads an override, and the colours, fog, image-space adapters and transition time
-/// are read by `update_sky` and later, after the whole chain, as before.
+/// The game's fade, the one the scripts and Code Mods see, is the same with the graphics rows on
+/// or off. Against main, with the rows off too, this order changes one thing: a half-minute step
+/// of the game's clock in the very frame of a script pass that sets a transition time takes that
+/// time (main took it from the next frame, the override being synced after the clock). Nothing
+/// else in `script_weather` or `script_sky` reads an override, and the colours, fog, image-space
+/// adapters and transition time are read by `update_sky` and later, after the whole chain, as
+/// before.
 pub(crate) fn add_play_sky_chain(app: &mut App) {
     app.add_systems(
         Update,
@@ -4214,10 +4217,10 @@ fn report_script_weather(g: &mut fnv_game::Game<'_>, sky: &sky::SkyState) {
     if let Some(prev) = sky.prev.as_ref() {
         g.weather.outgoing = Some(fnv_sim::FormId(prev.form_id));
     }
-    // Progress changes even while the shown form and stable-rain flag do not.
-    // "Settled" for IsSnowing: the precipitation has begun, which is the fade's end unless the
-    // fade is stretched (sky.rs `precipitation_begun`, #5492).
-    g.set_shown_weather_sample(sky.fade, sky.weather.classification, sky.precipitation_begun());
+    // Progress changes even while the shown form and stable-rain flag do not. The game's fade
+    // (`SkyState::prev`, `fade`), never the drawn one, so the scripts see the same with the
+    // graphics rows on or off (#5492).
+    g.set_shown_weather_sample(sky.fade, sky.weather.classification, sky.prev.is_none());
 }
 
 pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sky::SkyState>, args: Res<Args>, mut shown: Local<Option<f32>>, hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>) {

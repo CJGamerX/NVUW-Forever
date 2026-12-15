@@ -206,7 +206,7 @@ pub(crate) fn compute_ground_haze_densities(
 }
 
 /// [`compute_ground_haze_densities`] of the sky's weathers, blended across a stretched weather
-/// fade (sky.rs `SkyState::stretch_fade`) by its fraction as the sky's colours are, and the wind
+/// drawn fade (sky.rs `sky::Look`, `SkyState::look_lengthened`) by its fraction as the sky's colours are, and the wind
 /// speed (WTHR byte) blended the same way: the dust and the mist come and go with the fade instead
 /// of switching at its start, which under the archetype clouds' 91 to 120 s fade would have
 /// dropped the dust a minute and a half before the rain sky had gathered [design, #5492]. Outside
@@ -216,8 +216,8 @@ fn blended_ground_haze(sky: &crate::sky::SkyState, strength: f32, sun_elev: f32)
     let haze = |w: &fnv_world::sky::Weather| compute_ground_haze_densities(true, strength, w.wind_speed, w.rainy, w.classification, sun_elev);
     let now = haze(&sky.weather);
     let wind_now = f32::from(sky.weather.wind_speed);
-    let fade = if sky.fade.is_finite() { sky.fade.clamp(0.0, 1.0) } else { 1.0 };
-    match sky.prev.as_ref().filter(|_| fade < 1.0 && sky.fade_lengthened()) {
+    let fade = if sky.look.fade.is_finite() { sky.look.fade.clamp(0.0, 1.0) } else { 1.0 };
+    match sky.look.prev.as_ref().filter(|_| fade < 1.0 && sky.look_lengthened()) {
         Some(p) => {
             let old = haze(p);
             let mix = |a: f32, b: f32| a + (b - a) * fade;
@@ -902,7 +902,7 @@ mod tests {
     fn haze_drifts_with_the_trees_wind() {
         let mut sky = crate::sky::SkyState::default();
         sky.weather.wind_speed = 50;
-        sky.fade = 1.0;
+        sky.look.fade = 1.0;
         for script in [None, Some(0.0), Some(90.0), Some(235.0)] {
             sky.script_wind = script;
             let tree = crate::tree::wind_vector(&sky);
@@ -956,19 +956,19 @@ mod tests {
         let mut sky = crate::sky::SkyState::default();
         sky.weather = rain.clone();
         assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&rain), 40.0), "no fade: the weather's own");
-        sky.prev = Some(dry.clone());
-        sky.fade = 0.25;
+        sky.look.prev = Some(dry.clone());
+        sky.look.fade = 0.25;
         assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&rain), 40.0), "not stretched: the weather shown, as before");
-        sky.stretch_fade = true;
-        sky.fade = 0.0;
+        sky.look.stretched = true;
+        sky.look.fade = 0.0;
         assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&dry), 120.0), "the fade's start: the weather fading out");
-        sky.fade = 0.25;
+        sky.look.fade = 0.25;
         let ((dust, mist, boost), wind) = blended_ground_haze(&sky, 1.0, 20.0);
         let (d, r) = (haze(&dry), haze(&rain));
         assert!((dust - (d.0 + (r.0 - d.0) * 0.25)).abs() < 1e-9 && (mist - (d.1 + (r.1 - d.1) * 0.25)).abs() < 1e-9 && (boost - (d.2 + (r.2 - d.2) * 0.25)).abs() < 1e-6);
         assert_eq!(wind, 100.0);
         assert!(dust < d.0 && dust > r.0, "the dust settles with the fade");
-        sky.fade = 1.0;
+        sky.look.fade = 1.0;
         assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&rain), 40.0), "done: the weather's own");
     }
 }

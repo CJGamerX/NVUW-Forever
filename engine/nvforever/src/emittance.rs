@@ -243,10 +243,10 @@ fn color(source: &Source, sky: &SkyState) -> (LinearRgba, LinearRgba) {
                 w.map_or([0.0; 3], |w| w.color(&sky.climate, ColorType::Sunlight, sky.hour))
             };
             let now = sun(Some(sky.weather.form_id));
-            let c = match &sky.prev {
+            let c = match &sky.look.prev {
                 Some(p) => {
                     let before = sun(Some(p.form_id));
-                    let t = sky.fade.clamp(0.0, 1.0);
+                    let t = sky.look.fade.clamp(0.0, 1.0);
                     [0, 1, 2].map(|i| before[i] + (now[i] - before[i]) * t)
                 }
                 None => now,
@@ -281,7 +281,7 @@ pub(crate) fn update_emittance(
         state.refresh_session_lights(&world, game);
     }
     let moved = state.hour.is_none_or(|h| (h - sky.hour).abs() > 1.0 / 60.0);
-    let shown = (sky.weather.form_id, sky.prev.as_ref().map(|p| p.form_id), if sky.prev.is_some() { sky.fade } else { 1.0 });
+    let shown = (sky.weather.form_id, sky.look.prev.as_ref().map(|p| p.form_id), if sky.look.prev.is_some() { sky.look.fade } else { 1.0 });
     let weather_moved = state.shown.is_none_or(|(w, p, f)| w != shown.0 || p != shown.1 || (f - shown.2).abs() > 0.01);
     let removed = !removed_lights.is_empty();
     removed_lights.clear();

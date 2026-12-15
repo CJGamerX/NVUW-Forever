@@ -211,10 +211,10 @@ fn weather_fx(
     let dt = time.delta_secs();
     let outdoors = sky.interior.is_none();
     let current = sky.weather.clone();
-    let prev = sky.prev.clone();
-    let mut shown: Vec<(&Weather, Role)> = vec![(&current, if prev.is_some() { Role::Incoming(sky.fade) } else { Role::Steady })];
+    let prev = sky.look.prev.clone();
+    let mut shown: Vec<(&Weather, Role)> = vec![(&current, if prev.is_some() { Role::Incoming(sky.look.fade) } else { Role::Steady })];
     if let Some(p) = &prev {
-        shown.push((p, Role::Outgoing(sky.fade)));
+        shown.push((p, Role::Outgoing(sky.look.fade)));
     }
     let name = |w: &Weather| w.edid.clone().unwrap_or_else(|| format!("{:08X}", w.form_id));
 
@@ -239,7 +239,7 @@ fn weather_fx(
             if let (Some(m), true, None) = (model, raining, &want_precip) {
                 want_precip = Some((m, name(w)));
             }
-            if lightning.is_none() && w.lightning() && lightning_on(w, role, sky.fade_lengthened()) {
+            if lightning.is_none() && w.lightning() && lightning_on(w, role, sky.look_lengthened()) {
                 lightning = Some((w, sounds.iter().filter(|s| s.kind == WeatherSoundKind::Thunder).map(|s| s.sound).collect()));
             }
         }
@@ -276,7 +276,7 @@ fn weather_fx(
     if have != want_precip.as_ref().map(|p| p.0.clone()) {
         if let Some((m, e)) = fx.precip.take() {
             commands.entity(e).try_despawn();
-            info!("weather fx: precipitation {m} off (fade {:.3})", if sky.prev.is_some() { sky.fade } else { 1.0 });
+            info!("weather fx: precipitation {m} off (fade {:.3})", if sky.look.prev.is_some() { sky.look.fade } else { 1.0 });
         }
         if let (Some((m, w)), Ok(r)) = (&want_precip, root.single()) {
             match models.model(m) {

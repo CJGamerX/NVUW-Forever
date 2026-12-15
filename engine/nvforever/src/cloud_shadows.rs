@@ -349,7 +349,7 @@ pub struct CloudCoverOutput {
 const SETTLING_WEIGHT: f32 = 0.05;
 // The real-time bound of that wait, as on main: 1 s, under the share's 1.5 s of a 30 s fade.
 const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(1);
-// The bound under a lengthened fade (sky.rs `SkyState::fade_lengthened`, 91 to 120 real seconds,
+// The bound under a lengthened drawn fade (sky.rs `SkyState::look_lengthened`, 91 to 120 real seconds,
 // `VOLUME_FADE_EXTRA_SECS`, #5492), where the share above is 4.5 to 6 s: the bound is about that,
 // so it is the share that ends the wait in a running game, not the clock, and the first
 // composition of the incoming weather (its weight must be above 0 when its job starts, 250 ms
@@ -644,8 +644,8 @@ const STUCK_READ_SECS: f64 = 10.0;
 /// weights its sets: the shown weather at the fade and the one fading out at one minus it while
 /// a fade runs, the shown weather alone at 1 otherwise.
 pub fn live_weathers(sky: &crate::sky::SkyState) -> [(Option<u32>, f32); 2] {
-    let fade = fade_share(sky.fade);
-    match sky.prev.as_ref().filter(|_| fade < 1.0) {
+    let fade = fade_share(sky.look.fade);
+    match sky.look.prev.as_ref().filter(|_| fade < 1.0) {
         Some(p) => [(Some(sky.weather.form_id), fade), (Some(p.form_id), 1.0 - fade)],
         None => [(Some(sky.weather.form_id), 1.0), (None, 0.0)],
     }
@@ -689,7 +689,7 @@ pub fn publish_cloud_cover(
             if wanted.0 && work.absolute_shown && refusal.is_none() && share <= SETTLING_WEIGHT => Some((to, from)),
         _ => None,
     };
-    let lengthened = sky.as_deref().is_some_and(crate::sky::SkyState::fade_lengthened);
+    let lengthened = sky.as_deref().is_some_and(crate::sky::SkyState::look_lengthened);
     let settling = waiting.within_grace(pair, std::time::Instant::now(), lengthened);
     if let Some(mut r) = refused {
         if r.0 != refusal {
@@ -972,7 +972,7 @@ pub(crate) fn override_archetype_cloud_shadows(
         // Written only when it changes (publish_cloud_shadows follows the change).
         if override_published(published.0.as_ref(), cache.image.as_ref()) {
             if cache.source_logged == Some(true) {
-                let fade = sky.as_deref().map_or(1.0, |s| if s.prev.is_some() { s.fade } else { 1.0 });
+                let fade = sky.as_deref().map_or(1.0, |s| if s.look.prev.is_some() { s.look.fade } else { 1.0 });
                 info!("cloud shadows: the ground map from the weather's layers again (the archetype march stopped; fade {fade:.3})");
             }
             cache.source_logged = Some(false);
@@ -1008,9 +1008,9 @@ pub(crate) fn override_archetype_cloud_shadows(
             work.deck().map_or(0.35, |d| (1.0 - d.transmittance).clamp(0.0, 1.0))
         };
         let w_cur = crate::cloud_archetypes::lab_archetype_weights(mc, sky.weather.classification);
-        let w = if let Some(prev) = sky.prev.as_ref().filter(|_| sky.fade < 1.0) {
+        let w = if let Some(prev) = sky.look.prev.as_ref().filter(|_| sky.look.fade < 1.0) {
             let w_prev = crate::cloud_archetypes::lab_archetype_weights(mc, prev.classification);
-            let f = sky.fade.clamp(0.0, 1.0);
+            let f = sky.look.fade.clamp(0.0, 1.0);
             [
                 w_prev[0] + (w_cur[0] - w_prev[0]) * f,
                 w_prev[1] + (w_cur[1] - w_prev[1]) * f,
@@ -1113,7 +1113,7 @@ pub(crate) fn override_archetype_cloud_shadows(
         // The switch from the producer's map to the archetype ground map, logged with the amount
         // and the fade (#5492).
         if !own && cache.source_logged != Some(true) {
-            let fade = if sky.prev.is_some() { sky.fade } else { 1.0 };
+            let fade = if sky.look.prev.is_some() { sky.look.fade } else { 1.0 };
             info!("cloud shadows: the ground map from the archetype maps (cloud amount {mean_cover:.4}, fade {fade:.3})");
             cache.source_logged = Some(true);
         }
@@ -2242,7 +2242,7 @@ pub fn produce_cloud_shadows(
     // Discontinuities first: nothing older than them reaches the image.
     let ws = world.as_deref().map(|w| w.world);
     work.note_world(ws, &mut published, &mut images);
-    work.note_weather((sky.weather.form_id, sky.prev.as_ref().map(|p| p.form_id)), &mut published, &mut images);
+    work.note_weather((sky.weather.form_id, sky.look.prev.as_ref().map(|p| p.form_id)), &mut published, &mut images);
     // Indoors by the streamer's cell too: a cell without lighting of its own leaves the sky's
     // interior unset (#5077, [`crate::sky::indoors`]).
     if crate::sky::indoors(streamer.as_deref(), Some(&*sky)) {
@@ -2256,13 +2256,13 @@ pub fn produce_cloud_shadows(
             *d = true;
         }
     }
-    let layers = active_layers_with(&sky.weather, sky.prev.as_ref(), sky.fade, drawn, |w, layer| f64::from(sky.cloud_scroll(w, layer)));
+    let layers = active_layers_with(&sky.weather, sky.look.prev.as_ref(), sky.look.fade, drawn, |w, layer| f64::from(sky.cloud_scroll(w, layer)));
     if layers.is_empty() {
         // Nothing to compose for the volume, rather than a sky still being set up: its dome and
         // its cloud shapes (none where `clouds.nif` is missing or has none) are spawned together
         // (sky.rs `setup_sky`). Without a texture there is nothing either way.
         let textured = |w: &Weather| w.cloud_textures.iter().any(Option::is_some);
-        work.cover_empty = cover_on && (!finished.is_empty() || !std::iter::once(&sky.weather).chain(&sky.prev).any(textured));
+        work.cover_empty = cover_on && (!finished.is_empty() || !std::iter::once(&sky.weather).chain(&sky.look.prev).any(textured));
         work.go_off("no cloud layers", false, &mut published, &mut images);
         return;
     }
@@ -2280,7 +2280,7 @@ pub fn produce_cloud_shadows(
 
     // A fade announces its destination before the dome draws it. Get the reads
     // going now; zero-weight layers never enter the terrain shadow composition.
-    let prefetch = if cover_on && sky.prev.is_some() && sky.fade == 0.0 {
+    let prefetch = if cover_on && sky.look.prev.is_some() && sky.look.fade == 0.0 {
         active_layers_with(&sky.weather, None, 1.0, drawn, |w, layer| f64::from(sky.cloud_scroll(w, layer)))
     } else {
         Vec::new()
@@ -2345,7 +2345,7 @@ pub fn produce_cloud_shadows(
     // The volume's word on this weather, both sides of a fade (once every texture is read): the
     // backdrops it leaves out, or the texture that shows the weather flat.
     // (None of the volume's bookkeeping while its cover is not wanted.)
-    let slots = active_slots(&sky.weather, sky.prev.as_ref(), sky.fade, drawn);
+    let slots = active_slots(&sky.weather, sky.look.prev.as_ref(), sky.look.fade, drawn);
     let (refused, left_out): (Option<String>, Vec<String>) = if cover_on {
         let named: Vec<((usize, usize), &str)> = slots.iter().copied().zip(layers.iter().map(|l| l.texture.as_str())).collect();
         let verdict = cover_verdict(&named, &work.unreadable);
@@ -2469,7 +2469,7 @@ pub fn produce_cloud_shadows(
         let open = work.cover_refused.is_none();
         let uncomposed = open && live.iter().any(|&(id, w)| w > 0.0 && id.is_some_and(|id| !work.weather_covers.iter().any(|c| c.id == id)));
         let missing = open && !pending && !work.absolute_shown;
-        let stale = cover_weathers_stale(work.absolute_shown, work.layer_weathers, [Some(sky.weather.form_id), sky.prev.as_ref().map(|p| p.form_id)]);
+        let stale = cover_weathers_stale(work.absolute_shown, work.layer_weathers, [Some(sky.weather.form_id), sky.look.prev.as_ref().map(|p| p.form_id)]);
         let due = open && (work.cover_shown.as_ref().is_none_or(|s| s.cover_differs(&want)) || uncomposed || missing || stale);
         let urgent = uncomposed || missing || work.cover_shown.is_none();
         if due && !pending && work.cover_job.is_none() && (urgent || now_real - work.composed_at_real >= MIN_RECOMPOSE_SECS) {
@@ -2484,15 +2484,15 @@ pub fn produce_cloud_shadows(
                     shift: w.shift,
                 })
                 .collect();
-            let weathers = [Some(sky.weather.form_id), sky.prev.as_ref().map(|p| p.form_id)];
+            let weathers = [Some(sky.weather.form_id), sky.look.prev.as_ref().map(|p| p.form_id)];
             let cover = CoverInput {
                 ranks: slots.iter().map(|&(set, layer)| (2 * layer + set) as u8).collect(),
                 sets: slots.iter().map(|&(set, _)| set as u8).collect(),
                 layers: fixed_phase(input),
             };
             let task = AsyncComputeTaskPool::get().spawn(async move { compose_parts(&[], None, None, false, Some(&cover)) });
-            let set_weights = match sky.prev.as_ref() {
-                Some(_) => [fade_share(sky.fade), 1.0 - fade_share(sky.fade)],
+            let set_weights = match sky.look.prev.as_ref() {
+                Some(_) => [fade_share(sky.look.fade), 1.0 - fade_share(sky.look.fade)],
                 None => [1.0, 0.0],
             };
             work.cover_job = Some(Job { task, landed: Landed { composed: want.clone(), generation: work.generation, slots, weathers, set_weights } });
@@ -3823,10 +3823,10 @@ mod tests {
         assert_eq!(live_weathers(&sky), [(Some(a), 1.0), (None, 0.0)]);
         let mut b = sky.weather.clone();
         b.form_id = a.wrapping_add(1);
-        sky.prev = Some(b.clone());
-        sky.fade = 0.25;
+        sky.look.prev = Some(b.clone());
+        sky.look.fade = 0.25;
         assert_eq!(live_weathers(&sky), [(Some(a), 0.25), (Some(b.form_id), 0.75)]);
-        sky.fade = 1.0;
+        sky.look.fade = 1.0;
         assert_eq!(live_weathers(&sky), [(Some(a), 1.0), (None, 0.0)], "the fade over");
         let known = [WeatherCover { id: a, mean: 0.3, shares: [0.3, 0.0, 0.0, 0.0] }];
         assert_eq!(live_covers(&known, [(Some(a), 0.5), (Some(b.form_id), 0.5)]), [Some(known[0]), None], "the other not composed yet");
@@ -3897,9 +3897,9 @@ mod tests {
         let target = live.wrapping_add(1);
         {
             let mut sky = app.world_mut().resource_mut::<crate::sky::SkyState>();
-            sky.prev = Some(sky.weather.clone());
+            sky.look.prev = Some(sky.weather.clone());
             sky.weather.form_id = target;
-            sky.fade = 0.01;
+            sky.look.fade = 0.01;
         }
         app.world_mut().resource_mut::<CloudShadowWork>().cover_pending = true;
         app.update();
@@ -3911,7 +3911,7 @@ mod tests {
         app.update();
         assert!(app.world().resource::<CloudCoverPublished>().0.is_none(), "refusal takes priority immediately");
         app.world_mut().resource_mut::<CloudShadowWork>().cover_refused = None;
-        app.world_mut().resource_mut::<crate::sky::SkyState>().fade = 0.06;
+        app.world_mut().resource_mut::<crate::sky::SkyState>().look.fade = 0.06;
         app.update();
         assert!(app.world().resource::<CloudCoverPublished>().0.is_none(), "unknown appreciable contributor");
         let mut work = app.world_mut().resource_mut::<CloudShadowWork>();
@@ -3978,8 +3978,8 @@ mod tests {
         let mut b = weather([Some("sky/b.dds"), None, None, None], [14, 0, 0, 0]);
         b.form_id = 2;
         sky.weather = a;
-        sky.prev = Some(b);
-        sky.fade = 0.5;
+        sky.look.prev = Some(b);
+        sky.look.fade = 0.5;
         let mut app = App::new();
         app.insert_resource(CloudShadows { enabled: true, forced: false })
             .insert_resource(CloudCoverWanted(true))
@@ -4061,8 +4061,8 @@ mod tests {
         {
             let mut sky = app.world_mut().resource_mut::<crate::sky::SkyState>();
             sky.weather.cloud_textures = [Some("sky/star.dds".into()), None, None, Some("sky/a.dds".into())];
-            sky.prev = None;
-            sky.fade = 1.0;
+            sky.look.prev = None;
+            sky.look.fade = 1.0;
         }
         app.world_mut().spawn(crate::sky::CloudLayer::for_test(3));
         {
@@ -4102,8 +4102,8 @@ mod tests {
         {
             let mut sky = app.world_mut().resource_mut::<crate::sky::SkyState>();
             sky.weather.cloud_textures = [None, None, None, None];
-            sky.prev = None;
-            sky.fade = 1.0;
+            sky.look.prev = None;
+            sky.look.fade = 1.0;
         }
         app.update();
         assert!(empty(&app), "no cloud layer");
@@ -4239,7 +4239,7 @@ mod tests {
             }
             let mut seen = Vec::new();
             for frame in 0..60u32 {
-                app.world_mut().resource_mut::<crate::sky::SkyState>().fade = 0.2 + 0.6 * frame as f32 / 60.0;
+                app.world_mut().resource_mut::<crate::sky::SkyState>().look.fade = 0.2 + 0.6 * frame as f32 / 60.0;
                 app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(50));
                 app.update();
                 if frame.is_multiple_of(3) {
@@ -4393,7 +4393,7 @@ mod tests {
             let mut sky = app.world_mut().resource_mut::<crate::sky::SkyState>();
             sky.weather.cloud_textures[1] = Some("sky/a1.dds".into());
             sky.weather.cloud_speeds = [10, 40, 0, 0];
-            if let Some(b) = sky.prev.as_mut() {
+            if let Some(b) = sky.look.prev.as_mut() {
                 b.cloud_textures[1] = Some("sky/b1.dds".into());
                 b.cloud_speeds = [14, 60, 0, 0];
             }
@@ -4427,7 +4427,7 @@ mod tests {
         // Mid-fade: the layers drifted on and the fade moved; each recomposition lands with the same
         // means.
         for (k, fade) in [0.3f32, 0.6, 0.8].into_iter().enumerate() {
-            app.world_mut().resource_mut::<crate::sky::SkyState>().fade = fade;
+            app.world_mut().resource_mut::<crate::sky::SkyState>().look.fade = fade;
             step(&mut app, 1.7 + k as f32, 0.5);
             let w = app.world().resource::<CloudShadowWork>();
             assert_eq!(w.cover_shown.as_ref().map(|c| c.layers[0].weight), Some(fade), "recomposed at fade {fade}");
@@ -4436,8 +4436,8 @@ mod tests {
         // At rest (the fade over, weather 1 alone): its own mean unchanged.
         {
             let mut sky = app.world_mut().resource_mut::<crate::sky::SkyState>();
-            sky.prev = None;
-            sky.fade = 1.0;
+            sky.look.prev = None;
+            sky.look.fade = 1.0;
         }
         step(&mut app, 2.3, 0.5);
         let rest = means(&app);

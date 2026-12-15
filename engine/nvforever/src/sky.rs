@@ -259,8 +259,9 @@ const GAME_HOURS_PER_SECOND: f32 = 30.0 / 3600.0;
 pub(crate) const DEFAULT_TIME_SCALE: f32 = 30.0;
 /// Real seconds a faded weather change takes on top of the weather's own
 /// (`Weather::transition_hours`, which follows game time) while the archetype clouds are drawn
-/// ([`SkyState::stretch_fade`]): a change whose record asks for L seconds at the TimeScale in
-/// force (1.2 to 30 at the default 30) takes L + 90 s on screen, 91 to 120 s at TimeScale 30, and
+/// ([`Look::stretched`]; the drawn fade alone, the game's keeps the record's): a change whose
+/// record asks for L seconds at the TimeScale in force (1.2 to 30 at the default 30) takes
+/// L + 90 s on screen, 91 to 120 s at TimeScale 30, and
 /// at TimeScale 5 (some mods) 180 s + 90 s for a Trans Delta of 255, not twelve minutes [design,
 /// #5492: decided from stills of a fair-to-rain fade, 13 Dec 2026; the whole sky (colours, fog,
 /// light, wind, flat layers, precipitation thresholds) and the clouds change together, so the
@@ -768,40 +769,62 @@ pub(crate) fn fade_change(prev: Option<Weather>, fade: f32, old: &Weather, to: u
     }
 }
 
+/// The seconds in which the drawn fade eases to the game's when the Volumetric clouds row is
+/// switched off in a stretched fade ([`Look::catch_up`]) [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+pub(crate) const LOOK_CATCH_UP_SECS: f32 = 1.0;
+
 /// The weather fade as drawn (#5492): the same target as the game's ([`SkyState::weather`]), its
-/// own outgoing weather and fraction. It takes every change the game's fade takes, through the
-/// same rules ([`fade_change`]), at the same moments, and is moved by the same clock readings.
-/// For now it mirrors the game's fade exactly, the stretch included (`SkyState::stretch_fade`),
-/// and nothing reads it yet: the step after this one keeps the 90 real seconds of a stretched
-/// fade ([`VOLUME_FADE_EXTRA_SECS`]) to this fade alone, so that what scripts and Code Mods see
-/// keeps the record's length whatever the graphics settings, and moves the picture's and the
-/// sound's readers here [design, #5492: a graphics setting does not change what scripts see,
-/// the maintainer's decision of 15 Dec 2026].
-#[derive(Clone, Debug, Default, PartialEq)]
+/// own outgoing weather and fraction. It takes every change the game's fade takes, at the same
+/// moments and by the same rules ([`fade_change`]), each fade applying them to its own fraction.
+/// While the archetype clouds are drawn it is the one stretched: 90 real seconds longer
+/// ([`VOLUME_FADE_EXTRA_SECS`]), moved with every clock reading ([`SkyState::smooth_fade`]), its
+/// rain's moment latched. The game's fade ([`SkyState::prev`], [`SkyState::fade`]) keeps the
+/// record's length and the half-minute steps whatever the graphics settings, so what scripts and
+/// Code Mods see does not change with them [design, #5492: a graphics setting does not change
+/// what scripts see, the maintainer's decision of 15 Dec 2026]. The picture, the precipitation,
+/// its sound and the lightning drawn, and the wind of the foliage, the grass and the dust follow
+/// this fade; IsRaining and the rest of the scripts' view, the stealth light, GetCurrentSkyColor,
+/// the tumbleweeds and the Code Mods' wind and snapshot follow the game's [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+/// Not saved: a load starts it settled with the game's. With the row off the two are the same
+/// to the bit.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Look {
     /// The weather being faded out on screen, while the drawn fade is under way.
     pub(crate) prev: Option<Weather>,
     /// Progress of the drawn fade from `prev` to the weather shown (1 = done).
     pub(crate) fade: f32,
-    /// The drawn fade under way is stretched (as [`SkyState::stretch_fade`] for the game's).
+    /// The drawn fade under way (or the last one) takes [`VOLUME_FADE_EXTRA_SECS`] longer and its
+    /// cloud terms the shaped path (cloud_archetypes.rs `fade_curve_for`): decided once, when the
+    /// fade starts ([`SkyState::fade_to`]), from [`SkyState::stretch_ready`]; a fade turned round
+    /// keeps it, and only the Volumetric clouds row switched off ends it in a fade
+    /// ([`fade_cadence`], which starts [`Look::catch_up`]) [design, #5492]. Never from the march
+    /// drawn or the cloud amount: the stretch moves the amount, and the march follows it.
     pub(crate) stretched: bool,
-    /// The shown weather's precipitation has begun in the stretched drawn fade under way (as
-    /// `SkyState::precipitation_latched`).
+    /// The shown weather's precipitation has begun in the lengthened drawn fade under way
+    /// ([`Look::precipitation_begun`]): set once the fade crosses the weather's share, cleared
+    /// when a fade starts or turns, so the drawn rain never turns back in a fade [design, #5492].
     pub(crate) latched: bool,
     /// The hours since the last half-minute step that smooth readings have given the drawn fade
-    /// already (as `SkyState::fade_given`).
+    /// already; the next step gives it the rest, so switching [`SkyState::smooth_fade`] between
+    /// two steps moves nothing by itself and counts no time twice or not at all.
     pub(crate) fade_given: f32,
-    /// The drawn fade's length as last noted (as `SkyState::fade_length_logged`; the game's fade
-    /// writes the log line).
+    /// The drawn fade's length last logged ([`SkyState::advance_look`]); `None` until a new
+    /// fade's first step.
     pub(crate) length_logged: Option<f32>,
+    /// The Volumetric clouds row was switched off in a stretched fade: the seconds left in which
+    /// the drawn fade eases to the game's ([`SkyState::catch_up_look`], [`LOOK_CATCH_UP_SECS`]),
+    /// not moved by the clock meanwhile; no snap, and not counted as a change at once [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+    pub(crate) catch_up: Option<f32>,
+}
+
+impl Default for Look {
+    /// No fade under way.
+    fn default() -> Self {
+        Look { prev: None, fade: 1.0, stretched: false, latched: false, fade_given: 0.0, length_logged: None, catch_up: None }
+    }
 }
 
 impl Look {
-    /// No fade under way.
-    fn settled() -> Self {
-        Look { fade: 1.0, ..Default::default() }
-    }
-
     /// Take a change of the weather shown from `old` to FormID `to` ([`fade_change`]): a fade from
     /// the start takes the stretch `stretch_ready`, a turned one keeps its own.
     fn change(&mut self, old: &Weather, to: u32, instant: bool, stretch_ready: bool) {
@@ -817,13 +840,13 @@ impl Look {
     }
 
     /// The drawn fade is lengthened: stretched, with no script's transition time `override_secs`
-    /// (as [`SkyState::fade_lengthened`]).
+    /// ([`SkyState::look_lengthened`]).
     fn lengthened(&self, override_secs: Option<f32>) -> bool {
         self.stretched && override_secs.is_none()
     }
 
-    /// Move the drawn fade by `hours` over a fade of `length` game hours (as
-    /// `SkyState::advance_fade_over`).
+    /// Move the drawn fade by `hours` over a fade of `length` game hours: the game's rule
+    /// ([`SkyState::advance_fade`]) on the drawn fraction.
     fn advance_over(&mut self, hours: f32, length: f32) {
         self.fade = if length > 0.0 { (self.fade + hours / length).min(1.0) } else { 1.0 };
         if self.fade >= 1.0 {
@@ -832,7 +855,7 @@ impl Look {
     }
 
     /// Latch the shown weather's precipitation once a lengthened drawn fade has crossed its share
-    /// `share` (as `SkyState::note_precipitation`).
+    /// `share`.
     fn note_precipitation(&mut self, share: f32, override_secs: Option<f32>) {
         if self.prev.is_some() && self.lengthened(override_secs) && self.fade >= share {
             self.latched = true;
@@ -848,9 +871,10 @@ impl Look {
         fading
     }
 
-    /// The shown weather's precipitation has begun on screen (as
-    /// [`SkyState::precipitation_begun`]). Read from the next step (#5492).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The shown weather's precipitation has begun on screen: the drawn fade over, or under the
+    /// stretch from the weather's precipitation "begin fade in" share, where `weather_fx` starts
+    /// it, so the drawn rain and the ripples begin at one moment [design, #5492]. Once begun in a
+    /// fade it stays begun to the fade's end.
     pub(crate) fn precipitation_begun(&self) -> bool {
         self.prev.is_none() || self.latched
     }
@@ -890,11 +914,14 @@ pub struct SkyState {
     /// The next change the sky would make is skipped (a short fast travel under the
     /// player's Improved Weather tweak, [`SkyState::keep_weather_once`]).
     keep_once: bool,
-    /// The weather being faded out, while a change is in progress.
+    /// The weather being faded out, while a change is in progress: the game's fade, the one
+    /// scripts and Code Mods see (GetCurrentWeatherPercent, IsRaining, GetOutgoingWeather, the
+    /// stealth light), at the record's length and the clock's half-minute steps whatever the
+    /// graphics settings, as main. The picture follows [`Self::look`] [design, #5492].
     pub prev: Option<Weather>,
-    /// Progress of the fade from `prev` to `weather` (1 = done).
+    /// Progress of the game's fade from `prev` to `weather` (1 = done).
     pub fade: f32,
-    /// The fade as drawn ([`Look`]): for now the game's fade (`prev`, `fade`) to the bit.
+    /// The fade as drawn ([`Look`]): the game's, stretched while the archetype clouds are drawn.
     pub(crate) look: Look,
     /// The climate's weathers with their gates, when the weather follows the climate
     /// (no --weather).
@@ -942,38 +969,22 @@ pub struct SkyState {
     /// of GameDaysPassed there, which turns at whatever hour the game began (noon in a new
     /// game) [design, #7797]. `None` until the calendar is noted.
     day_clock: Option<DayClock>,
-    /// A weather fade moves with every clock reading, not with the half-minute steps: the
-    /// volumetric clouds are drawn ([`fade_cadence`]). Off, the steps' cadence.
+    /// The drawn weather fade ([`Look`]) moves with every clock reading, not with the half-minute
+    /// steps: the volumetric clouds are drawn ([`fade_cadence`]). Off, the steps' cadence. The
+    /// game's fade always takes the steps, so GetCurrentWeatherPercent reads the same with the rows
+    /// on and off (on main it took this cadence too) [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
     pub(crate) smooth_fade: bool,
-    /// The fade under way (or the last one) takes [`VOLUME_FADE_EXTRA_SECS`] longer and its
-    /// cloud terms the shaped path (cloud_archetypes.rs `fade_curve_for`): decided once, when the
-    /// fade starts ([`Self::fade_to`]), from [`Self::stretch_ready`]; a fade turned round keeps
-    /// it, and only the Volumetric clouds row switched off ends it in a fade ([`fade_cadence`]),
-    /// the fade then keeping its fraction, only its rate changing [design, #5492]. Never from the
-    /// march drawn or the cloud amount: the stretch moves the amount, and the march follows it.
-    pub(crate) stretch_fade: bool,
-    /// A fade starting now would be stretched: the Volumetric clouds row on and the archetype
+    /// A drawn fade starting now would be stretched: the Volumetric clouds row on and the archetype
     /// march able to draw whatever the amount (cloud_archetypes.rs `CloudArchetypeReady`, last
     /// frame's), set by [`fade_cadence`] [design, #5492].
     pub(crate) stretch_ready: bool,
     /// The game's TimeScale as `sky_follows_game` last read it (`--play`); `None`: the default
     /// ([`Self::time_scale_now`]).
     pub(crate) game_time_scale: Option<f32>,
-    /// The fade length last logged for the fade under way ([`Self::advance_fade`]); `None` until
-    /// a new fade's first step.
-    fade_length_logged: Option<f32>,
-    /// The shown weather's precipitation has begun in the stretched fade under way
-    /// ([`Self::precipitation_begun`]): set once the fade crosses the weather's share, cleared
-    /// when a fade starts or turns ([`Self::fade_to`]), so IsRaining and IsSnowing never turn
-    /// back in a fade (the row switched off, a sky made again) [design, #5492].
-    precipitation_latched: bool,
-    /// Changes made at once (ForceWeather, also to the weather fading in): counted so that the
-    /// clouds snap with the sky (cloud_archetypes.rs `CloudAtmosphereState::step`).
+    /// Changes the drawn fade made at once (ForceWeather, also to the weather fading in under a
+    /// lengthened drawn fade): counted so that the clouds snap with the sky
+    /// (cloud_archetypes.rs `CloudAtmosphereState::step`).
     pub(crate) instant_changes: u64,
-    /// The hours since the last half-minute step that smooth readings have given the fade
-    /// already; the next step gives it the rest, so switching [`Self::smooth_fade`] between
-    /// two steps moves nothing by itself and counts no time twice or not at all.
-    fade_given: f32,
     /// The hours since the last half-minute step of the last clock reading, smooth or not.
     clock_ahead: f32,
     /// The list (region FormID, `None` for the climate) and its eligible weathers the
@@ -1228,7 +1239,7 @@ impl SkyState {
             keep_once: false,
             prev: None,
             fade: 1.0,
-            look: Look::settled(),
+            look: Look::default(),
             choices,
             image_space,
             world_image_space_id,
@@ -1246,13 +1257,9 @@ impl SkyState {
             sun_hour: None,
             day_clock: None,
             smooth_fade: false,
-            stretch_fade: false,
             stretch_ready: false,
             game_time_scale: None,
-            fade_length_logged: None,
-            precipitation_latched: false,
             instant_changes: 0,
-            fade_given: 0.0,
             clock_ahead: 0.0,
             rolled_for: None,
             pick: wid,
@@ -1282,13 +1289,12 @@ impl SkyState {
     pub(crate) fn carry_weather_from(&mut self, from: &SkyState) {
         // The clock goes on in the same step: what it has read of it, and given the fade.
         if self.hour == from.real_hour() {
-            (self.clock_ahead, self.fade_given) = (from.clock_ahead, from.fade_given);
-            self.look.fade_given = from.look.fade_given;
+            (self.clock_ahead, self.look.fade_given) = (from.clock_ahead, from.look.fade_given);
         }
         // What the renderer and the game's clock are doing goes on too: the fade's cadence (the
         // volume is still drawn: no false turn of the stretch), the TimeScale, and the count of
-        // instant changes (a new count would snap the clouds) [design, #5492]. The fade's stretch
-        // goes on with the fade, below.
+        // instant changes (a new count would snap the clouds) [design, #5492]. The drawn fade's
+        // stretch goes on with it, below.
         (self.smooth_fade, self.stretch_ready, self.game_time_scale, self.instant_changes) = (from.smooth_fade, from.stretch_ready, from.game_time_scale, from.instant_changes);
         // A script's weather not held is the weather system's to change: into a worldspace
         // of another climate it does not come (#6097: Lonesome Road's forced weather
@@ -1298,24 +1304,21 @@ impl SkyState {
             info!("weather: {} ({:08X}), a script's and not held, stays behind in the other climate", from.weather.edid.as_deref().unwrap_or("?"), from.weather.form_id);
         }
         if (from.script.is_none() && !from.pinned) || unheld_elsewhere {
-            // A fade under way is not carried: this sky shows its own weather at once, so the change
-            // is counted as one at once and the clouds snap with it (a weather of the same FormID
-            // as the fade's target would otherwise leave them easing from the fade's blend), and no
-            // stretch is left on a sky that is not fading [design, #5492].
-            if from.prev.is_some() {
+            // A fade under way is not carried: this sky shows its own weather at once, so a drawn
+            // fade left behind is counted as a change at once and the clouds snap with it (a weather
+            // of the same FormID as the fade's target would otherwise leave them easing from the
+            // fade's blend), and no stretch is left on a sky that is not fading [design, #5492].
+            if from.look.prev.is_some() {
                 self.instant_changes = from.instant_changes.wrapping_add(1);
             }
             return;
         }
-        self.stretch_fade = from.stretch_fade;
         self.pinned = from.pinned;
         self.resume = from.resume;
         self.script = from.script.map(|sw| ScriptWeather { roll: self.rolls, ..sw });
         self.weather = from.weather.clone();
         self.prev = from.prev.clone();
         self.fade = from.fade;
-        self.fade_length_logged = from.fade_length_logged;
-        self.precipitation_latched = from.precipitation_latched;
         // The drawn fade goes on with it; the clock's share given goes on only in the same step
         // (above).
         self.look = Look { fade_given: self.look.fade_given, ..from.look.clone() };
@@ -1564,10 +1567,12 @@ impl SkyState {
         let pick = self.pick;
         if pick == self.weather.form_id {
             if instant {
-                // A fade to the pick ended at once is counted as a change at once, so the clouds
-                // snap with the sky ([`Self::finish_fade`], #5492).
-                self.finish_fade();
+                // A fade to the pick ended at once: the game's as main; the drawn one's end is
+                // counted as a change at once, so the clouds snap with the sky
+                // ([`Self::finish_look_fade`], #5492).
+                self.prev = None;
                 self.fade = 1.0;
+                self.finish_look_fade();
                 self.look.fade = 1.0;
             }
             return;
@@ -1600,41 +1605,32 @@ impl SkyState {
         self.changed = true;
     }
 
-    /// Make `w` the weather and set the fade to it ([`SkyState::switch_to`]).
-    /// The game's fade and the drawn one ([`Look`]) take the change by the same rules
-    /// ([`fade_change`]).
+    /// Make `w` the weather and set the fade to it ([`SkyState::switch_to`]). The game's fade and
+    /// the drawn one ([`Look`]) take the change by the same rules ([`fade_change`]), each on its
+    /// own fraction: in a stretched fade the two stand apart, so a third weather may take a
+    /// different outgoing weather for each, and the picture jump as on main [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+    /// The game's fade is never stretched.
     fn fade_to(&mut self, w: Weather, instant: bool) {
         let old = std::mem::replace(&mut self.weather, w);
         let to = self.weather.form_id;
-        let (prev, fade, change) = fade_change(self.prev.take(), self.fade, &old, to, instant);
-        (self.prev, self.fade) = (prev, fade);
-        // A fade turned round where it stands keeps its stretch (and so its curve, which a turn
-        // leaves continuous); a fade from the start takes the stretch in force now, and keeps it to
-        // its end ([`Self::stretch_fade`]). The drawn fade takes the same, for now.
-        if change == FadeChange::Started {
-            self.stretch_fade = self.stretch_ready;
-        }
+        (self.prev, self.fade, _) = fade_change(self.prev.take(), self.fade, &old, to, instant);
+        // A drawn fade turned round where it stands keeps its stretch (and so its curve, which a
+        // turn leaves continuous); one from the start takes the stretch in force now, and keeps it
+        // to its end ([`Look::stretched`]).
         self.look.change(&old, to, instant, self.stretch_ready);
         if instant {
             self.instant_changes = self.instant_changes.wrapping_add(1);
         } else {
-            // Logged at its first step, with the length then in force ([`Self::advance_fade`]).
-            self.fade_length_logged = None;
-            // The rain's moment is the new fade's (or the turned one's) to find again.
-            self.precipitation_latched = false;
-            self.note_precipitation();
+            // The drawn rain's moment is the new fade's (or the turned one's) to find again.
             self.note_look_precipitation();
         }
     }
 
-    /// End a fade under way at once (ForceWeather to the weather fading in), the game's and the
-    /// drawn one, counted as an instant change so the clouds snap with the sky.
-    fn finish_fade(&mut self) {
-        let game = self.prev.take().is_some();
-        if game {
-            self.fade = 1.0;
-        }
-        if self.look.finish() || game {
+    /// End the drawn fade under way at once (ForceWeather to the weather fading in under a
+    /// lengthened drawn fade, a jump of the clock), counted as an instant change so the clouds
+    /// snap with the sky. The game's fade is the caller's.
+    fn finish_look_fade(&mut self) {
+        if self.look.finish() {
             self.changed = true;
             self.instant_changes = self.instant_changes.wrapping_add(1);
         }
@@ -1656,26 +1652,28 @@ impl SkyState {
         self.game_time_scale.unwrap_or(DEFAULT_TIME_SCALE)
     }
 
-    /// The game hours the fade to the weather shown takes ([`fade_length_hours`]): a script's
-    /// override, else the weather's own, lengthened by 90 real seconds at
-    /// [`Self::time_scale_now`] while [`Self::stretch_fade`].
-    pub(crate) fn fade_length_hours(&self) -> f32 {
-        fade_length_hours(&self.weather, self.weather_visual_overrides.transition_seconds, self.stretch_fade, self.time_scale_now())
+    /// The game hours the drawn fade to the weather shown takes ([`fade_length_hours`]): a
+    /// script's override, else the weather's own, lengthened by 90 real seconds at
+    /// [`Self::time_scale_now`] while [`Look::stretched`]. The game's fade takes the same
+    /// without the stretch ([`Self::advance_fade`]).
+    pub(crate) fn look_fade_length_hours(&self) -> f32 {
+        fade_length_hours(&self.weather, self.weather_visual_overrides.transition_seconds, self.look.stretched, self.time_scale_now())
     }
 
-    /// The fade under way is lengthened: stretched ([`Self::stretch_fade`]) and with no script's
-    /// transition time, which is taken as asked ([`fade_length_hours`]). The cloud terms take the
-    /// shaped path only then (cloud_archetypes.rs `fade_curve_for`): on a script's 10 s fade the
-    /// shaped clouds trailed the sky [design, #5492]. So too the rain's one moment (IsRaining,
-    /// IsSnowing, the ripples, the outgoing rain), the lightning waiting for the rain, the ground
-    /// haze's blend and ForceWeather ending the fade: a fade of a script's length keeps main's rules.
-    pub(crate) fn fade_lengthened(&self) -> bool {
-        self.stretch_fade && self.weather_visual_overrides.transition_seconds.is_none()
+    /// The drawn fade under way is lengthened: stretched ([`Look::stretched`]) and with no
+    /// script's transition time, which is taken as asked ([`fade_length_hours`]). The cloud terms
+    /// take the shaped path only then (cloud_archetypes.rs `fade_curve_for`): on a script's 10 s
+    /// fade the shaped clouds trailed the sky [design, #5492]. So too the drawn rain's one moment
+    /// (the precipitation, the ripples, the outgoing rain), the lightning drawn waiting for the
+    /// rain, the ground haze's blend and ForceWeather ending the drawn fade: a fade of a script's
+    /// length keeps main's rules. The game's fade is never lengthened.
+    pub(crate) fn look_lengthened(&self) -> bool {
+        self.look.lengthened(self.weather_visual_overrides.transition_seconds)
     }
 
-    /// The log's words for where [`Self::fade_length_hours`] comes from.
+    /// The log's words for where [`Self::look_fade_length_hours`] comes from.
     fn fade_length_reason(&self) -> String {
-        match (self.weather_visual_overrides.transition_seconds, self.stretch_fade) {
+        match (self.weather_visual_overrides.transition_seconds, self.look.stretched) {
             (Some(_), _) => "a script's transition time".to_string(),
             (None, true) => format!("the weather's own {:.4}, lengthened by 90 real seconds while the archetype clouds are drawn", self.weather.transition_hours()),
             (None, false) => "the weather's own".to_string(),
@@ -1694,11 +1692,12 @@ impl SkyState {
             if hold { ", held until released" } else { "" }
         );
         if w.form_id == self.weather.form_id {
-            // ForceWeather to the weather already fading in: at once is at once, in a stretched
-            // fade (a minute and a half of it left running would be no ForceWeather); otherwise
-            // the fade goes on, as before (main returned here) [design, #5492].
-            if instant && self.fade_lengthened() {
-                self.finish_fade();
+            // ForceWeather to the weather already fading in: the game's fade goes on, as main
+            // (which returned here). A lengthened drawn fade ends at once (a minute and a half of it
+            // left running would be no ForceWeather), counted so the clouds snap with it; a drawn
+            // fade not lengthened goes on with the game's [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+            if instant && self.look_lengthened() {
+                self.finish_look_fade();
             }
             return;
         }
@@ -1737,44 +1736,25 @@ impl SkyState {
         }
     }
 
-    /// The weather shown is rainy (WTHR DATA) and its rain has begun ([`Self::precipitation_begun`])
-    /// (IsRaining).
-    /// Under a stretched fade also while the rain of a rainy weather fading out still falls
-    /// ([`Self::outgoing_rain_falls`]).
+    /// The weather shown is rainy (WTHR DATA) and its change is over (IsRaining): the game's fade,
+    /// as main, whatever is drawn; under a stretched drawn fade scripts may say rain up to 90 s
+    /// before the picture shows it [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
     pub fn raining(&self) -> bool {
-        (self.weather.rainy && self.precipitation_begun()) || self.outgoing_rain_falls()
+        self.weather.rainy && self.prev.is_none()
     }
 
-    /// Under a stretched fade, the weather fading out is rainy and its rain still falls: the fade
-    /// is short of its precipitation "end fade out" share, where `weather_fx` stops that rain
-    /// (`fade_share_on`, `Role::Outgoing`). So under the stretch the rain's end is one moment
-    /// too: the rain, the ripples and IsRaining stop together; not stretched, IsRaining is false and
-    /// the ripples stop from the fade's start, as before. IsSnowing reads the weather shown only
-    /// and keeps that rule [design, #5492].
-    pub(crate) fn outgoing_rain_falls(&self) -> bool {
-        self.fade_lengthened() && self.prev.as_ref().is_some_and(|p| p.rainy && self.fade < f32::from(p.precipitation_fade.1) / 255.0)
+    /// Under a lengthened drawn fade, the weather fading out on screen is rainy and its rain still
+    /// falls: the drawn fade is short of its precipitation "end fade out" share, where `weather_fx`
+    /// stops that rain (`fade_share_on`, `Role::Outgoing`). So under the stretch the drawn rain's
+    /// end is one moment: the rain and the ripples stop together; not lengthened, the ripples stop
+    /// from the fade's start, as before. The scripts' IsRaining keeps main's rule ([`Self::raining`])
+    /// [design, #5492].
+    pub(crate) fn look_outgoing_rain_falls(&self) -> bool {
+        self.look_lengthened() && self.look.prev.as_ref().is_some_and(|p| p.rainy && self.look.fade < f32::from(p.precipitation_fade.1) / 255.0)
     }
 
-    /// The shown weather's precipitation has begun: with the fade not stretched when its change is
-    /// over, as before (IsRaining and IsSnowing turn true at the fade's end); under the stretch
-    /// (#5492) from the weather's precipitation "begin fade in" share of the fade, where
-    /// `weather_fx` starts its precipitation, so the rain, the ripples, IsRaining and IsSnowing
-    /// begin at one moment and the lightning never before it (`weather_fx::lightning_on`)
-    /// [design, #5492: one moment for the rain through a fade a minute and a half long].
-    /// Once begun in a fade it stays begun to the fade's end ([`Self::note_precipitation`]).
-    pub(crate) fn precipitation_begun(&self) -> bool {
-        self.prev.is_none() || self.precipitation_latched
-    }
-
-    /// Latch [`Self::precipitation_begun`] once a stretched fade has crossed the shown weather's
-    /// precipitation share (after every move of the fade and at its start).
-    fn note_precipitation(&mut self) {
-        if self.prev.is_some() && self.fade_lengthened() && self.fade >= self.precipitation_share() {
-            self.precipitation_latched = true;
-        }
-    }
-
-    /// [`Self::note_precipitation`] for the drawn fade ([`Look`]).
+    /// Latch [`Look::precipitation_begun`] once a lengthened drawn fade has crossed the shown
+    /// weather's precipitation share (after every move of the drawn fade and at its start).
     fn note_look_precipitation(&mut self) {
         let share = self.precipitation_share();
         self.look.note_precipitation(share, self.weather_visual_overrides.transition_seconds);
@@ -1786,18 +1766,19 @@ impl SkyState {
         f32::from(self.weather.precipitation_fade.0) / 255.0
     }
 
-    /// Rain falls on the water now (ripples.rs): the shown weather is rainy, from the fade's
-    /// start as before, or under the stretch from [`Self::precipitation_begun`] [design, #5492].
-    /// Under the stretch also while the outgoing weather's rain falls ([`Self::outgoing_rain_falls`]).
+    /// Rain falls on the water now (ripples.rs), by the drawn fade: the shown weather is rainy, from
+    /// the fade's start as before, or under the stretch from [`Look::precipitation_begun`]. Under
+    /// the stretch also while the outgoing weather's rain falls ([`Self::look_outgoing_rain_falls`])
+    /// [design, #5492].
     pub(crate) fn rain_on_water(&self) -> bool {
-        (self.weather.rainy && (!self.fade_lengthened() || self.precipitation_begun())) || self.outgoing_rain_falls()
+        (self.weather.rainy && (!self.look_lengthened() || self.look.precipitation_begun())) || self.look_outgoing_rain_falls()
     }
 
     /// Set the hour; `instant` skips weather fades (a jump rather than time passing).
     pub fn set_hour(&mut self, hour: f32, instant: bool) {
         self.hour = hour.rem_euclid(24.0);
         self.sun_hour = None;
-        (self.clock_ahead, self.fade_given, self.look.fade_given) = (0.0, 0.0, 0.0);
+        (self.clock_ahead, self.look.fade_given) = (0.0, 0.0);
         self.follow_climate(instant);
         self.changed = true;
     }
@@ -1939,18 +1920,14 @@ impl SkyState {
         // An exact whole-day wait (24h, 48h, ...) repeats `GameHour` so `ahead < 1/120`
         // even though GameDaysPassed advanced by >= 1 full day [design, #5483].
         let whole_day_wait = ahead < 1.0 / 120.0 && total_forward >= 24.0 - 1.0 / 120.0;
-        // While the volume is drawn an ongoing fade also moves between the steps, by the
-        // interval since the last clock reading, so the cloud field and its cached sunlight
-        // move together.
-        // The game's fade and the drawn one ([`Look`]) each count what they were given.
+        // While the volume is drawn the drawn fade ([`Look`]) also moves between the steps, by the
+        // interval since the last clock reading, so the cloud field and its cached sunlight move
+        // together. The game's fade takes the steps alone, as with the volume off, so
+        // GetCurrentWeatherPercent reads the same with the rows on and off (main moved the game's
+        // fade between the steps too) [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
         if ahead < 1.0 / 120.0 && !whole_day_wait {
-            let give = (ahead - self.clock_ahead).min(ahead - self.fade_given);
-            if self.smooth_fade && give > 0.0 {
-                self.fade_given += give;
-                self.advance_fade(give);
-            }
             let give = (ahead - self.clock_ahead).min(ahead - self.look.fade_given);
-            if self.smooth_fade && give > 0.0 {
+            if self.smooth_fade && give > 0.0 && self.look.catch_up.is_none() {
                 self.look.fade_given += give;
                 self.advance_look(give);
             }
@@ -1959,23 +1936,18 @@ impl SkyState {
         if whole_day_wait {
             self.days_passed = day;
             self.days_at_step = Some(days_passed);
-            self.advance_fade_skipped((total_forward - self.fade_given).max(0.0));
+            self.advance_fade(total_forward.max(0.0));
             self.advance_look_skipped((total_forward - self.look.fade_given).max(0.0));
             self.set_hour(hour, true);
         } else if (1.0 / 120.0..12.0).contains(&ahead) {
             self.days_passed = day;
             self.days_at_step = Some(days_passed);
-            // A wait, a sleep or a fast travel skips time at the weather's own rate; the
-            // half-minute steps of play are watched, at the stretched one.
-            let skip = fade_skip_hours(self.time_scale_now());
-            let hours = (ahead - self.fade_given).max(0.0);
-            if hours >= skip {
-                self.advance_fade_skipped(hours);
-            } else {
-                self.advance_fade(hours);
-            }
+            // The game's fade at its own rate, as main. The drawn one: a wait, a sleep or a fast
+            // travel skips time at the weather's own rate; the half-minute steps of play are
+            // watched, at the stretched one.
+            self.advance_fade(ahead);
             let hours = (ahead - self.look.fade_given).max(0.0);
-            if hours >= skip {
+            if hours >= fade_skip_hours(self.time_scale_now()) {
                 self.advance_look_skipped(hours);
             } else {
                 self.advance_look(hours);
@@ -2019,78 +1991,64 @@ impl SkyState {
         physical_directional_gain(self.interior.is_some(), self.sun_light_dir().y >= 0.0)
     }
 
-    /// Advance a weather fade by `hours` of game time that were watched, at the rate of
-    /// [`Self::fade_length_hours`] now: a turn of [`Self::stretch_fade`], a script's override or
-    /// a TimeScale change keeps the fraction and changes only the rate. A stretched fade's length
-    /// is logged at its first step and again whenever it changes (the row switched off included),
-    /// so the line names the length really applied (a script setting an override and a weather in
-    /// one frame included); a fade never stretched logs nothing, as before [design, #5492].
+    /// Advance the game's weather fade by `hours` of game time at the weather's own rate or a
+    /// script's transition time, as main: never stretched, whatever is drawn [design, #5492].
     fn advance_fade(&mut self, hours: f32) {
-        if self.prev.is_none() {
-            return;
-        }
-        let length = self.fade_length_hours();
-        if self.fade_length_logged != Some(length) && (self.stretch_fade || self.fade_length_logged.is_some()) {
-            let real = fade_length_words(length, self.time_scale_now());
-            match self.fade_length_logged {
-                None => info!("weather: the fade takes {length:.4} game hours, {real} ({})", self.fade_length_reason()),
-                Some(_) => info!("weather: the fade under way, {:.0} % done, now takes {length:.4} game hours, {real} ({})", self.fade * 100.0, self.fade_length_reason()),
-            }
-            self.fade_length_logged = Some(length);
-        }
-        self.advance_fade_over(hours, length);
-    }
-
-    /// Advance a weather fade by `hours` of game time skipped (a wait, a sleep, a fast travel:
-    /// [`fade_skip_hours`] or more in one step) at the weather's own rate, as before: the 90 s of
-    /// the stretch are for watching, so a wait or a trip longer than the record's fade still ends
-    /// it [design, #5492].
-    fn advance_fade_skipped(&mut self, hours: f32) {
         if self.prev.is_some() {
             let length = fade_length_hours(&self.weather, self.weather_visual_overrides.transition_seconds, false, self.time_scale_now());
-            self.advance_fade_over(hours, length);
-        }
-    }
-
-    fn advance_fade_over(&mut self, hours: f32, length: f32) {
-        self.fade = if length > 0.0 { (self.fade + hours / length).min(1.0) } else { 1.0 };
-        if self.fade >= 1.0 {
-            // The outgoing weather's release, for placing what the clouds do at a stretched
-            // fade's end (#5492).
-            if let (true, Some(p)) = (self.stretch_fade, self.prev.as_ref()) {
-                let name = |w: &Weather| w.edid.clone().unwrap_or_else(|| format!("{:08X}", w.form_id));
-                info!("weather: the stretched fade to {} is over, {} released", name(&self.weather), name(p));
+            self.fade = if length > 0.0 { (self.fade + hours / length).min(1.0) } else { 1.0 };
+            if self.fade >= 1.0 {
+                self.prev = None;
             }
-            self.prev = None;
-        }
-        self.note_precipitation();
-        self.changed = true;
-    }
-
-    /// [`Self::advance_fade`] for the drawn fade ([`Look`]): `hours` of game time watched, at the
-    /// rate of its own length (its own stretch). Logs nothing: the game's fade writes the lines.
-    fn advance_look(&mut self, hours: f32) {
-        if self.look.prev.is_none() {
-            return;
-        }
-        let length = fade_length_hours(&self.weather, self.weather_visual_overrides.transition_seconds, self.look.stretched, self.time_scale_now());
-        if self.look.length_logged != Some(length) && (self.look.stretched || self.look.length_logged.is_some()) {
-            self.look.length_logged = Some(length);
-        }
-        self.look.advance_over(hours, length);
-        self.note_look_precipitation();
-        self.changed = true;
-    }
-
-    /// [`Self::advance_fade_skipped`] for the drawn fade ([`Look`]): time skipped moves it at the
-    /// weather's own rate.
-    fn advance_look_skipped(&mut self, hours: f32) {
-        if self.look.prev.is_some() {
-            let length = fade_length_hours(&self.weather, self.weather_visual_overrides.transition_seconds, false, self.time_scale_now());
-            self.look.advance_over(hours, length);
-            self.note_look_precipitation();
             self.changed = true;
         }
+    }
+
+    /// Advance the drawn weather fade ([`Look`]) by `hours` of game time that were watched, at the
+    /// rate of [`Self::look_fade_length_hours`] now: a turn of [`Look::stretched`], a script's
+    /// override or a TimeScale change keeps the fraction and changes only the rate. A stretched
+    /// fade's length is logged at its first step and again whenever it changes, so the line names
+    /// the length really applied (a script setting an override and a weather in one frame
+    /// included); a fade never stretched logs nothing, as before [design, #5492]. Still while it
+    /// catches up with the game's ([`Look::catch_up`]).
+    fn advance_look(&mut self, hours: f32) {
+        if self.look.prev.is_none() || self.look.catch_up.is_some() {
+            return;
+        }
+        let length = self.look_fade_length_hours();
+        if self.look.length_logged != Some(length) && (self.look.stretched || self.look.length_logged.is_some()) {
+            let real = fade_length_words(length, self.time_scale_now());
+            match self.look.length_logged {
+                None => info!("weather: the drawn fade takes {length:.4} game hours, {real} ({})", self.fade_length_reason()),
+                Some(_) => info!("weather: the drawn fade under way, {:.0} % done, now takes {length:.4} game hours, {real} ({})", self.look.fade * 100.0, self.fade_length_reason()),
+            }
+            self.look.length_logged = Some(length);
+        }
+        self.advance_look_over(hours, length);
+    }
+
+    /// Advance the drawn fade by `hours` of game time skipped (a wait, a sleep, a fast travel:
+    /// [`fade_skip_hours`] or more in one step) at the weather's own rate, as the game's: the 90 s
+    /// of the stretch are for watching, so a wait or a trip longer than the record's fade still
+    /// ends it [design, #5492].
+    fn advance_look_skipped(&mut self, hours: f32) {
+        if self.look.prev.is_some() && self.look.catch_up.is_none() {
+            let length = fade_length_hours(&self.weather, self.weather_visual_overrides.transition_seconds, false, self.time_scale_now());
+            self.advance_look_over(hours, length);
+        }
+    }
+
+    fn advance_look_over(&mut self, hours: f32, length: f32) {
+        let name = |w: &Weather| w.edid.clone().unwrap_or_else(|| format!("{:08X}", w.form_id));
+        // The outgoing weather's release, for placing what the clouds do at a stretched fade's
+        // end (#5492).
+        let released = self.look.prev.as_ref().filter(|_| self.look.stretched).map(name);
+        self.look.advance_over(hours, length);
+        if let (None, Some(p)) = (&self.look.prev, released) {
+            info!("weather: the stretched drawn fade to {} is over, {p} released", name(&self.weather));
+        }
+        self.note_look_precipitation();
+        self.changed = true;
     }
 
     /// The time-lapse clock's step (`update_sky`, `--time-scale`): `real_secs` of real time at
@@ -2105,6 +2063,45 @@ impl SkyState {
         self.advance_fade(dt);
         self.advance_look(dt);
         self.set_hour(h, false);
+    }
+
+    /// The Volumetric clouds row was switched off in a stretched drawn fade ([`fade_cadence`]):
+    /// ease the drawn fade to the game's over [`LOOK_CATCH_UP_SECS`], `dt` real seconds at a time,
+    /// with no snap and no change counted at once [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+    /// Possible without a jump while both fade from the same weather (the drawn fraction eases to
+    /// the game's), while only the drawn one fades (to 1) and while only the game's does (the drawn
+    /// one takes its outgoing weather at 1 and eases down). When they fade from different weathers
+    /// (a third weather taken in a stretched fade, each by its own fraction) no single drawn fade
+    /// leads from one to the other without a jump: that case is open (#5492); the drawn fade then
+    /// goes on by itself at the weather's own rate, as the row's turn did before, and the two meet
+    /// when both are over.
+    pub(crate) fn catch_up_look(&mut self, dt: f32) {
+        let Some(left) = self.look.catch_up else { return };
+        let target = match (&self.look.prev, &self.prev) {
+            (Some(l), Some(g)) if l.form_id == g.form_id => self.fade,
+            (Some(_), None) => 1.0,
+            (None, Some(g)) => {
+                self.look.prev = Some(g.clone());
+                self.look.fade = 1.0;
+                self.fade
+            }
+            (None, None) => 1.0,
+            (Some(_), Some(_)) => {
+                info!("weather: the row is off and the drawn fade, from another weather than the game's, goes on by itself");
+                self.look.catch_up = None;
+                return;
+            }
+        };
+        if dt >= left || left <= 0.0 || !dt.is_finite() {
+            // Caught up: the game's fade to the bit from here on.
+            (self.look.prev, self.look.fade) = (self.prev.clone(), self.fade);
+            (self.look.latched, self.look.length_logged, self.look.fade_given, self.look.catch_up) = (false, None, 0.0, None);
+        } else {
+            let step = if dt > 0.0 { dt / left } else { 0.0 };
+            self.look.fade += (target - self.look.fade) * step;
+            self.look.catch_up = Some(left - dt);
+        }
+        self.changed = true;
     }
 
     /// Every colour type now as stored (0..255), for GetCurrentSkyColor
@@ -2135,22 +2132,36 @@ impl SkyState {
         self.color_at(ty, self.hour)
     }
 
-    /// Weather color at `hour`, including weather session overrides but excluding the
-    /// current Code Mod layer. This also supplies the time-sampled sky lookup.
+    /// Weather color at `hour` as drawn (the drawn fade, [`Look`]), including weather session
+    /// overrides but excluding the current Code Mod layer. This also supplies the time-sampled sky
+    /// lookup.
     pub fn color_at(&self, ty: ColorType, hour: f32) -> [f32; 3] {
+        self.color_at_by(ty, hour, self.look.prev.as_ref(), self.look.fade)
+    }
+
+    /// The weather colour now by the game's fade, with no Code Mod layer: the Code Mods' fold
+    /// starts from it, as from what a mod reads (codemod_weather.rs `VanillaWeatherBase`) [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+    pub(crate) fn game_color(&self, ty: ColorType) -> [f32; 3] {
+        self.color_at_by(ty, self.hour, self.prev.as_ref(), self.fade)
+    }
+
+    /// [`Self::color_at`] across the fade from `prev` at `fade`.
+    fn color_at_by(&self, ty: ColorType, hour: f32, prev: Option<&Weather>, fade: f32) -> [f32; 3] {
         let of = |w: &Weather| w.color_with(&self.climate, ty, hour, self.weather_visual_overrides.colors.get(&w.form_id));
         let cur = of(&self.weather);
-        match &self.prev {
+        match prev {
             Some(p) => {
                 let old = of(p);
-                std::array::from_fn(|i| old[i] + (cur[i] - old[i]) * self.fade)
+                std::array::from_fn(|i| old[i] + (cur[i] - old[i]) * fade)
             }
             None => cur,
         }
     }
 
     /// A colour type now as stored (0..255 per channel, blended on the bytes;
-    /// `fnv_world::sky::Weather::color_bytes`), blended across a weather fade, with any
+    /// `fnv_world::sky::Weather::color_bytes`), blended across the game's weather fade (never the
+    /// drawn one: the stealth light and GetCurrentSkyColor are the game's, and may run up to 90 s
+    /// ahead of the stretched picture [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079]), with any
     /// live session `SetWeatherRGBColor` overrides applied. Reads [`Self::real_hour`] so
     /// gameplay stealth detection and script `GetCurrentSkyColor` queries stay isolated from
     /// a live tool's temporary time-of-day preview [design, #7524].
@@ -2205,8 +2216,8 @@ impl SkyState {
             cinematic_at(&base, &adapters, &self.climate, self.hour)
         };
         let cur = at(&self.weather);
-        match &self.prev {
-            Some(p) => at(p).lerp(&cur, self.fade),
+        match &self.look.prev {
+            Some(p) => at(p).lerp(&cur, self.look.fade),
             None => cur,
         }
     }
@@ -2223,24 +2234,37 @@ impl SkyState {
             cinematic_at(&base, &adapters, &self.climate, self.hour).hdr.v[fnv_world::imagespace::HDR_SUNLIGHT_DIMMER]
         };
         let cur = at(&self.weather);
-        let dimmer = match &self.prev {
-            Some(p) => at(p) + (cur - at(p)) * self.fade,
+        let dimmer = match &self.look.prev {
+            Some(p) => at(p) + (cur - at(p)) * self.look.fade,
             None => cur,
         };
         fnv_world::imagespace::sun_scale(dimmer, &self.climate, self.hour)
     }
 
-    /// Fog near, far and strength (0..1), blended across a weather fade; `None` when
-    /// neither weather has fog. Fading to or from a weather without fog fades the
-    /// strength and keeps the other weather's distances. Applies any live session
-    /// `SetWeatherTraitNumeric` (`15..=20`) overrides stored in [`Self::weather_fog_overrides`].
+    /// Fog near, far and strength (0..1) as drawn: [`Self::fog_by`] across the drawn fade
+    /// ([`Look`]).
     pub fn fog(&self) -> Option<(f32, f32, f32)> {
+        self.fog_by(self.look.prev.as_ref(), self.look.fade)
+    }
+
+    /// [`Self::fog`] across the game's fade: what a Code Mod reads (the weather snapshot's fog,
+    /// the fold's base; codemod_weather.rs) [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+    pub(crate) fn game_fog(&self) -> Option<(f32, f32, f32)> {
+        self.fog_by(self.prev.as_ref(), self.fade)
+    }
+
+    /// Fog near, far and strength (0..1), blended across the fade from `prev` at `fade`; `None`
+    /// when neither weather has fog. Fading to or from a weather without fog fades the
+    /// strength and keeps the other weather's distances. Applies any live session
+    /// `SetWeatherTraitNumeric` (`15..=20`) overrides stored in [`Self::weather_fog_overrides`],
+    /// and the Code Mods' fog over it.
+    fn fog_by(&self, prev: Option<&Weather>, fade: f32) -> Option<(f32, f32, f32)> {
         let fog_of = |w: &Weather| w.fog_at_with(&self.climate, self.hour, self.weather_fog_overrides.get(&w.form_id).copied());
         let cur = fog_of(&self.weather);
-        let base = match &self.prev {
+        let base = match prev {
             Some(p) => {
                 let prev = fog_of(p);
-                let t = self.fade;
+                let t = fade;
                 match (prev, cur) {
                     (Some((pn, pf)), Some((n, f))) => Some((pn + (n - pn) * t, pf + (f - pf) * t, 1.0)),
                     (Some((n, f)), None) => Some((n, f, 1.0 - t)),
@@ -2271,10 +2295,10 @@ impl SkyState {
         let fog_of = |w: &Weather| w.fog_at_with(&self.climate, self.hour, self.weather_fog_overrides.get(&w.form_id).copied());
         let power_of = |w: &Weather| w.fog_power_at_with(&self.climate, self.hour, self.weather_fog_overrides.get(&w.form_id).copied());
         let cur = power_of(&self.weather);
-        match &self.prev {
+        match &self.look.prev {
             Some(p) if fog_of(p).is_some() && fog_of(&self.weather).is_some() => {
                 let prev = power_of(p);
-                prev + (cur - prev) * self.fade
+                prev + (cur - prev) * self.look.fade
             }
             Some(p) if fog_of(&self.weather).is_none() => power_of(p),
             _ => cur,
@@ -2349,10 +2373,10 @@ impl SkyState {
             class_factor * fog_factor * blueness
         };
         let cur = weather_clearness(&self.weather);
-        let blended = match &self.prev {
+        let blended = match &self.look.prev {
             Some(p) => {
                 let old = weather_clearness(p);
-                old + (cur - old) * self.fade
+                old + (cur - old) * self.look.fade
             }
             None => cur,
         };
@@ -2516,7 +2540,7 @@ impl SkyState {
         let [fair_size, fair_glare, fair_gain] = FairSun::get().at(self.sun_elevation());
         // The weather's Sun Glare, blended across a weather fade.
         let glare = self.weather.glare_scale();
-        let glare = self.prev.as_ref().map_or(glare, |p| p.glare_scale() + (glare - p.glare_scale()) * self.fade);
+        let glare = self.look.prev.as_ref().map_or(glare, |p| p.glare_scale() + (glare - p.glare_scale()) * self.look.fade);
         let clearness = if nvf_assets::authored::physical_pbr() && !crate::lights::display_clip() {
             self.physical_sky_clearness()
         } else {
@@ -2873,7 +2897,7 @@ impl CloudLayer {
     /// the weather fading out, as [`update_clouds`] picks them (volumetric_clouds.rs keeps a
     /// backdrop the volume's cover left out on the main view by it).
     pub(crate) fn texture<'a>(&self, sky: &'a SkyState) -> Option<&'a str> {
-        let w = if self.set == 0 { Some(&sky.weather) } else { sky.prev.as_ref() }?;
+        let w = if self.set == 0 { Some(&sky.weather) } else { sky.look.prev.as_ref() }?;
         w.cloud_textures.get(self.layer)?.as_deref()
     }
 
@@ -3742,12 +3766,12 @@ pub fn update_clouds(
     // texture already shows the new weather keeps it.
     for (mut cl, m, mut t, mut vis) in &mut clouds {
         t.translation = cam_t.translation;
-        let (w, alpha) = match (&sky.prev, cl.set) {
+        let (w, alpha) = match (&sky.look.prev, cl.set) {
             _ if sky.interior.is_some() => (None, 0.0),
             (None, 0) => (Some(&sky.weather), 1.0),
             (None, _) => (None, 0.0),
-            (Some(_), 0) => (Some(&sky.weather), sky.fade),
-            (Some(p), _) => (Some(p), 1.0 - sky.fade),
+            (Some(_), 0) => (Some(&sky.weather), sky.look.fade),
+            (Some(p), _) => (Some(p), 1.0 - sky.look.fade),
         };
         let Some(w) = w else {
             *vis = Visibility::Hidden;
@@ -4095,6 +4119,7 @@ pub fn fade_cadence(
     graphics: Option<Res<crate::graphics::Graphics>>,
     shown: Option<Res<crate::volumetric_clouds::CloudVolumeShown>>,
     ready: Option<Res<crate::cloud_archetypes::CloudArchetypeReady>>,
+    time: Option<Res<Time>>,
 ) {
     let row = graphics.is_some_and(|g| g.volumetric_clouds);
     let smooth = row && shown.is_some_and(|v| v.0);
@@ -4105,11 +4130,15 @@ pub fn fade_cadence(
     if sky.stretch_ready != stretch_ready {
         sky.stretch_ready = stretch_ready;
     }
-    if !row && sky.stretch_fade {
-        sky.stretch_fade = false;
-    }
+    // The row switched off in a stretched drawn fade: the drawn fade eases to the game's over a
+    // second ([`SkyState::catch_up_look`]). Without a clock (a test's world) it is caught up at once.
     if !row && sky.look.stretched {
         sky.look.stretched = false;
+        sky.look.catch_up = Some(LOOK_CATCH_UP_SECS);
+    }
+    if sky.look.catch_up.is_some() {
+        let dt = time.map_or(LOOK_CATCH_UP_SECS, |t| t.delta_secs());
+        sky.catch_up_look(dt);
     }
 }
 
@@ -4258,7 +4287,7 @@ pub fn update_sky(
         volume.1.as_ref().and_then(|p| p.0.as_ref())
             .and_then(|c| crate::volumetric_clouds::blend_covers(c.contributors(&sky), &c.weathers))
             .map_or([0.0; 2], |c| {
-                let bias = crate::volumetric_clouds::sky_bias(sky.weather.classification, sky.prev.as_ref().map(|w| w.classification), sky.fade);
+                let bias = crate::volumetric_clouds::sky_bias(sky.weather.classification, sky.look.prev.as_ref().map(|w| w.classification), sky.look.fade);
                 [sky.sun_elevation(), 90.0].map(|e| crate::volumetric_clouds::fair_daylight_weight(c.amount, bias, e))
             })
     } else {
@@ -4658,7 +4687,7 @@ mod tests {
             keep_once: false,
             prev: None,
             fade: 1.0,
-            look: Look::settled(),
+            look: Look::default(),
             choices: vec![choice(SAVED), choice(2)],
             image_space: None,
             world_image_space_id: None,
@@ -4676,13 +4705,9 @@ mod tests {
             sun_hour: None,
             day_clock: None,
             smooth_fade: false,
-            stretch_fade: false,
             stretch_ready: false,
             game_time_scale: None,
-            fade_length_logged: None,
-            precipitation_latched: false,
             instant_changes: 0,
-            fade_given: 0.0,
             clock_ahead: 0.0,
             rolled_for: None,
             pick: SAVED,
@@ -4746,7 +4771,7 @@ mod tests {
             keep_once: false,
             prev: None,
             fade: 1.0,
-            look: Look::settled(),
+            look: Look::default(),
             choices: vec![Choice { weather: weather(LISTED), chance: 100, global: None }, Choice { weather: weather(GATED), chance: 100, global: Some(gate) }],
             image_space: None,
             world_image_space_id: None,
@@ -4764,13 +4789,9 @@ mod tests {
             sun_hour: None,
             day_clock: None,
             smooth_fade: false,
-            stretch_fade: false,
             stretch_ready: false,
             game_time_scale: None,
-            fade_length_logged: None,
-            precipitation_latched: false,
             instant_changes: 0,
-            fade_given: 0.0,
             clock_ahead: 0.0,
             rolled_for: None,
             pick: HELD,
@@ -5092,8 +5113,8 @@ mod tests {
         sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(delta), ..Default::default() }, [None; 6], false, true);
         let dt = 0.1;
         let mut frames = 0u32;
-        while sky.prev.is_some() {
-            sky.advance_fade(dt * time_scale / 3600.0);
+        while sky.look.prev.is_some() {
+            sky.advance_look(dt * time_scale / 3600.0);
             frames += 1;
             assert!(frames < 100_000, "the fade never ends");
         }
@@ -5136,31 +5157,39 @@ mod tests {
     #[test]
     fn a_timescale_change_in_a_stretched_fade_keeps_its_fraction() {
         let mut sky = fading_sky();
-        sky.stretch_fade = true;
-        sky.advance_fade(0.5);
-        assert!((sky.fade - 0.5).abs() < 1e-5, "half of the hour at TimeScale 30: {}", sky.fade);
+        sky.look.stretched = true;
+        sky.advance_look(0.5);
+        assert!((sky.look.fade - 0.5).abs() < 1e-5, "half of the hour at TimeScale 30: {}", sky.look.fade);
         sky.game_time_scale = Some(5.0);
-        sky.advance_fade(0.0);
-        assert!((sky.fade - 0.5).abs() < 1e-5, "the change alone: {}", sky.fade);
+        sky.advance_look(0.0);
+        assert!((sky.look.fade - 0.5).abs() < 1e-5, "the change alone: {}", sky.look.fade);
         // 0.375 game hours at TimeScale 5: a tenth of it is 0.0375 hours, 27 real seconds.
-        sky.advance_fade(0.0375);
-        assert!((sky.fade - 0.6).abs() < 1e-5, "{}", sky.fade);
+        sky.advance_look(0.0375);
+        assert!((sky.look.fade - 0.6).abs() < 1e-5, "{}", sky.look.fade);
     }
 
-    /// #5492: with the volume not drawn every step of a fade is the one before the change, bit for
-    /// bit: the fade plus the hours over the weather's own length, or over a script's override.
+    /// #5492: every step of the game's fade is main's, bit for bit, whatever is drawn: the fade
+    /// plus the hours over the weather's own length, or over a script's override. With the volume
+    /// not drawn the drawn fade takes the same steps, to the bit; stretched, only the drawn one is
+    /// slower.
     #[test]
     fn a_fade_without_the_volume_advances_as_before_bit_for_bit() {
-        for override_secs in [None, Some(10.0f32)] {
+        for (override_secs, stretched) in [(None, false), (Some(10.0f32), false), (None, true), (Some(10.0), true)] {
             let mut sky = fading_sky();
             sky.weather_visual_overrides.transition_seconds = override_secs;
-            assert!(!sky.stretch_fade);
+            sky.look.stretched = stretched;
             let mut expected = sky.fade;
             for hours in [0.0001f32, 0.0037, 1.0 / 120.0, 0.00002, 0.031, 0.002] {
                 let length = override_secs.map_or_else(|| sky.weather.transition_hours(), |secs| secs * GAME_HOURS_PER_SECOND);
                 expected = (expected + hours / length).min(1.0);
                 sky.advance_fade(hours);
-                assert_eq!(sky.fade.to_bits(), expected.to_bits(), "{override_secs:?} {hours}");
+                sky.advance_look(hours);
+                assert_eq!(sky.fade.to_bits(), expected.to_bits(), "the game's: {override_secs:?} {hours}");
+                if stretched && override_secs.is_none() {
+                    assert!(sky.look.fade < sky.fade, "the drawn one stretched: {} against {}", sky.look.fade, sky.fade);
+                } else {
+                    assert_eq!(sky.look.fade.to_bits(), expected.to_bits(), "the drawn one: {override_secs:?} {hours}");
+                }
             }
         }
     }
@@ -5171,11 +5200,11 @@ mod tests {
     fn a_scripts_transition_time_is_not_stretched() {
         for stretched in [false, true] {
             let mut sky = fading_sky();
-            sky.stretch_fade = stretched;
+            sky.look.stretched = stretched;
             sky.weather_visual_overrides.transition_seconds = Some(10.0);
-            assert!((sky.fade_length_hours() - 10.0 * GAME_HOURS_PER_SECOND).abs() < 1e-9);
-            sky.advance_fade(5.0 * GAME_HOURS_PER_SECOND);
-            assert!((sky.fade - 0.5).abs() < 1e-5, "{stretched}: {}", sky.fade);
+            assert!((sky.look_fade_length_hours() - 10.0 * GAME_HOURS_PER_SECOND).abs() < 1e-9);
+            sky.advance_look(5.0 * GAME_HOURS_PER_SECOND);
+            assert!((sky.look.fade - 0.5).abs() < 1e-5, "{stretched}: {}", sky.look.fade);
         }
     }
 
@@ -5184,16 +5213,16 @@ mod tests {
     #[test]
     fn turning_the_stretch_in_a_fade_keeps_its_fraction() {
         let mut sky = fading_sky();
-        sky.advance_fade(0.1);
-        assert!((sky.fade - 0.4).abs() < 1e-5);
-        sky.stretch_fade = true;
-        sky.advance_fade(0.0);
-        assert!((sky.fade - 0.4).abs() < 1e-5, "the turn alone: {}", sky.fade);
-        sky.advance_fade(0.1);
-        assert!((sky.fade - 0.5).abs() < 1e-5, "a tenth of an hour of the stretched hour: {}", sky.fade);
-        sky.stretch_fade = false;
-        sky.advance_fade(0.025);
-        assert!((sky.fade - 0.6).abs() < 1e-5, "back to the quarter hour's rate: {}", sky.fade);
+        sky.advance_look(0.1);
+        assert!((sky.look.fade - 0.4).abs() < 1e-5);
+        sky.look.stretched = true;
+        sky.advance_look(0.0);
+        assert!((sky.look.fade - 0.4).abs() < 1e-5, "the turn alone: {}", sky.look.fade);
+        sky.advance_look(0.1);
+        assert!((sky.look.fade - 0.5).abs() < 1e-5, "a tenth of an hour of the stretched hour: {}", sky.look.fade);
+        sky.look.stretched = false;
+        sky.advance_look(0.025);
+        assert!((sky.look.fade - 0.6).abs() < 1e-5, "back to the quarter hour's rate: {}", sky.look.fade);
     }
 
     /// #5492: the instant paths stay instant under the stretch: ForceWeather, and a wait longer
@@ -5202,45 +5231,47 @@ mod tests {
     fn instant_changes_stay_instant_under_the_stretch() {
         let mut sky = sky_started_on_held();
         sky.set_hour(12.0, true);
-        sky.stretch_fade = true;
+        sky.look.stretched = true;
         sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() }, [None; 6], true, true);
-        assert_eq!((sky.weather.form_id, sky.prev.is_none(), sky.fade), (0x1234, true, 1.0), "ForceWeather");
+        assert_eq!((sky.weather.form_id, sky.look.prev.is_none(), sky.look.fade), (0x1234, true, 1.0), "ForceWeather");
         let mut sky = fading_sky();
-        sky.stretch_fade = true;
+        sky.look.stretched = true;
         sky.follow_game_clock(14.0, 25.0);
-        assert!(sky.prev.is_none(), "{}", sky.fade);
+        assert!(sky.look.prev.is_none(), "{}", sky.look.fade);
     }
 
-    /// #5492: ForceWeather in a fade is at once: to a third weather, and to the weather already
-    /// fading in (which returned early before and left the fade running); both counted, so the
+    /// #5492: ForceWeather in a stretched drawn fade is at once on screen: to a third weather, and
+    /// to the weather already fading in (whose game fade goes on, as main); both counted, so the
     /// clouds snap with the sky.
     #[test]
     fn force_weather_in_a_fade_ends_it_and_is_counted() {
         let mut sky = fading_sky();
-        sky.stretch_fade = true;
-        sky.advance_fade(0.3);
+        sky.look.stretched = true;
+        sky.advance_look(0.3);
         let before = sky.instant_changes;
         sky.script_weather(Weather { form_id: 0x5678, trans_delta: Some(255), ..Default::default() }, [None; 6], true, true);
-        assert_eq!((sky.weather.form_id, sky.prev.is_none(), sky.fade), (0x5678, true, 1.0), "a third weather");
+        assert_eq!((sky.weather.form_id, sky.look.prev.is_none(), sky.look.fade), (0x5678, true, 1.0), "a third weather");
+        assert_eq!((sky.prev.is_none(), sky.fade), (true, 1.0), "the game's too");
         assert_eq!(sky.instant_changes, before + 1);
         let mut sky = fading_sky();
-        sky.stretch_fade = true;
-        sky.advance_fade(0.3);
+        sky.look.stretched = true;
+        sky.advance_look(0.3);
         let before = sky.instant_changes;
         sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() }, [None; 6], true, true);
-        assert_eq!((sky.weather.form_id, sky.prev.is_none(), sky.fade), (0x1234, true, 1.0), "the weather fading in");
+        assert_eq!((sky.weather.form_id, sky.look.prev.is_none(), sky.look.fade), (0x1234, true, 1.0), "the weather fading in");
+        assert!(sky.prev.is_some() && sky.fade == 0.0, "the game's fade goes on, as main: {}", sky.fade);
         assert_eq!(sky.instant_changes, before + 1);
         // Not stretched: as main, ForceWeather to the weather fading in leaves the fade running.
         let mut sky = fading_sky();
-        sky.advance_fade(0.1);
+        sky.advance_look(0.1);
         let before = sky.instant_changes;
         sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() }, [None; 6], true, true);
-        assert!(sky.prev.is_some() && (sky.fade - 0.4).abs() < 1e-5 && sky.instant_changes == before, "not stretched: {}", sky.fade);
+        assert!(sky.look.prev.is_some() && (sky.look.fade - 0.4).abs() < 1e-5 && sky.instant_changes == before, "not stretched: {}", sky.look.fade);
         // SetWeather (not at once) to the weather fading in changes nothing.
         let mut sky = fading_sky();
-        sky.advance_fade(0.1);
+        sky.advance_look(0.1);
         sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
-        assert!(sky.prev.is_some() && (sky.fade - 0.4).abs() < 1e-5);
+        assert!(sky.look.prev.is_some() && (sky.look.fade - 0.4).abs() < 1e-5);
     }
 
     /// #5492: skipped time (a wait, a fast travel) moves a stretched fade at the weather's own
@@ -5251,20 +5282,21 @@ mod tests {
     #[test]
     fn waits_and_trips_end_a_fade_they_outlast() {
         let mut sky = fading_sky();
-        sky.stretch_fade = true;
+        sky.look.stretched = true;
         sky.follow_game_clock(12.5, 25.0);
-        assert!(sky.prev.is_none(), "a 30-minute trip: {}", sky.fade);
+        assert!(sky.look.prev.is_none() && sky.prev.is_none(), "a 30-minute trip: {}", sky.look.fade);
         let mut sky = fading_sky();
-        sky.stretch_fade = true;
+        sky.look.stretched = true;
         sky.follow_game_clock(12.004, 25.0);
         sky.follow_game_clock(12.009, 25.0);
-        assert!((sky.fade - 0.009).abs() < 5e-5, "a half-minute step of play is watched, at the stretched rate: {}", sky.fade);
+        assert!((sky.look.fade - 0.009).abs() < 5e-5, "a half-minute step of play is watched, at the stretched rate: {}", sky.look.fade);
+        assert!((sky.fade - 0.036).abs() < 5e-5, "the game's at the record's: {}", sky.fade);
         let mut sky = fading_sky();
-        sky.stretch_fade = true;
+        sky.look.stretched = true;
         assert!(sky.script.is_some_and(|s| s.hold));
-        let held = sky.fade;
+        let held = sky.look.fade;
         sky.follow_game_clock(3.0, 25.0);
-        assert!(sky.prev.is_some() && sky.fade == held, "a 15-hour jump leaves the held fade as main does: {}", sky.fade);
+        assert!(sky.look.prev.is_some() && sky.look.fade == held, "a 15-hour jump leaves the held fade as main does: {}", sky.look.fade);
     }
 
     /// #5492: the skip threshold is 6 real seconds' worth at a fast TimeScale: at 120 a step of 0.1
@@ -5275,59 +5307,65 @@ mod tests {
         assert!((fade_skip_hours(120.0) - 0.2).abs() < 1e-6);
         for (scale, skipped) in [(30.0f32, true), (120.0, false)] {
             let mut sky = fading_sky();
-            sky.stretch_fade = true;
+            sky.look.stretched = true;
             sky.game_time_scale = Some(scale);
-            let before = sky.fade;
+            let before = sky.look.fade;
             sky.follow_game_clock(12.1, 25.0);
-            let moved = sky.fade - before;
+            let moved = sky.look.fade - before;
             let at_own_rate = 0.1 / sky.weather.transition_hours();
             assert_eq!((moved - at_own_rate).abs() < 1e-4, skipped, "TimeScale {scale}: moved {moved}");
         }
     }
 
-    /// #5492: one moment for the rain through a stretched fade: IsRaining (and IsSnowing's
-    /// "settled") and the rain on the water from the weather's precipitation share; with the
-    /// fade not stretched exactly as before (IsRaining at the end, ripples from the start).
+    /// #5492: one moment for the drawn rain through a stretched fade: the precipitation drawn and
+    /// the rain on the water from the weather's precipitation share; with the fade not stretched
+    /// exactly as before (the ripples from the start). IsRaining is the game's, main's rule: true
+    /// once the game's fade, the record's length, is over, which under the stretch is before the
+    /// drawn rain has begun or long after [design, #5492: the pull request author's decisions,
+    /// 15 Dec 2026, after the maintainer's decision on #8079].
     #[test]
     fn the_rain_begins_at_one_moment_under_the_stretch() {
         let mut sky = sky_started_on_held();
         sky.set_hour(12.0, true);
         sky.script_weather(Weather { form_id: 0x1234, rainy: true, trans_delta: Some(255), precipitation_fade: (51, 200), ..Default::default() }, [None; 6], false, true);
-        sky.advance_fade(0.025);
-        assert!((sky.fade - 0.1).abs() < 1e-5);
-        assert!(!sky.raining() && !sky.precipitation_begun() && sky.rain_on_water(), "not stretched: as before");
-        sky.stretch_fade = true;
-        assert!(!sky.raining() && !sky.precipitation_begun() && !sky.rain_on_water(), "stretched, before the 51 / 255 share");
-        sky.advance_fade(0.15);
-        assert!(sky.fade > 0.2 && sky.raining() && sky.precipitation_begun() && sky.rain_on_water(), "stretched, past it: {}", sky.fade);
-        // Begun is begun to the fade's end: the row switched off (the stretch ended) does not
-        // turn IsRaining back.
-        sky.stretch_fade = false;
-        assert!(sky.raining() && sky.rain_on_water(), "latched");
-        sky.advance_fade(1.0);
-        assert!(sky.raining() && sky.precipitation_begun());
+        sky.advance_look(0.025);
+        assert!((sky.look.fade - 0.1).abs() < 1e-5);
+        assert!(!sky.raining() && !sky.look.precipitation_begun() && sky.rain_on_water(), "not stretched: as before");
+        sky.look.stretched = true;
+        assert!(!sky.look.precipitation_begun() && !sky.rain_on_water(), "stretched, before the 51 / 255 share");
+        sky.advance_look(0.15);
+        assert!(sky.look.fade > 0.2 && sky.look.precipitation_begun() && sky.rain_on_water(), "stretched, past it: {}", sky.look.fade);
+        assert!(!sky.raining(), "IsRaining: the game's fade is not over");
+        sky.advance_fade(0.25);
+        assert!(sky.prev.is_none() && sky.raining() && sky.look.prev.is_some(), "IsRaining at the game's fade's end, the drawn one under way");
+        // Begun is begun to the fade's end: the stretch ended does not turn the drawn rain back.
+        sky.look.stretched = false;
+        assert!(sky.rain_on_water(), "latched");
+        sky.advance_look(1.0);
+        assert!(sky.look.precipitation_begun() && sky.raining());
         // A new fade finds its own moment: a stretched one from the start at a share of 0 at once.
         sky.stretch_ready = true;
         sky.script_weather(Weather { form_id: 0x5678, rainy: true, trans_delta: Some(255), precipitation_fade: (0, 200), ..Default::default() }, [None; 6], false, true);
-        assert!(sky.stretch_fade && sky.raining(), "share 0: begun at the start");
-        // A third weather under a fade of less than one half fades from 0x1234, whose rain still
-        // falls to its end share (200 / 255, `outgoing_rain_falls`): IsRaining reads that rain,
-        // the new weather's own has not begun.
+        assert!(sky.look.stretched && sky.look.precipitation_begun() && sky.rain_on_water(), "share 0: begun at the start");
+        assert!(!sky.raining(), "IsRaining waits for the game's fade, as main");
+        // A third weather under a drawn fade of less than one half fades from 0x1234, whose rain
+        // still falls to its end share (200 / 255, `look_outgoing_rain_falls`); the new weather's
+        // own has not begun.
         sky.script_weather(Weather { form_id: 0x9ABC, rainy: true, trans_delta: Some(255), precipitation_fade: (128, 200), ..Default::default() }, [None; 6], false, true);
-        assert!(!sky.precipitation_begun(), "a new fade clears the latch");
-        assert!(sky.outgoing_rain_falls() && sky.raining(), "the outgoing rain still falls");
-        sky.advance_fade(0.6);
-        assert!(sky.precipitation_begun() && sky.raining());
+        assert!(!sky.look.precipitation_begun(), "a new fade clears the latch");
+        assert!(sky.look_outgoing_rain_falls() && sky.rain_on_water(), "the outgoing rain still falls");
+        sky.advance_look(0.6);
+        assert!(sky.look.precipitation_begun() && sky.rain_on_water());
         sky.script_weather(Weather { form_id: 0x1234, rainy: true, trans_delta: Some(255), precipitation_fade: (220, 200), ..Default::default() }, [None; 6], false, true);
-        assert!((sky.fade - 0.4).abs() < 1e-4, "{}", sky.fade);
-        assert!(!sky.precipitation_begun(), "turned round (fade 0.4 of a share 0.86): not begun");
-        assert!(sky.outgoing_rain_falls() && sky.raining(), "0x9ABC's rain falls to its 200 / 255");
+        assert!((sky.look.fade - 0.4).abs() < 1e-4, "{}", sky.look.fade);
+        assert!(!sky.look.precipitation_begun(), "turned round (fade 0.4 of a share 0.86): not begun");
+        assert!(sky.look_outgoing_rain_falls() && sky.rain_on_water(), "0x9ABC's rain falls to its 200 / 255");
         // Between the outgoing rain's end (0.78) and the incoming's beginning (0.86) no rain falls
         // (`weather_fx::fade_share_on` draws none there either).
-        sky.advance_fade(0.42);
-        assert!(!sky.raining() && !sky.rain_on_water(), "between the shares: {}", sky.fade);
-        sky.advance_fade(0.08);
-        assert!(sky.raining() && sky.precipitation_begun(), "past 0.86: {}", sky.fade);
+        sky.advance_look(0.42);
+        assert!(!sky.rain_on_water(), "between the shares: {}", sky.look.fade);
+        sky.advance_look(0.08);
+        assert!(sky.look.precipitation_begun() && sky.rain_on_water(), "past 0.86: {}", sky.look.fade);
     }
 
     /// #5492: a script's transition time is not lengthened, so its fade keeps main's rules though
@@ -5344,14 +5382,16 @@ mod tests {
         sky.stretch_ready = true;
         let rain = Weather { form_id: 0x1234, rainy: true, trans_delta: Some(255), precipitation_fade: (0, 200), ..Default::default() };
         sky.script_weather(rain.clone(), [None; 6], false, true);
-        assert!(sky.stretch_fade && !sky.fade_lengthened());
-        assert!(!sky.raining() && !sky.precipitation_begun() && sky.rain_on_water(), "as before");
+        assert!(sky.look.stretched && !sky.look_lengthened());
+        assert!(!sky.raining() && !sky.look.precipitation_begun() && sky.rain_on_water(), "as before");
         sky.script_weather(rain, [None; 6], true, true);
-        assert!(sky.prev.is_some(), "ForceWeather to the weather fading in: the fade goes on");
+        assert!(sky.look.prev.is_some() && sky.prev.is_some(), "ForceWeather to the weather fading in: both fades go on");
     }
 
-    /// #5492: IsRaining under a stretched fade turned round and cut short by ForceWeather (the
-    /// sequences a run can be compared against): no turn flaps it, ForceWeather settles it at once.
+    /// #5492: the drawn rain (the ripples, `rain_on_water`, as the precipitation drawn) under a
+    /// stretched fade turned round and cut short by ForceWeather (the sequences a run can be
+    /// compared against): no turn flaps it, ForceWeather settles it at once. IsRaining is the
+    /// game's (main's rule), not moved by the drawn fade.
     #[test]
     fn the_rain_through_turns_and_force_weather_under_the_stretch() {
         let clear = || Weather { form_id: HELD, trans_delta: Some(255), ..Default::default() };
@@ -5366,44 +5406,46 @@ mod tests {
         // turned fade's 0.78.
         let mut sky = started();
         sky.script_weather(rain(), [None; 6], false, true);
-        let length = sky.fade_length_hours();
-        sky.advance_fade(0.1 * length);
-        assert!(sky.stretch_fade && !sky.raining(), "before 51 / 255");
-        sky.advance_fade(0.57 * length);
-        assert!(sky.raining(), "past it: {}", sky.fade);
+        let length = sky.look_fade_length_hours();
+        sky.advance_look(0.1 * length);
+        assert!(sky.look.stretched && !sky.rain_on_water(), "before 51 / 255");
+        sky.advance_look(0.57 * length);
+        assert!(sky.rain_on_water(), "past it: {}", sky.look.fade);
         sky.script_weather(clear(), [None; 6], false, true);
-        assert!(sky.stretch_fade && (sky.fade - 0.33).abs() < 1e-4 && sky.raining(), "turned round: the rain falls out, {}", sky.fade);
-        sky.advance_fade(0.5 * length);
-        assert!(!sky.raining() && !sky.rain_on_water(), "past 200 / 255: {}", sky.fade);
+        assert!(sky.look.stretched && (sky.look.fade - 0.33).abs() < 1e-4 && sky.rain_on_water(), "turned round: the rain falls out, {}", sky.look.fade);
+        sky.advance_look(0.5 * length);
+        assert!(!sky.rain_on_water(), "past 200 / 255: {}", sky.look.fade);
         // Rain to clear, rain asked back half way: true throughout.
         let mut sky = started();
         sky.script_weather(rain(), [None; 6], true, true);
         sky.script_weather(clear(), [None; 6], false, true);
-        assert!(sky.stretch_fade && sky.raining(), "the fade's start");
-        sky.advance_fade(0.5 * length);
-        assert!(sky.raining(), "half way, short of 200 / 255");
+        assert!(sky.look.stretched && sky.rain_on_water(), "the fade's start");
+        sky.advance_look(0.5 * length);
+        assert!(sky.rain_on_water(), "half way, short of 200 / 255");
         sky.script_weather(rain(), [None; 6], false, true);
-        assert!(sky.precipitation_begun() && sky.raining(), "turned round at 0.5, past 51 / 255");
-        sky.advance_fade(length);
-        assert!(sky.prev.is_none() && sky.raining());
+        assert!(sky.look.precipitation_begun() && sky.rain_on_water(), "turned round at 0.5, past 51 / 255");
+        sky.advance_look(length);
+        assert!(sky.look.prev.is_none() && sky.rain_on_water());
         // ForceWeather in a fade to rain, before its share: raining at once.
         let mut sky = started();
         sky.script_weather(rain(), [None; 6], false, true);
-        sky.advance_fade(0.1 * length);
-        assert!(!sky.raining());
+        sky.advance_look(0.1 * length);
+        assert!(!sky.rain_on_water());
         sky.script_weather(rain(), [None; 6], true, true);
-        assert!(sky.prev.is_none() && sky.raining(), "ForceWeather to the weather fading in");
+        assert!(sky.look.prev.is_none() && sky.rain_on_water(), "ForceWeather to the weather fading in");
+        assert!(sky.prev.is_some() && !sky.raining(), "IsRaining: the game's fade goes on, as main");
         // ForceWeather to clear in a fade from rain: dry at once.
         sky.script_weather(clear(), [None; 6], false, true);
-        sky.advance_fade(0.1 * length);
-        assert!(sky.raining(), "the outgoing rain");
+        sky.advance_look(0.1 * length);
+        assert!(sky.rain_on_water(), "the outgoing rain");
         sky.script_weather(Weather { form_id: 0x5678, trans_delta: Some(255), ..Default::default() }, [None; 6], true, true);
-        assert!(sky.prev.is_none() && !sky.raining(), "ForceWeather to a third, dry weather");
+        assert!(sky.look.prev.is_none() && !sky.rain_on_water(), "ForceWeather to a third, dry weather");
     }
 
-    /// #5492: rain to clear under a stretched fade: the rain fading out, the ripples and IsRaining
-    /// stop together at the rainy weather's precipitation "end fade out" share; not stretched,
-    /// IsRaining is false and the ripples stop from the fade's start, as before.
+    /// #5492: rain to clear under a stretched fade: the drawn rain fading out and the ripples stop
+    /// together at the rainy weather's precipitation "end fade out" share; not stretched, the
+    /// ripples stop from the fade's start, as before. IsRaining (the game's) is false from the
+    /// fade's start either way, as main.
     #[test]
     fn the_rain_ends_at_one_moment_under_the_stretch() {
         for stretched in [false, true] {
@@ -5413,12 +5455,12 @@ mod tests {
             assert!(sky.raining());
             sky.stretch_ready = stretched;
             sky.script_weather(Weather { form_id: 0x5678, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
-            assert_eq!(sky.stretch_fade, stretched);
-            let length = sky.fade_length_hours();
-            sky.advance_fade(0.5 * length);
-            assert_eq!((sky.raining(), sky.rain_on_water()), (stretched, stretched), "half way (the rain to 200 / 255), stretched {stretched}");
-            sky.advance_fade(0.4 * length);
-            assert!(!sky.raining() && !sky.rain_on_water(), "past the share: {}", sky.fade);
+            assert_eq!(sky.look.stretched, stretched);
+            let length = sky.look_fade_length_hours();
+            sky.advance_look(0.5 * length);
+            assert_eq!((sky.raining(), sky.rain_on_water()), (false, stretched), "half way (the rain to 200 / 255), stretched {stretched}");
+            sky.advance_look(0.4 * length);
+            assert!(!sky.raining() && !sky.rain_on_water(), "past the share: {}", sky.look.fade);
         }
     }
 
@@ -5439,16 +5481,16 @@ mod tests {
     #[test]
     fn a_rebuilt_sky_carries_the_stretch() {
         let mut sky = fading_sky();
-        (sky.smooth_fade, sky.stretch_fade, sky.game_time_scale) = (true, true, Some(10.0));
-        sky.advance_fade(0.01);
+        (sky.smooth_fade, sky.look.stretched, sky.game_time_scale) = (true, true, Some(10.0));
+        sky.advance_look(0.01);
         sky.instant_changes = 7;
-        let logged = sky.fade_length_logged;
-        assert_eq!(logged, Some(sky.fade_length_hours()), "logged at the first step");
+        let logged = sky.look.length_logged;
+        assert_eq!(logged, Some(sky.look_fade_length_hours()), "logged at the first step");
         let mut next = sky_started_on_held();
         next.set_hour(sky.hour, true);
         next.carry_weather_from(&sky);
-        assert_eq!((next.smooth_fade, next.stretch_fade, next.game_time_scale, next.instant_changes), (true, true, Some(10.0), 7));
-        assert_eq!((next.fade_length_logged, next.fade), (logged, sky.fade));
+        assert_eq!((next.smooth_fade, next.look.stretched, next.game_time_scale, next.instant_changes), (true, true, Some(10.0), 7));
+        assert_eq!((next.look.length_logged, next.look.fade), (logged, sky.look.fade));
     }
 
     /// #5492: a fade that ends at once without a ForceWeather is counted as a change at once, so
@@ -5465,9 +5507,9 @@ mod tests {
             for x in [-100.0, -25.0, 0.0] {
                 sky.place_outdoors(&regions, 11, x, 150.0);
             }
-            assert_eq!((sky.weather.form_id, sky.prev.as_ref().map(|w| w.form_id)), (4, Some(LISTED)), "a region's fade");
+            assert_eq!((sky.weather.form_id, sky.look.prev.as_ref().map(|w| w.form_id)), (4, Some(LISTED)), "a region's fade");
             assert!(sky.script.is_none() && !sky.pinned, "the weather system's, no script's");
-            sky.stretch_fade = true;
+            sky.look.stretched = true;
             sky.instant_changes = 7;
             sky
         };
@@ -5475,7 +5517,7 @@ mod tests {
         let from = region_fade();
         let mut next = sky_started_on_held();
         next.carry_weather_from(&from);
-        assert!(next.prev.is_none() && !next.stretch_fade, "the fade and its stretch stay behind");
+        assert!(next.look.prev.is_none() && !next.look.stretched, "the fade and its stretch stay behind");
         assert_eq!(next.instant_changes, 8, "counted: the clouds snap to the new sky");
         let mut settled = sky_started_on_held();
         settled.instant_changes = 7;
@@ -5485,7 +5527,7 @@ mod tests {
         // The clock set at once, the fade's target the pick: ended at once, counted once.
         let mut sky = region_fade();
         sky.set_hour(sky.hour, true);
-        assert!(sky.prev.is_none() && sky.fade == 1.0);
+        assert!(sky.look.prev.is_none() && sky.look.fade == 1.0 && sky.prev.is_none() && sky.fade == 1.0);
         assert_eq!(sky.instant_changes, 8);
         sky.set_hour(sky.hour, true);
         assert_eq!(sky.instant_changes, 8, "no fade under way: nothing counted");
@@ -5509,7 +5551,7 @@ mod tests {
             .add_systems(Update, fade_cadence);
         let flags = |app: &App| {
             let s = app.world().resource::<SkyState>();
-            (s.smooth_fade, s.stretch_ready, s.stretch_fade)
+            (s.smooth_fade, s.stretch_ready, s.look.stretched)
         };
         let start_fade = |app: &mut App, id: u32| {
             app.world_mut().resource_mut::<SkyState>().script_weather(Weather { form_id: id, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
@@ -5517,7 +5559,7 @@ mod tests {
         app.update();
         assert_eq!(flags(&app), (false, true, false), "ready with no volume drawn yet (an empty cover): a fade would be stretched");
         start_fade(&mut app, 0x1234);
-        assert!(app.world().resource::<SkyState>().stretch_fade, "the fade takes it at its start");
+        assert!(app.world().resource::<SkyState>().look.stretched, "the fade takes it at its start");
         // The volume drawn or not, the archetype march not ready (the amount at the cut, the
         // cover gone): the fade keeps its stretch.
         app.world_mut().resource_mut::<CloudVolumeShown>().0 = true;
@@ -5529,18 +5571,20 @@ mod tests {
         assert_eq!(flags(&app), (false, false, true), "kept to the fade's end");
         // Turned round where it stands: kept; a fade from the start takes the readiness now.
         start_fade(&mut app, HELD);
-        assert!(app.world().resource::<SkyState>().stretch_fade, "turned round: kept");
+        assert!(app.world().resource::<SkyState>().look.stretched, "turned round: kept");
         start_fade(&mut app, 0x5678);
-        assert!(!app.world().resource::<SkyState>().stretch_fade, "a new fade with the march not ready: not stretched");
+        assert!(!app.world().resource::<SkyState>().look.stretched, "a new fade with the march not ready: not stretched");
         app.world_mut().resource_mut::<CloudArchetypeReady>().0 = true;
         app.update();
-        assert!(!app.world().resource::<SkyState>().stretch_fade, "nor turned on in it");
+        assert!(!app.world().resource::<SkyState>().look.stretched, "nor turned on in it");
         // The row switched off ends a stretch in a fade.
         start_fade(&mut app, 0x9ABC);
-        assert!(app.world().resource::<SkyState>().stretch_fade);
+        assert!(app.world().resource::<SkyState>().look.stretched);
         app.world_mut().resource_mut::<Graphics>().volumetric_clouds = false;
         app.update();
         assert_eq!(flags(&app), (false, false, false), "the row off");
+        let s = app.world().resource::<SkyState>();
+        assert!(s.look.catch_up.is_none() && s.look.prev == s.prev && s.look.fade == s.fade, "no clock in this world: caught up with the game's at once");
         // No archetype clouds at all (not Physical lighting): never ready.
         app.world_mut().resource_mut::<Graphics>().volumetric_clouds = true;
         app.world_mut().remove_resource::<CloudArchetypeReady>();
@@ -5549,164 +5593,268 @@ mod tests {
         assert_eq!(flags(&app), (true, false, false), "the refined march only: smooth, not stretched");
     }
 
-    /// The drawn fade ([`Look`]) and the game's fade are the same to the bit (#5492, the step that
-    /// adds the drawn fade): outgoing weather, fraction, stretch, rain latch, smooth share given
-    /// and length noted, after every event of a scripted sequence, with the Volumetric clouds row
-    /// on (both stretched) and off.
-    fn mirrored(s: &SkyState, what: &str) {
-        let l = &s.look;
-        assert_eq!(l.prev, s.prev, "{what}: the outgoing weather");
-        assert_eq!(l.fade.to_bits(), s.fade.to_bits(), "{what}: the fade, {} against {}", l.fade, s.fade);
-        assert_eq!((l.stretched, l.latched, l.precipitation_begun()), (s.stretch_fade, s.precipitation_latched, s.precipitation_begun()), "{what}: stretch, rain latch");
-        assert_eq!(l.fade_given.to_bits(), s.fade_given.to_bits(), "{what}: the share given");
-        assert_eq!(l.length_logged.map(f32::to_bits), s.fade_length_logged.map(f32::to_bits), "{what}: the length noted");
+    /// The game's fade of the sky with the graphics rows on (`on`) and of the one with them off
+    /// (`off`) the same to the bit, the weather and IsRaining with it; and the drawn fade of `off`
+    /// the game's to the bit, nothing of it stretched (#5492).
+    fn lockstep(on: &SkyState, off: &SkyState, what: &str) {
+        assert_eq!(on.prev, off.prev, "{what}: the game's outgoing weather");
+        assert_eq!(on.fade.to_bits(), off.fade.to_bits(), "{what}: the game's fade, {} against {}", on.fade, off.fade);
+        assert_eq!((on.weather.form_id, on.raining()), (off.weather.form_id, off.raining()), "{what}: the weather and IsRaining");
+        let l = &off.look;
+        assert_eq!(l.prev, off.prev, "{what}: rows off, the drawn outgoing weather");
+        assert_eq!(l.fade.to_bits(), off.fade.to_bits(), "{what}: rows off, the drawn fade, {} against {}", l.fade, off.fade);
+        assert!(!l.stretched && !l.latched && l.fade_given == 0.0 && l.catch_up.is_none(), "{what}: rows off, nothing stretched");
     }
 
-    /// One event on the sky in `app`, then the check that the two fades agree.
-    fn mirrored_after(app: &mut App, what: &str, event: impl FnOnce(&mut SkyState)) {
-        event(&mut app.world_mut().resource_mut::<SkyState>());
-        mirrored(app.world().resource::<SkyState>(), what);
-    }
-
-    /// `n` clock readings of play, 0.003 game hours apart (smooth readings between the half-minute
-    /// steps while the volume is drawn, and the steps).
-    fn watch_mirrored(app: &mut App, hour: &mut f32, days: f32, n: u32, what: &str) {
-        for k in 0..n {
-            *hour += 0.003;
-            let h = *hour;
-            mirrored_after(app, &format!("{what}, reading {k}"), |s| s.follow_game_clock(h, days));
-        }
-    }
-
-    /// #5492: the drawn fade ([`Look`]) mirrors the game's fade bit for bit, the stretch included
-    /// (both stretch while the row is on), through SetWeather, a turn, a third weather under and
-    /// over half way, a script's transition time, TimeScale changes, a wait, a whole-day wait,
-    /// ForceWeather to a third weather and to the weather fading in, the row switched off in a
-    /// fade, the time-lapse clock, a release, a rebuilt sky and a pilot's restore. The next step
-    /// turns this into "the look stretches, the game does not".
-    #[test]
-    fn the_look_fade_mirrors_the_game_fade_stretch_included() {
+    /// Two skies at noon, the Volumetric clouds row on, the volume drawn and the archetype march
+    /// ready in the first (so a fade is stretched), the row off in the second, each in its own world
+    /// with the real `fade_cadence`.
+    fn lockstep_apps() -> (App, App) {
         use crate::cloud_archetypes::CloudArchetypeReady;
         use crate::graphics::{Graphics, Preset};
         use crate::volumetric_clouds::CloudVolumeShown;
-        let rainy = |id: u32, share: u8| Weather { form_id: id, edid: Some(format!("W{id:X}")), rainy: true, trans_delta: Some(255), precipitation_fade: (share, 200), ..Default::default() };
-        for stretch in [false, true] {
-            let tag = if stretch { "row on" } else { "row off" };
+        let app = |row: bool| {
             let mut held = sky_started_on_held();
             held.set_hour(12.0, true);
             let mut app = App::new();
-            app.insert_resource(Graphics { volumetric_clouds: stretch, ..Graphics::preset(Preset::Vanilla) })
-                .insert_resource(CloudVolumeShown(stretch))
+            app.insert_resource(Graphics { volumetric_clouds: row, ..Graphics::preset(Preset::Vanilla) })
+                .insert_resource(CloudVolumeShown(row))
                 .insert_resource(CloudArchetypeReady(true))
                 .insert_resource(held)
                 .add_systems(Update, fade_cadence);
             app.update();
-            let (mut hour, mut days) = (12.0f32, 25.0f32);
-            let app = &mut app;
-            mirrored(app.world().resource::<SkyState>(), tag);
-            // SetWeather, watched.
-            mirrored_after(app, &format!("{tag}: SetWeather"), |s| s.script_weather(rainy(0xA, 51), [None; 6], false, true));
-            assert_eq!(app.world().resource::<SkyState>().stretch_fade, stretch, "{tag}: the stretch taken");
-            watch_mirrored(app, &mut hour, days, 12, &format!("{tag}: the first fade"));
-            // Back to the weather fading out: turned round.
-            mirrored_after(app, &format!("{tag}: a turn"), |s| {
-                let back = s.prev.clone().expect("a fade under way");
-                s.script_weather(back, [None; 6], false, true);
-            });
-            watch_mirrored(app, &mut hour, days, 4, &format!("{tag}: the turned fade"));
-            // A third weather under half way (from the weather fading out), its rain at once.
-            mirrored_after(app, &format!("{tag}: a fixture under half way"), |s| {
-                let prev = s.prev.clone();
-                s.set_fade_both(prev, 0.3);
-            });
-            mirrored_after(app, &format!("{tag}: a third weather under half way"), |s| s.script_weather(rainy(0xC, 0), [None; 6], false, true));
-            assert_eq!(app.world().resource::<SkyState>().precipitation_latched, stretch, "{tag}: the rain latched at a share of 0");
-            watch_mirrored(app, &mut hour, days, 3, &format!("{tag}: the third weather"));
-            // A fixture past half way, then a third weather (from the weather shown).
-            mirrored_after(app, &format!("{tag}: a fixture over half way"), |s| {
-                let prev = s.prev.clone();
-                s.set_fade_both(prev, 0.6);
-            });
-            mirrored_after(app, &format!("{tag}: a third weather over half way"), |s| s.script_weather(rainy(0xD, 128), [None; 6], false, true));
-            watch_mirrored(app, &mut hour, days, 3, &format!("{tag}: the fourth weather"));
-            // A script's transition time, then none again.
-            mirrored_after(app, &format!("{tag}: a transition time"), |s| s.weather_visual_overrides.transition_seconds = Some(10.0));
-            watch_mirrored(app, &mut hour, days, 3, &format!("{tag}: at a script's length"));
-            mirrored_after(app, &format!("{tag}: no transition time"), |s| s.weather_visual_overrides.transition_seconds = None);
-            watch_mirrored(app, &mut hour, days, 3, &format!("{tag}: at the weather's length"));
-            // TimeScale changes: 5, then 120 with a hitch of 0.1 game hours (watched), then 30.
-            mirrored_after(app, &format!("{tag}: TimeScale 5"), |s| s.game_time_scale = Some(5.0));
-            watch_mirrored(app, &mut hour, days, 3, &format!("{tag}: at TimeScale 5"));
-            mirrored_after(app, &format!("{tag}: TimeScale 120"), |s| s.game_time_scale = Some(120.0));
-            hour += 0.1;
-            let h = hour;
-            mirrored_after(app, &format!("{tag}: a hitch at TimeScale 120"), |s| s.follow_game_clock(h, days));
-            mirrored_after(app, &format!("{tag}: TimeScale 30"), |s| s.game_time_scale = None);
-            // A wait of half an hour: skipped time, the fade ended.
-            hour += 0.5;
-            let h = hour;
-            mirrored_after(app, &format!("{tag}: a wait"), |s| s.follow_game_clock(h, days));
-            assert!(app.world().resource::<SkyState>().prev.is_none(), "{tag}: the wait ended the fade");
-            // A whole-day wait in a fade.
-            mirrored_after(app, &format!("{tag}: a fade before a day's wait"), |s| s.script_weather(rainy(0xE, 51), [None; 6], false, true));
-            watch_mirrored(app, &mut hour, days, 2, &format!("{tag}: before the day's wait"));
-            days += 1.0;
-            hour = app.world().resource::<SkyState>().hour;
-            let (h, d) = (hour, days);
-            mirrored_after(app, &format!("{tag}: a whole day's wait"), |s| s.follow_game_clock(h, d));
-            // ForceWeather to a third weather in a fade, then to the weather fading in.
-            mirrored_after(app, &format!("{tag}: a fade before ForceWeather"), |s| s.script_weather(rainy(0xF, 51), [None; 6], false, true));
-            watch_mirrored(app, &mut hour, days, 3, &format!("{tag}: before ForceWeather"));
-            mirrored_after(app, &format!("{tag}: ForceWeather to a third weather"), |s| s.script_weather(rainy(0x10, 51), [None; 6], true, true));
-            mirrored_after(app, &format!("{tag}: a fade to force"), |s| s.script_weather(rainy(0x11, 51), [None; 6], false, true));
-            watch_mirrored(app, &mut hour, days, 3, &format!("{tag}: before ForceWeather to it"));
-            mirrored_after(app, &format!("{tag}: ForceWeather to the weather fading in"), |s| s.script_weather(rainy(0x11, 51), [None; 6], true, true));
-            // The row switched off in a fade, and on again.
-            mirrored_after(app, &format!("{tag}: a fade before the row is switched"), |s| s.script_weather(rainy(0x12, 51), [None; 6], false, true));
-            watch_mirrored(app, &mut hour, days, 3, &format!("{tag}: before the row is switched"));
-            app.world_mut().resource_mut::<Graphics>().volumetric_clouds = false;
-            app.update();
-            mirrored(app.world().resource::<SkyState>(), &format!("{tag}: the row off"));
-            watch_mirrored(app, &mut hour, days, 3, &format!("{tag}: the row off"));
-            app.world_mut().resource_mut::<Graphics>().volumetric_clouds = stretch;
-            app.update();
-            mirrored(app.world().resource::<SkyState>(), &format!("{tag}: the row back"));
-            // The time-lapse clock (`update_sky`) in a fade.
-            mirrored_after(app, &format!("{tag}: a fade under the time-lapse"), |s| {
-                s.script_weather(rainy(0x13, 51), [None; 6], false, true);
-                s.time_scale = 0.01;
-            });
-            for k in 0..5 {
-                mirrored_after(app, &format!("{tag}: time-lapse {k}"), |s| s.time_lapse_step(0.1));
-            }
-            mirrored_after(app, &format!("{tag}: the time-lapse stopped"), |s| s.time_scale = 0.0);
-            hour = app.world().resource::<SkyState>().hour;
-            // A release: the climate's pick fades in.
-            mirrored_after(app, &format!("{tag}: a release"), SkyState::release_script_weather);
-            watch_mirrored(app, &mut hour, days, 3, &format!("{tag}: after the release"));
-            // A sky made again in a fade (a door), and a pilot's restore of it.
-            mirrored_after(app, &format!("{tag}: a fade before the sky is made again"), |s| s.script_weather(rainy(0x14, 51), [None; 6], false, true));
-            watch_mirrored(app, &mut hour, days, 4, &format!("{tag}: before the sky is made again"));
+            app
+        };
+        (app(true), app(false))
+    }
+
+    /// One event on both skies, then [`lockstep`].
+    fn both(apps: &mut (App, App), what: &str, event: impl Fn(&mut SkyState)) {
+        event(&mut apps.0.world_mut().resource_mut::<SkyState>());
+        event(&mut apps.1.world_mut().resource_mut::<SkyState>());
+        lockstep(apps.0.world().resource::<SkyState>(), apps.1.world().resource::<SkyState>(), what);
+    }
+
+    /// `n` clock readings of play on both skies, 0.003 game hours apart (smooth readings between
+    /// the half-minute steps while the volume is drawn, and the steps).
+    fn watch_both(apps: &mut (App, App), hour: &mut f32, days: f32, n: u32, what: &str) {
+        for k in 0..n {
+            *hour += 0.003;
+            let h = *hour;
+            both(apps, &format!("{what}, reading {k}"), |s| s.follow_game_clock(h, days));
+        }
+    }
+
+    /// #5492: the drawn fade ([`Look`]) stretches, the game's does not: through SetWeather, a turn,
+    /// a third weather under and over half way, a script's transition time, TimeScale changes, a
+    /// hitch, a wait, a whole-day wait, ForceWeather to a third weather and to the weather fading
+    /// in, the row switched off in a fade, the time-lapse clock, a release, a rebuilt sky and a
+    /// pilot's restore, the game's fade with the rows on is the one with them off to the bit after
+    /// every event, and with the rows off the drawn fade is the game's to the bit [design, #5492:
+    /// a graphics setting does not change what scripts see, the maintainer's decision of
+    /// 15 Dec 2026].
+    #[test]
+    fn the_look_stretches_the_game_does_not() {
+        let rainy = |id: u32, share: u8| Weather { form_id: id, edid: Some(format!("W{id:X}")), rainy: true, trans_delta: Some(255), precipitation_fade: (share, 200), ..Default::default() };
+        let mut apps = lockstep_apps();
+        let apps = &mut apps;
+        let on = |apps: &(App, App)| apps.0.world().resource::<SkyState>().clone();
+        let (mut hour, mut days) = (12.0f32, 25.0f32);
+        lockstep(&on(apps), apps.1.world().resource::<SkyState>(), "made");
+        // SetWeather, watched: the drawn fade stretched and smooth, the game's at the record's rate
+        // in half-minute steps.
+        both(apps, "SetWeather", |s| s.script_weather(rainy(0xA, 51), [None; 6], false, true));
+        assert!(on(apps).look.stretched, "the row on: the drawn fade stretched");
+        watch_both(apps, &mut hour, days, 12, "the first fade");
+        let s = on(apps);
+        assert!(s.look.prev.is_some() && s.look.fade < s.fade, "the drawn fade behind the game's: {} against {}", s.look.fade, s.fade);
+        // Back to the weather fading out: each fade turned round where it stands.
+        both(apps, "a turn", |s| {
+            let back = s.prev.clone().expect("a fade under way");
+            s.script_weather(back, [None; 6], false, true);
+        });
+        watch_both(apps, &mut hour, days, 4, "the turned fade");
+        // A third weather under half way (from the weather fading out), its rain at once.
+        both(apps, "a fixture under half way", |s| {
+            let prev = s.prev.clone();
+            s.set_fade_both(prev, 0.3);
+        });
+        both(apps, "a third weather under half way", |s| s.script_weather(rainy(0xC, 0), [None; 6], false, true));
+        assert!(on(apps).look.latched, "the drawn rain latched at a share of 0");
+        watch_both(apps, &mut hour, days, 3, "the third weather");
+        both(apps, "a fixture over half way", |s| {
+            let prev = s.prev.clone();
+            s.set_fade_both(prev, 0.6);
+        });
+        both(apps, "a third weather over half way", |s| s.script_weather(rainy(0xD, 128), [None; 6], false, true));
+        watch_both(apps, &mut hour, days, 3, "the fourth weather");
+        // A script's transition time, then none again.
+        both(apps, "a transition time", |s| s.weather_visual_overrides.transition_seconds = Some(10.0));
+        watch_both(apps, &mut hour, days, 3, "at a script's length");
+        both(apps, "no transition time", |s| s.weather_visual_overrides.transition_seconds = None);
+        watch_both(apps, &mut hour, days, 3, "at the weather's length");
+        // TimeScale changes: 5, then 120 with a hitch of 0.1 game hours (watched), then 30.
+        both(apps, "TimeScale 5", |s| s.game_time_scale = Some(5.0));
+        watch_both(apps, &mut hour, days, 3, "at TimeScale 5");
+        both(apps, "TimeScale 120", |s| s.game_time_scale = Some(120.0));
+        hour += 0.1;
+        let h = hour;
+        both(apps, "a hitch at TimeScale 120", |s| s.follow_game_clock(h, days));
+        both(apps, "TimeScale 30", |s| s.game_time_scale = None);
+        // A wait of half an hour: skipped time ends both fades.
+        hour += 0.5;
+        let h = hour;
+        both(apps, "a wait", |s| s.follow_game_clock(h, days));
+        assert!(on(apps).prev.is_none() && on(apps).look.prev.is_none(), "the wait ended both fades");
+        // A whole-day wait in a fade.
+        both(apps, "a fade before a day's wait", |s| s.script_weather(rainy(0xE, 51), [None; 6], false, true));
+        watch_both(apps, &mut hour, days, 2, "before the day's wait");
+        days += 1.0;
+        hour = apps.1.world().resource::<SkyState>().hour;
+        let (h, d) = (hour, days);
+        both(apps, "a whole day's wait", |s| s.follow_game_clock(h, d));
+        // ForceWeather to a third weather in a fade, then to the weather fading in: the game's fade
+        // goes on (main), the stretched drawn one ends, counted for the clouds.
+        both(apps, "a fade before ForceWeather", |s| s.script_weather(rainy(0xF, 51), [None; 6], false, true));
+        watch_both(apps, &mut hour, days, 3, "before ForceWeather");
+        both(apps, "ForceWeather to a third weather", |s| s.script_weather(rainy(0x10, 51), [None; 6], true, true));
+        both(apps, "a fade to force", |s| s.script_weather(rainy(0x11, 51), [None; 6], false, true));
+        watch_both(apps, &mut hour, days, 3, "before ForceWeather to it");
+        let counted = on(apps).instant_changes;
+        both(apps, "ForceWeather to the weather fading in", |s| s.script_weather(rainy(0x11, 51), [None; 6], true, true));
+        let s = on(apps);
+        assert!(s.prev.is_some() && s.look.prev.is_none() && s.instant_changes == counted + 1, "the game's goes on, the drawn one ends at once");
+        watch_both(apps, &mut hour, days, 3, "after ForceWeather to it");
+        // A wait settles both before the next fade, so both fade from the same weather.
+        hour += 0.5;
+        let h = hour;
+        both(apps, "a second wait", |s| s.follow_game_clock(h, days));
+        // The row switched off in a stretched fade (no clock in these worlds: caught up at once),
+        // and on again.
+        both(apps, "a fade before the row is switched", |s| s.script_weather(rainy(0x12, 51), [None; 6], false, true));
+        watch_both(apps, &mut hour, days, 3, "before the row is switched");
+        let counted = on(apps).instant_changes;
+        apps.0.world_mut().resource_mut::<crate::graphics::Graphics>().volumetric_clouds = false;
+        apps.0.update();
+        let s = on(apps);
+        assert!(s.look.prev == s.prev && s.look.fade.to_bits() == s.fade.to_bits() && s.instant_changes == counted, "the row off: the drawn fade is the game's, not counted");
+        lockstep(&s, apps.1.world().resource::<SkyState>(), "the row off");
+        watch_both(apps, &mut hour, days, 3, "the row off");
+        apps.0.world_mut().resource_mut::<crate::graphics::Graphics>().volumetric_clouds = true;
+        apps.0.update();
+        lockstep(&on(apps), apps.1.world().resource::<SkyState>(), "the row back");
+        // The time-lapse clock (`update_sky`) in a fade.
+        both(apps, "a fade under the time-lapse", |s| {
+            s.script_weather(rainy(0x13, 51), [None; 6], false, true);
+            s.time_scale = 0.01;
+        });
+        for k in 0..5 {
+            both(apps, &format!("time-lapse {k}"), |s| s.time_lapse_step(0.1));
+        }
+        both(apps, "the time-lapse stopped", |s| s.time_scale = 0.0);
+        hour = apps.1.world().resource::<SkyState>().hour;
+        // A release: the climate's pick fades in.
+        both(apps, "a release", SkyState::release_script_weather);
+        watch_both(apps, &mut hour, days, 3, "after the release");
+        // A sky made again in a fade (a door), and a pilot's restore of it.
+        both(apps, "a fade before the sky is made again", |s| s.script_weather(rainy(0x14, 51), [None; 6], false, true));
+        watch_both(apps, &mut hour, days, 4, "before the sky is made again");
+        let rebuild = |app: &mut App| {
             let live = app.world().resource::<SkyState>().clone();
             let mut rebuilt = sky_started_on_held();
             rebuilt.set_hour(live.hour, true);
             rebuilt.carry_weather_from(&live);
-            mirrored(&rebuilt, &format!("{tag}: the sky made again"));
-            assert!(rebuilt.prev.is_some(), "{tag}: the fade carried");
+            assert_eq!((&rebuilt.look.prev, rebuilt.look.fade.to_bits()), (&live.look.prev, live.look.fade.to_bits()), "the drawn fade carried");
             app.insert_resource(rebuilt);
-            watch_mirrored(app, &mut hour, days, 4, &format!("{tag}: the sky made again"));
-            mirrored_after(app, &format!("{tag}: a pilot's restore"), |s| s.restore_pilot_start(&live, None));
-            watch_mirrored(app, &mut hour, days, 2, &format!("{tag}: after a pilot's restore"));
+            live
+        };
+        let (live_on, live_off) = (rebuild(&mut apps.0), rebuild(&mut apps.1));
+        lockstep(&on(apps), apps.1.world().resource::<SkyState>(), "the sky made again");
+        assert!(apps.1.world().resource::<SkyState>().prev.is_some(), "the fade carried");
+        watch_both(apps, &mut hour, days, 4, "the sky made again");
+        apps.0.world_mut().resource_mut::<SkyState>().restore_pilot_start(&live_on, None);
+        apps.1.world_mut().resource_mut::<SkyState>().restore_pilot_start(&live_off, None);
+        lockstep(&on(apps), apps.1.world().resource::<SkyState>(), "a pilot's restore");
+        watch_both(apps, &mut hour, days, 2, "after a pilot's restore");
+    }
+
+    /// #5492: the Volumetric clouds row switched off in a stretched fade: the drawn fade eases to
+    /// the game's over a second ([`LOOK_CATCH_UP_SECS`]), rising every frame and never past it,
+    /// not snapped and not counted as a change at once; then it is the game's to the bit. With the
+    /// game's fade under way (the same outgoing weather) and with it over [design, #5492: the pull
+    /// request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+    #[test]
+    fn the_row_off_eases_the_drawn_fade_to_the_games_in_a_second() {
+        for game_over in [false, true] {
+            let (mut app, _) = lockstep_apps();
+            app.insert_resource(Time::<()>::default());
+            {
+                let mut sky = app.world_mut().resource_mut::<SkyState>();
+                sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
+                // Half-minute steps of play: 0.099 game hours (the game's fade 0.4, the drawn one
+                // 0.1) or 0.297 (the game's over).
+                for k in 1..=if game_over { 33 } else { 11 } {
+                    sky.follow_game_clock(12.0 + 0.009 * k as f32, 25.0);
+                }
+                assert!(sky.look.stretched && sky.look.prev.is_some() && sky.look.fade < 0.35, "{}", sky.look.fade);
+                assert_eq!(sky.prev.is_none(), game_over, "{}", sky.fade);
+            }
+            let (counted, target) = {
+                let s = app.world().resource::<SkyState>();
+                (s.instant_changes, if game_over { 1.0 } else { s.fade })
+            };
+            let mut last = app.world().resource::<SkyState>().look.fade;
+            app.world_mut().resource_mut::<crate::graphics::Graphics>().volumetric_clouds = false;
+            for frame in 0..4 {
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(250));
+                app.update();
+                let s = app.world().resource::<SkyState>();
+                assert_eq!(s.instant_changes, counted, "not counted as a change at once");
+                if frame < 3 {
+                    assert!(s.look.catch_up.is_some() && s.look.fade > last && s.look.fade < target, "frame {frame}: eases, {last} to {}", s.look.fade);
+                    last = s.look.fade;
+                } else {
+                    assert!(s.look.catch_up.is_none() && s.look.prev == s.prev && s.look.fade.to_bits() == s.fade.to_bits(), "a second on: the game's, {} against {}", s.look.fade, s.fade);
+                }
+            }
         }
+    }
+
+    /// #5492: the drawn fade's ease to the game's when they fade from different weathers (a third
+    /// weather taken in a stretched fade, each fade by its own fraction) has no way without a jump:
+    /// the ease is dropped and the drawn fade goes on by itself at the weather's own rate (an open
+    /// case, listed as a known limit).
+    #[test]
+    fn the_row_off_with_different_outgoing_weathers_leaves_the_drawn_fade_on_its_own() {
+        let (mut app, _) = lockstep_apps();
+        app.insert_resource(Time::<()>::default());
+        {
+            let mut sky = app.world_mut().resource_mut::<SkyState>();
+            sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
+            for k in 1..=17 {
+                sky.follow_game_clock(12.0 + 0.009 * k as f32, 25.0);
+            }
+            // The game's at 0.61 takes the weather shown as its outgoing one, the drawn one at 0.15
+            // keeps the weather fading out.
+            sky.script_weather(Weather { form_id: 0x5678, trans_delta: Some(255), ..Default::default() }, [None; 6], false, true);
+            assert_eq!((sky.prev.as_ref().map(|p| p.form_id), sky.look.prev.as_ref().map(|p| p.form_id)), (Some(0x1234), Some(HELD)));
+        }
+        app.world_mut().resource_mut::<crate::graphics::Graphics>().volumetric_clouds = false;
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(250));
+        app.update();
+        let s = app.world().resource::<SkyState>();
+        assert!(s.look.catch_up.is_none() && !s.look.stretched && s.look.prev.as_ref().map(|p| p.form_id) == Some(HELD), "on its own");
     }
 
     #[test]
     fn a_smooth_weather_fade_follows_each_clock_interval_once() {
         let mut sky = fading_sky();
         sky.smooth_fade = true;
-        for offset in [0.002, 0.004, 0.004, 0.009, 0.011] {
+        // The game's fade takes the half-minute steps alone, as with the volume off (#5492).
+        for (offset, stepped) in [(0.002, 0.0), (0.004, 0.0), (0.004, 0.0), (0.009, 0.009), (0.011, 0.009)] {
             sky.follow_game_clock(12.0 + offset, 25.0);
-            assert!((sky.fade - offset / 0.25).abs() < 1e-5);
+            assert!((sky.look.fade - offset / 0.25).abs() < 1e-5);
+            assert!((sky.fade - stepped / 0.25).abs() < 5e-5, "the game's at {offset}: {}", sky.fade);
         }
     }
 
@@ -5721,39 +5869,40 @@ mod tests {
             let before = sky.fade;
             sky.follow_game_clock(12.0 + offset, 25.0);
             assert!((sky.fade - faded / 0.25).abs() < 5e-5, "{offset}: {}", sky.fade);
+            assert_eq!(sky.look.fade.to_bits(), sky.fade.to_bits(), "the drawn fade the same, the volume off");
             assert_eq!(std::mem::take(&mut sky.changed), sky.fade != before, "{offset}");
         }
     }
 
     /// The volume switched on or off between two steps: the switch moves nothing, and the next
-    /// step gives the fade exactly the time it has not had.
+    /// step gives the drawn fade exactly the time it has not had.
     #[test]
     fn switching_the_volume_in_a_fade_neither_jumps_nor_loses_time() {
         // On in the middle of a step: smooth from here, the time before it paid at the step.
         let mut sky = fading_sky();
         sky.follow_game_clock(12.004, 25.0);
-        assert_eq!(sky.fade, 0.0);
+        assert_eq!(sky.look.fade, 0.0);
         sky.smooth_fade = true;
         sky.follow_game_clock(12.004, 25.0);
-        assert_eq!(sky.fade, 0.0);
+        assert_eq!(sky.look.fade, 0.0);
         sky.follow_game_clock(12.006, 25.0);
-        assert!((sky.fade - 0.002 / 0.25).abs() < 5e-5, "{}", sky.fade);
+        assert!((sky.look.fade - 0.002 / 0.25).abs() < 5e-5, "{}", sky.look.fade);
         sky.follow_game_clock(12.009, 25.0);
-        assert!((sky.fade - 0.009 / 0.25).abs() < 5e-5, "{}", sky.fade);
+        assert!((sky.look.fade - 0.009 / 0.25).abs() < 5e-5, "{}", sky.look.fade);
         // Off in the middle of a step: it holds, and the step does not count the smooth part twice.
         sky.follow_game_clock(12.012, 25.0);
-        let held = sky.fade;
+        let held = sky.look.fade;
         assert!((held - 0.012 / 0.25).abs() < 5e-5, "{held}");
         sky.smooth_fade = false;
         sky.follow_game_clock(12.015, 25.0);
-        assert_eq!(sky.fade, held);
+        assert_eq!(sky.look.fade, held);
         sky.follow_game_clock(12.018, 25.0);
-        assert!((sky.fade - 0.018 / 0.25).abs() < 5e-5, "{}", sky.fade);
+        assert!((sky.look.fade - 0.018 / 0.25).abs() < 5e-5, "{}", sky.look.fade);
     }
 
     /// A sky made by a worldspace door in the middle of a step takes over the last clock reading
-    /// and what the fade was given of the step: read again at the same hour the fade stays, and the
-    /// step gives it the rest once, whether all or only a part of the step was given before.
+    /// and what the drawn fade was given of the step: read again at the same hour the fade stays,
+    /// and the step gives it the rest once, whether all or only a part of the step was given before.
     #[test]
     fn a_door_in_a_step_counts_no_time_of_a_fade_twice() {
         for smooth_from_the_start in [true, false] {
@@ -5763,17 +5912,17 @@ mod tests {
             sky.smooth_fade = true;
             sky.follow_game_clock(12.006, 25.0);
             let given = if smooth_from_the_start { 0.006 } else { 0.002 };
-            assert!((sky.fade - given / 0.25).abs() < 5e-5, "{}", sky.fade);
+            assert!((sky.look.fade - given / 0.25).abs() < 5e-5, "{}", sky.look.fade);
             let mut next = sky_started_on_held();
             next.set_hour(sky.hour, true);
             next.carry_weather_from(&sky);
             next.smooth_fade = true;
             next.follow_game_clock(12.006, 25.0);
-            assert!((next.fade - given / 0.25).abs() < 5e-5, "the same reading again: {}", next.fade);
+            assert!((next.look.fade - given / 0.25).abs() < 5e-5, "the same reading again: {}", next.look.fade);
             next.follow_game_clock(12.007, 25.0);
-            assert!((next.fade - (given + 0.001) / 0.25).abs() < 5e-5, "{}", next.fade);
+            assert!((next.look.fade - (given + 0.001) / 0.25).abs() < 5e-5, "{}", next.look.fade);
             next.follow_game_clock(12.009, 25.0);
-            assert!((next.fade - 0.009 / 0.25).abs() < 5e-5, "the step pays the rest: {}", next.fade);
+            assert!((next.look.fade - 0.009 / 0.25).abs() < 5e-5, "the step pays the rest: {}", next.look.fade);
         }
     }
 
@@ -5793,7 +5942,8 @@ mod tests {
             .add_systems(Update, (fade_cadence, |mut sky: ResMut<SkyState>, clock: Res<Clock>| sky.follow_game_clock(clock.0, 25.0)).chain())
             // As `show_volume` and the rest of the volume leave it at the frame's end.
             .add_systems(PostUpdate, |g: Res<Graphics>, mut shown: ResMut<CloudVolumeShown>| shown.0 = g.volumetric_clouds);
-        let fade = |app: &App| app.world().resource::<SkyState>().fade;
+        // The drawn fade's cadence (the game's takes the steps alone, #5492).
+        let fade = |app: &App| app.world().resource::<SkyState>().look.fade;
         app.update();
         assert!((fade(&app) - 0.002 / 0.25).abs() < 5e-5, "on and drawn: every reading");
         app.world_mut().resource_mut::<Graphics>().volumetric_clouds = false;
@@ -6969,13 +7119,13 @@ mod tests {
         // Rebuilding a sky mid-preview (`worldspace.rs::carry_sky`) keeps the real clock,
         // sub-step `sun_hour`, and `(clock_ahead, fade_given)` intact.
         sky.clock_ahead = 0.004;
-        sky.fade_given = 0.002;
+        sky.look.fade_given = 0.002;
         assert!(sky.set_preview_hour(19.0));
         assert_eq!(sky.real_hour(), 12.25);
         let mut rebuilt = SkyState { hour: sky.real_hour(), ..Default::default() };
         rebuilt.carry_weather_from(&sky);
         rebuilt.carry_clock_from(&sky);
-        assert_eq!((rebuilt.clock_running, rebuilt.sun_hour, rebuilt.clock_ahead, rebuilt.fade_given), (true, Some(12.26), 0.004, 0.002));
+        assert_eq!((rebuilt.clock_running, rebuilt.sun_hour, rebuilt.clock_ahead, rebuilt.look.fade_given), (true, Some(12.26), 0.004, 0.002));
         assert!(rebuilt.set_preview_hour(sky.hour));
         assert_eq!(rebuilt.clear_preview_hour(), Some(12.25));
         assert_eq!((rebuilt.hour, rebuilt.sun_hour, rebuilt.clock_running), (12.25, Some(12.26), true));

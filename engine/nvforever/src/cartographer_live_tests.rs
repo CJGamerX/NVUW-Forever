@@ -668,8 +668,7 @@ fn live_exterior_worldspace_imagespace_and_weather_fog_respect_console_override_
     {
         let mut sky = a.world_mut().resource_mut::<SkyState>();
         sky.hour = 12.0;
-        sky.prev = Some(wthr_b);
-        sky.fade = 0.5;
+        sky.set_fade_both(Some(wthr_b), 0.5);
     }
     source(
         &mut a,
@@ -698,8 +697,7 @@ fn live_exterior_worldspace_imagespace_and_weather_fog_respect_console_override_
     {
         let mut sky = a.world_mut().resource_mut::<SkyState>();
         sky.fog_override = None;
-        sky.prev = None;
-        sky.fade = 1.0;
+        sky.set_fade_both(None, 1.0);
     }
     let (fresh_script, fresh_sim) = runtime(play, forms, refs);
     a.insert_resource(fresh_script);
@@ -971,8 +969,7 @@ fn live_weather_rgb_colors_adapters_and_transition_override_reach_sky_and_grade(
     // SetWeatherTransitionTimeOverride (10s) accelerates weather fade and blends overridden colors across prev/weather.
     {
         let mut sky = a.world_mut().resource_mut::<SkyState>();
-        sky.prev = Some(wthr_b);
-        sky.fade = 0.0;
+        sky.set_fade_both(Some(wthr_b), 0.0);
     }
     source(
         &mut a,
@@ -991,8 +988,7 @@ fn live_weather_rgb_colors_adapters_and_transition_override_reach_sky_and_grade(
     // Fresh Game instance clears all weather visual overrides and restores authored colors/transition.
     {
         let mut sky = a.world_mut().resource_mut::<SkyState>();
-        sky.prev = None;
-        sky.fade = 1.0;
+        sky.set_fade_both(None, 1.0);
     }
     let (fresh_script, fresh_sim) = runtime(play, forms, refs);
     a.insert_resource(fresh_script);
@@ -1135,11 +1131,12 @@ fn play_sky_chain_app() -> App {
 
 /// #5492: a script's SetWeatherTransitionTimeOverride and its SetWeather in one script pass,
 /// through the play loop's chain: the override is in the sky before the weather is taken, so the
-/// fade, stretched by the row, keeps main's rules for a fade of a script's length (taken as
-/// asked, `fade_lengthened` false): its rain's moment is not latched at the fade's start though
-/// the weather's precipitation begins at a share of 0. Then, in a stretched fade of the weather's
-/// own length, an override and a ForceWeather to the weather fading in in one pass: the fade goes
-/// on, as main's rule for that ForceWeather (read a frame late, the override let it end the fade).
+/// drawn fade, stretched by the row, keeps main's rules for a fade of a script's length (taken as
+/// asked, `look_lengthened` false): its drawn rain's moment is not latched at the fade's start
+/// though the weather's precipitation begins at a share of 0. Then, in a stretched drawn fade of
+/// the weather's own length, an override and a ForceWeather to the weather fading in in one pass:
+/// both fades go on, as main's rule for that ForceWeather (read a frame late, the override let it
+/// end the drawn fade).
 #[test]
 fn a_scripts_override_and_weather_in_one_pass_keep_mains_rules_in_the_play_chain() {
     let mut a = play_sky_chain_app();
@@ -1150,17 +1147,17 @@ fn a_scripts_override_and_weather_in_one_pass_keep_mains_rules_in_the_play_chain
         assert_eq!((sky.weather.form_id, sky.prev.as_ref().map(|p| p.form_id)), (WTHR_B, Some(WTHR_A)), "SetWeather fades");
         assert_eq!(sky.weather_visual_overrides.transition_seconds, Some(10.0), "the override of the same pass is in");
         assert_eq!(sky.weather.precipitation_fade.0, 0, "a begin share of 0");
-        assert!(sky.stretch_fade && !sky.fade_lengthened(), "stretched by the row, the script's length taken as asked");
-        assert!(!sky.precipitation_begun(), "not latched at the fade's start: main's rule (at its end)");
+        assert!(sky.look.stretched && !sky.look_lengthened(), "stretched by the row, the script's length taken as asked");
+        assert!(!sky.look.precipitation_begun(), "not latched at the fade's start: main's rule (at its end)");
     }
 
     let mut a = play_sky_chain_app();
     source(&mut a, "SetWeather OwnedWeatherB 1");
     a.update();
-    assert!(a.world().resource::<SkyState>().fade_lengthened(), "no override: the weather's own length, lengthened");
+    assert!(a.world().resource::<SkyState>().look_lengthened(), "no override: the weather's own length, lengthened");
     source(&mut a, "SetWeatherTransitionTimeOverride 10\nForceWeather OwnedWeatherB 1");
     a.update();
     let sky = a.world().resource::<SkyState>();
     assert_eq!(sky.weather_visual_overrides.transition_seconds, Some(10.0));
-    assert!(sky.prev.is_some() && !sky.fade_lengthened(), "ForceWeather to the weather fading in, with a script's length: the fade goes on");
+    assert!(sky.prev.is_some() && sky.look.prev.is_some() && !sky.look_lengthened(), "ForceWeather to the weather fading in, with a script's length: both fades go on");
 }

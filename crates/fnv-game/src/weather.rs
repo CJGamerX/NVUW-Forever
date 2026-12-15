@@ -132,12 +132,7 @@ impl Game<'_> {
     }
 
     /// Report one sky observation, without advancing or selecting weather.
-    /// `classification` is the shown WTHR DATA byte; `settled` means the shown weather's
-    /// precipitation has begun: with no prior sky (the fade over), or, in a fade NVForever
-    /// lengthens while the volumetric clouds are drawn, from the incoming weather's
-    /// precipitation "begin fade in" share of it (nvforever sky.rs `precipitation_begun`;
-    /// docs/spec-notes/current-weather-percent.md) [design, #5492]. The fraction is that
-    /// fade's, lengthened with it.
+    /// `classification` is the shown WTHR DATA byte; `settled` means no prior sky.
     pub fn set_shown_weather_sample(&mut self, fraction: f32, classification: u8, settled: bool) {
         self.set_shown_weather_fraction(fraction);
         self.weather.measured_classification = self.weather.measured_fraction
