@@ -22,6 +22,8 @@ pub(super) struct Folder {
 pub(super) struct Scan {
     /// Folders in the mods folder that the rows scanned did not name. Only a full scan looks.
     pub new_folders: Vec<String>,
+    /// Every folder found, for taking a folder's own letter case. Only a full scan looks.
+    pub found: Vec<String>,
     /// The mods folder could not be read: nothing is to be changed from this scan.
     pub unread: bool,
     /// Present folders, by the row's name.
@@ -55,6 +57,7 @@ pub(super) fn scan(home: &EngineHome, game: Option<&GameInstall>, names: &[Strin
                 return out;
             }
             Some(found) => {
+                out.found = found.clone();
                 out.new_folders = found.into_iter().filter(|f| !names.iter().any(|n| n.eq_ignore_ascii_case(f))).collect();
                 all.extend(out.new_folders.iter().cloned());
             }
@@ -62,14 +65,19 @@ pub(super) fn scan(home: &EngineHome, game: Option<&GameInstall>, names: &[Strin
     }
     out.loose = loose_plugins(&mods);
     let recorded = crate::modlist::read_mod_plugins(&std::fs::read_to_string(home.root.join(crate::modlist::MOD_PLUGINS)).unwrap_or_default());
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // Per folder, then added up: the order of the rows is not what the print is about.
+    let mut print = 0u64;
+    let mut add = |part: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        part(&mut h);
+        print = print.wrapping_add(h.finish());
+    };
     for name in all {
         let folder = mods.join(&name);
         let key = name.to_ascii_lowercase();
-        name.hash(&mut h);
         if std::fs::read_dir(&folder).is_err() {
             let kept: Vec<String> = recorded.get(&key).into_iter().flatten().cloned().collect();
-            kept.hash(&mut h);
+            add(&|h| (&key, &kept).hash(h));
             out.gone.insert(key, kept);
             continue;
         }
@@ -77,18 +85,22 @@ pub(super) fn scan(home: &EngineHome, game: Option<&GameInstall>, names: &[Strin
         let kind = if folder.is_symlink() { "linked" } else { crate::modlist::folder_type(&files, &top_level_names(&folder)) };
         let note = std::fs::read_to_string(home.root.join("mod-meta").join(&name).join("note.txt")).unwrap_or_default();
         let source = source_line(home, &name);
-        let listed: Vec<String> = plugins::plugins_in_tree(&folder).into_iter().map(|(n, _)| n).collect();
-        (&files, kind, &note, &source, &listed).hash(&mut h);
+        let found = plugins::plugins_in_tree(&folder);
+        let mut listed: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
+        listed.sort();
+        // A plugin replaced in place keeps its name: its size and time say so.
+        let stamps: Vec<(u64, Option<std::time::SystemTime>)> = found.iter().map(|(_, p)| std::fs::metadata(p).map_or((0, None), |m| (m.len(), m.modified().ok()))).collect();
+        add(&|h| (&name, &files, kind, &note, &source, &listed, &stamps).hash(h));
         out.folders.insert(name, Folder { files, kind, note, source, plugins: listed });
     }
     let mut loose: Vec<&String> = out.loose.iter().collect();
     loose.sort();
-    loose.hash(&mut h);
+    add(&|h| loose.hash(h));
     out.data_plugins = game.map(|g| data_plugin_files(&g.data)).unwrap_or_default();
-    let mut data: Vec<&String> = out.data_plugins.keys().collect();
+    let mut data: Vec<(&String, u64)> = out.data_plugins.iter().map(|(k, p)| (k, std::fs::metadata(p).map_or(0, |m| m.len()))).collect();
     data.sort();
-    data.hash(&mut h);
-    out.print = h.finish();
+    add(&|h| data.hash(h));
+    out.print = print;
     if full {
         out.present = game.and_then(|g| plugins::present_plugins(g, &mods).ok());
     }
@@ -133,7 +145,7 @@ impl App {
 
     /// Puts a scan's result on the page: what each folder holds, the missing mods and the
     /// plugins they keep, the record of each mod's plugins, and the clashes.
-    pub(super) fn apply_scan(&mut self, s: &Scan) {
+    pub(super) fn apply_scan(&mut self, s: Scan) {
         self.plugin_folders.clear();
         self.plugin_masters.clear();
         self.plugin_home.clear();
@@ -147,7 +159,8 @@ impl App {
         self.mod_missing.clear();
         self.kept_plugins.clear();
         let Some(home) = self.home.clone() else { return };
-        self.loose_plugins = s.loose.clone();
+        self.loose_plugins = s.loose;
+        let mut folders = s.folders;
         let record_path = home.root.join(crate::modlist::MOD_PLUGINS);
         let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
         // Only removing a mod forgets it: the rows of another profile may still list it.
@@ -167,7 +180,7 @@ impl App {
                 self.mod_missing.insert(key);
                 continue;
             }
-            let Some(f) = s.folders.get(&row.name) else { continue };
+            let Some(f) = folders.remove(&row.name) else { continue };
             if f.plugins.is_empty() {
                 record.remove(&key);
             } else {
@@ -175,12 +188,12 @@ impl App {
             }
             self.folder_counts.insert(row.name.clone(), f.plugins.len());
             self.folder_types.insert(row.name.clone(), f.kind);
-            self.mod_notes.insert(row.name.clone(), f.note.clone());
-            if let Some(source) = &f.source {
-                self.mod_sources.insert(row.name.clone(), source.clone());
+            self.mod_notes.insert(row.name.clone(), f.note);
+            if let Some(source) = f.source {
+                self.mod_sources.insert(row.name.clone(), source);
             }
             self.row_plugins.insert(row.name.clone(), f.plugins.iter().map(|n| n.to_ascii_lowercase()).collect());
-            self.folder_files.insert(row.name.clone(), f.files.clone());
+            self.folder_files.insert(row.name.clone(), f.files);
             for name in &f.plugins {
                 let key = name.to_ascii_lowercase();
                 self.plugin_home.insert(key.clone(), row.name.clone());
@@ -195,7 +208,7 @@ impl App {
                 self.message = Some((e.to_string(), true));
             }
         }
-        self.data_plugins = s.data_plugins.clone();
+        self.data_plugins = s.data_plugins;
         self.master_cache.clear();
         self.notes_gen = self.notes_gen.wrapping_add(1);
         self.scan_print = s.print;
@@ -233,6 +246,10 @@ impl App {
     /// holds it, scans on a thread of its own and takes the result when it is ready. Says
     /// nothing when the scan found what the page already shows.
     pub(super) fn auto_refresh(&mut self, ctx: &eframe::egui::Context) {
+        // A result for a page that is no longer open is not wanted.
+        if self.page != Page::Mods {
+            self.auto_scan = None;
+        }
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         if focused && !self.was_focused {
             self.auto_wanted = true;
@@ -248,10 +265,19 @@ impl App {
             match rx.try_recv() {
                 Ok(done) => {
                     self.auto_scan = None;
-                    self.take_auto_scan(done);
+                    // The page changed since it was read (an install, a rename, a refresh): the
+                    // result is old. Scan again.
+                    if self.notes_gen == self.auto_gen {
+                        self.take_auto_scan(done);
+                    } else {
+                        self.auto_wanted = true;
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.auto_scan = None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.auto_scan = None;
+                    self.auto_wanted = true;
+                }
             }
         }
         if !self.auto_wanted || self.auto_scan.is_some() {
@@ -261,6 +287,7 @@ impl App {
         self.auto_wanted = false;
         let names = self.scan_names();
         let game = self.game();
+        self.auto_gen = self.notes_gen;
         let (tx, rx) = std::sync::mpsc::channel();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
@@ -270,7 +297,8 @@ impl App {
         self.auto_scan = Some(rx);
     }
 
-    fn take_auto_scan(&mut self, s: Scan) {
+    fn take_auto_scan(&mut self, mut s: Scan) {
+        let present = s.present.take();
         let mut said: Vec<String> = Vec::new();
         let profiles_before: Vec<String> = self.profile_choices.iter().map(|(n, _)| n.clone()).collect();
         if let Some(name) = self.refresh_profile_list() {
@@ -284,10 +312,10 @@ impl App {
                 self.auto_wanted = true;
             } else if let Some(home) = self.home.clone() {
                 let first = !home.root.join("mod-order.txt").is_file();
-                let new = add_found_rows(&mut self.mod_rows, &s.new_folders, first);
+                let new = add_found_rows(&mut self.mod_rows, &s.found, first);
                 let was_missing = self.mod_missing.clone();
                 if new > 0 || s.print != self.scan_print {
-                    self.apply_scan(&s);
+                    self.apply_scan(s);
                     let newly = self.mod_missing.difference(&was_missing).count();
                     if new > 0 {
                         said.push(format!("{new} new"));
@@ -299,13 +327,13 @@ impl App {
                         said.push("mod files changed".into());
                     }
                 }
-                let added = self.adopt_present(s.present);
+                let added = self.adopt_present(present);
                 if added > 0 {
                     said.push(format!("{added} new plugin{}", if added == 1 { "" } else { "s" }));
                 }
             }
         }
-        if !said.is_empty() {
+        if !said.is_empty() && !self.message.as_ref().is_some_and(|(_, bad)| *bad) {
             self.message = Some((format!("Mods refreshed: {}.", said.join(", ")), false));
         }
     }
@@ -354,6 +382,23 @@ mod tests {
         assert_ne!(first, second);
         std::fs::remove_dir_all(home.mods().join("Pack")).unwrap();
         assert_ne!(second, scan(&home, None, &names, true).print);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_fingerprint_ignores_row_order_and_sees_a_plugin_replaced_in_place() {
+        let (home, root) = home("order");
+        for name in ["A", "B"] {
+            std::fs::create_dir_all(home.mods().join(name)).unwrap();
+        }
+        let plugin = home.mods().join("A").join("A.esp");
+        std::fs::write(&plugin, b"TES4").unwrap();
+        let ab = vec!["A".to_string(), "B".to_string()];
+        let ba = vec!["B".to_string(), "A".to_string()];
+        let first = scan(&home, None, &ab, true).print;
+        assert_eq!(first, scan(&home, None, &ba, true).print, "a drag changes no file");
+        std::fs::write(&plugin, b"TES4 and more").unwrap();
+        assert_ne!(first, scan(&home, None, &ab, true).print, "same name, new size");
         let _ = std::fs::remove_dir_all(&root);
     }
 

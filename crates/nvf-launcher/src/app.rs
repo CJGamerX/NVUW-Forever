@@ -267,6 +267,8 @@ pub struct App {
     auto_wanted: bool,
     /// The scan a refresh by itself is running on a thread of its own.
     auto_scan: Option<Receiver<scan::Scan>>,
+    /// `notes_gen` when that scan was started.
+    auto_gen: u64,
     /// What the last scan put on the page said; a scan that says the same changes nothing.
     scan_print: u64,
     /// Plugin name, then the ticked mods that contain it, top of the mod list first.
@@ -1011,6 +1013,7 @@ impl App {
             was_focused: true,
             auto_wanted: false,
             auto_scan: None,
+            auto_gen: 0,
             scan_print: 0,
             plugin_folders: HashMap::new(),
             plugin_masters: HashMap::new(),
@@ -4201,11 +4204,11 @@ impl App {
 
     fn refresh_plugin_notes(&mut self) {
         let Some(home) = self.home.clone() else {
-            self.apply_scan(&scan::Scan::default());
+            self.apply_scan(scan::Scan::default());
             return;
         };
         let found = scan::scan(&home, self.game().as_ref(), &self.scan_names(), false);
-        self.apply_scan(&found);
+        self.apply_scan(found);
     }
 
     fn recompute_clashes(&mut self) {
