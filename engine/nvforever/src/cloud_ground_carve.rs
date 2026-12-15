@@ -1147,38 +1147,4 @@ mod tests {
         let uv = Vec2::new((tx as f32 + 0.5) / side as f32, (ty as f32 + 0.5) / side as f32);
         assert_eq!(map.bytes[(ty * side + tx) as usize], (envelope_at(&f.envelope, uv) * 255.0 + 0.5) as u8);
     }
-
-    /// TEMPORARY diagnostic, not a check (ignored; the main session runs it once with
-    /// `cargo test --release --locked -p nvforever --lib carve_region_diagnostic -- --ignored
-    /// --nocapture` and drops it): the numbers behind the test above, for both fields over the
-    /// same inner region: mean, variance, the variance's share of its Bhatia-Davis bound, the
-    /// mean step, the edge per unit of shade, the least value, the share fully lit (at or over
-    /// 0.98), the share of the shaded texels (under 0.98) in the mid band 0.2..0.8, and a
-    /// ten-bin histogram.
-    #[test]
-    #[ignore = "diagnostic: prints the carved region's numbers"]
-    fn carve_region_diagnostic() {
-        let f = fair_quarter();
-        println!("compose_carved: mean_carved {} mean_envelope {} (every second texel of the whole region)", f.map.mean_carved, f.map.mean_envelope);
-        for (name, v) in [("carved", &f.carved), ("envelope", &f.plain)] {
-            let n = v.len() as f32;
-            let m = v.iter().sum::<f32>() / n;
-            let var = v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / n;
-            let (lo, hi) = v.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
-            let bound = (hi - m) * (m - lo);
-            let (step, shade) = steps_and_shade(v, f.side);
-            let lit = v.iter().filter(|&&x| x >= 0.98).count() as f32 / n;
-            let shaded: Vec<f32> = v.iter().copied().filter(|&x| x < 0.98).collect();
-            let mid = shaded.iter().filter(|&&x| (0.2..=0.8).contains(&x)).count() as f32 / shaded.len().max(1) as f32;
-            let mut hist = [0usize; 10];
-            for &x in v.iter() {
-                hist[((x * 10.0) as usize).min(9)] += 1;
-            }
-            println!(
-                "{name}: mean {m:.4} var {var:.4} var/bound {:.3} (lo {lo:.3} hi {hi:.3}) step {step:.5} shade {shade:.4} edge/shade {:.4} lit {lit:.3} mid-of-shaded {mid:.3} hist {hist:?}",
-                var / bound.max(1e-9),
-                step / shade.max(1e-9)
-            );
-        }
-    }
 }
