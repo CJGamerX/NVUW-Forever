@@ -144,7 +144,7 @@ pub(super) fn tick(
     } else {
         guest_tick(link, &mut coop.repl.loot, &mut sim, active.as_deref_mut(), on, inbox);
         if on {
-            ask_for_pickups(link, &mut coop.repl, &sim, &picks);
+            ask_for_pickups(link, &mut coop.repl, &mut sim, &picks, time.elapsed_secs());
         }
     }
 }
@@ -154,19 +154,32 @@ fn send(link: &Link, to: Option<u8>, l: &Loot) {
     let _ = link.send_reliable(to, wire::pack_loot(l));
 }
 
-/// A guest, shared loot on: each item of the world its own player picked up this frame is a
-/// request to the host ([`nvf_coop::repl::Loose::Took`]); the host deletes it for everyone, or
-/// refuses and the guest gives it back. A player's dropped item has its own path
-/// (`replication::guest_drops`), and a pickup the host's word caused is not asked twice.
-fn ask_for_pickups(link: &Link, r: &mut replication::Repl, sim: &nvf_play::sim::SimState, picks: &[u32]) {
+/// A guest, shared loot on: each item of the world its own player picked up this frame is
+/// held out of its inventory until the host answers and sent as a request
+/// ([`nvf_coop::repl::Loose::Took`]); the host grants it (`Loose::Granted`) and deletes
+/// it for everyone, or refuses (`Loose::Refused`) and the held units are dropped. A
+/// player's dropped item has its own path (`replication::guest_drops`), and a pickup the
+/// host's word caused is not asked twice.
+fn take_world_picks(r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState, picks: &[u32], now: f32) -> Vec<u32> {
+    let mut ask = Vec::new();
     for &k in picks {
         let rf = FormId(k);
-        let Some(s) = sim.world.peek(rf) else { continue };
-        if s.player_drop || sim.forms.item(s.base).is_none() || r.shared.contains_key(&k) {
+        let Some((base, extra, count, player_drop)) = sim.world.peek(rf).map(|s| (s.base, s.extra, s.count, s.player_drop)) else { continue };
+        if player_drop || sim.forms.item(base).is_none() || r.shared.contains_key(&k) || r.held.contains_key(&k) {
             continue;
         }
         r.loose += 1;
+        if let Some(held) = replication::hold_pickup(sim, base, &extra, count, now) {
+            r.held.insert(k, held);
+        }
         info!("replication: this player took {} {k:#010X} from the world: asked of the host (shared loot)", sim.ref_name(None, k).as_deref().unwrap_or("?"));
+        ask.push(k);
+    }
+    ask
+}
+
+fn ask_for_pickups(link: &Link, r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState, picks: &[u32], now: f32) {
+    for k in take_world_picks(r, sim, picks, now) {
         // A full stream refuses it; the stream starts again and resends the whole state.
         let _ = link.send_reliable(None, nvf_coop::repl::pack_loose(&nvf_coop::repl::Loose::Took { reference: k }));
     }
@@ -707,5 +720,39 @@ mod tests {
         let out = decide(&mut st, &mut sim, true, vec![(0, Loot::Request { reference: CAN, moves: vec![(CAPS, ask)] })]);
         assert_eq!(results_to(&out, 0), vec![(CAPS, ask, wire::PUT_MAX)]);
         assert_eq!(held(&mut sim, CAN).get(&CAPS), Some(&(350 + wire::PUT_MAX)));
+    }
+
+    /// Shared loot on: a guest's pickup of a placed world item is held out of its inventory
+    /// until the host answers, preserving its extra data and skipping player drops.
+    #[test]
+    fn world_item_pickups_are_held_until_the_host_answers() {
+        const WORLD_CAPS: u32 = 0x0010_0050;
+        const PLAYER_DROP: u32 = 0x0010_0051;
+        const NPC_BASE: u32 = 0x7;
+        let mut forms = fnv_sim::forms::FormStore::default();
+        forms.bases.insert(FormId(CAPS), base(CAPS, b"MISC", item()));
+        forms.sigs.insert(FormId(CAPS), *b"MISC");
+        forms.bases.insert(FormId(NPC_BASE), base(NPC_BASE, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        forms.sigs.insert(FormId(NPC_BASE), *b"NPC_");
+        let mut refs = fnv_sim::RefTable::default();
+        for id in [WORLD_CAPS, PLAYER_DROP] {
+            let p = placed(id, b"REFR", CAPS, [50.0, 0.0, 0.0]);
+            refs.refs.insert(p.id, p);
+        }
+        let (forms, refs) = (Box::leak(Box::new(forms)), Box::leak(Box::new(refs)));
+        let mut sim = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
+        sim.world.get(FormId::PLAYER_REF).unwrap();
+        sim.world.get(FormId(WORLD_CAPS)).unwrap().count = 3;
+        sim.world.get(FormId(PLAYER_DROP)).unwrap().player_drop = true;
+        sim.world.activate(FormId::PLAYER_REF, FormId(WORLD_CAPS)).unwrap();
+        sim.world.activate(FormId::PLAYER_REF, FormId(PLAYER_DROP)).unwrap();
+        assert_eq!(sim.world.item_count(FormId::PLAYER_REF, FormId(CAPS)).unwrap_or(0), 4);
+        let mut r = replication::Repl::default();
+        let asked = take_world_picks(&mut r, &mut sim, &[WORLD_CAPS, PLAYER_DROP], 2.0);
+        assert_eq!(asked, vec![WORLD_CAPS], "only the placed world item, not the player drop");
+        assert!(r.held.contains_key(&WORLD_CAPS));
+        assert_eq!(sim.world.item_count(FormId::PLAYER_REF, FormId(CAPS)).unwrap_or(0), 1, "picked world units held out of pockets");
+        // Re-running with the same reference already held is a no-op.
+        assert!(take_world_picks(&mut r, &mut sim, &[WORLD_CAPS], 2.0).is_empty());
     }
 }
