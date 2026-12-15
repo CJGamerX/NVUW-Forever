@@ -415,7 +415,7 @@ const V04_GATED: &[&str] = &[
 pub(crate) enum ImportRule {
     /// Always linkable.
     Ungated,
-    /// Linkable; callable members are checked against [`import_permission`].
+    /// Linkable; callable members are checked against [`import_any_permissions`].
     Gated,
 }
 
@@ -478,161 +478,115 @@ pub(crate) fn import_rule(
     }
 }
 
-/// The token a callable 0.1 import member needs. `function` is `None` for an
-/// interface whose members are unknown.
-pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Option<&'static str> {
+/// Preflight capability tokens that satisfy importing `(interface, function)`.
+///
+/// Most interfaces require a single token (`&["..."]`). For `external-bridge`:
+/// - `telemetry-broadcast` is strictly loopback UDP and requires `net.localhost`.
+/// - All other `external-bridge` HTTP/WebSocket functions require **at least one**
+///   of `net.localhost` or `net.http` at load time (§6: importing with neither
+///   fails the load), while runtime enforces the exact per-target token
+///   (`net.localhost` for loopback hosts, `net.http` for public hosts) on top of
+///   the per-mod opt-in approval in `codemods.ini`.
+pub(crate) fn import_any_permissions(
+    interface: &str,
+    function: Option<&str>,
+) -> &'static [&'static str] {
     match interface {
-        "forms" => Some("game.read"),
+        "forms" => &["game.read"],
         "refs" | "actors" | "inventory" | "quests" | "globals" => match function {
             Some(
                 "move-to" | "set-position" | "enable" | "disable" | "place-at" | "set-av"
                 | "mod-av" | "damage-av" | "restore-av" | "equip" | "unequip" | "kill"
                 | "start-combat" | "add" | "remove" | "set-stage" | "set-variable" | "start"
                 | "stop" | "set",
-            ) => Some("game.write"),
-            _ => Some("game.read"),
+            ) => &["game.write"],
+            _ => &["game.read"],
         },
-        "script" => Some(if function == Some("call") {
-            "game.write"
-        } else {
-            "script.functions"
-        }),
-        "events" => Some("events"),
-        "hooks" => Some("hooks"),
-        "storage" => Some("save"),
-        "config" => Some("config"),
-        "ui" => Some("ui"),
-        "visual-bones" | "visual-tick" => Some("visual.bones"),
-        "nif-data" => Some("visual.nif-data"),
-        "world-query" => Some("visual.world"),
-        "weather-sky" => Some("weather.write"),
-        "vfx-render" => Some("vfx.draw"),
-        "audio-3d" => Some("audio.play"),
-        "physics-movement" => Some("physics.write"),
-        "input-camera" => Some("input.bind"),
-        "animations" => Some("anim.play"),
-        "spatial-query" => Some("game.read"),
-        "events-v02" => Some("events"),
-        "hud-overlay" => Some("ui.overlay"),
-        "combat-pipeline" => Some("combat.write"),
-        "content" | "quests-world" | "rpg-economy" | "status-effects" => Some("content.define"),
-        "ai-patrols" => Some("ai.control"),
-        "dialogue-audio" => Some("dialogue.write"),
-        "vehicles" => Some("vehicles.control"),
-        "coop-net" => Some("net.sync"),
-        "world-builder" => Some("world.build"),
+        "script" => {
+            if function == Some("call") {
+                &["game.write"]
+            } else {
+                &["script.functions"]
+            }
+        }
+        "events" => &["events"],
+        "hooks" => &["hooks"],
+        "storage" => &["save"],
+        "config" => &["config"],
+        "ui" => &["ui"],
+        "visual-bones" | "visual-tick" => &["visual.bones"],
+        "nif-data" => &["visual.nif-data"],
+        "world-query" => &["visual.world"],
+        "weather-sky" => &["weather.write"],
+        "vfx-render" => &["vfx.draw"],
+        "audio-3d" => &["audio.play"],
+        "physics-movement" => &["physics.write"],
+        "input-camera" => &["input.bind"],
+        "animations" => &["anim.play"],
+        "spatial-query" => &["game.read"],
+        "events-v02" => &["events"],
+        "hud-overlay" => &["ui.overlay"],
+        "combat-pipeline" => &["combat.write"],
+        "content" | "quests-world" | "rpg-economy" | "status-effects" => &["content.define"],
+        "ai-patrols" => &["ai.control"],
+        "dialogue-audio" => &["dialogue.write"],
+        "vehicles" => &["vehicles.control"],
+        "coop-net" => &["net.sync"],
+        "world-builder" => &["world.build"],
         "render-fx" => match function {
             Some("register-post-shader" | "update-post-shader-uniforms" | "remove-post-shader") => {
-                Some("render.shader")
+                &["render.shader"]
             }
             Some("set-material-override-layer" | "clear-material-override-layer") => {
-                Some("render.material")
+                &["render.material"]
             }
-            _ => Some("render.rtt"),
+            _ => &["render.rtt"],
         },
         "mod-interop" => match function {
-            Some("export-function" | "unexport-function" | "publish-topic") => {
-                Some("interop.export")
-            }
-            _ => Some("interop.call"),
+            Some("export-function" | "unexport-function" | "publish-topic") => &["interop.export"],
+            _ => &["interop.call"],
         },
-        "anim-ik" | "anim-ik-ext" => Some("anim.rig"),
-        "ui-menus" => Some("ui.menus"),
-        "world-sim" => Some("world.sim"),
-        "events-v03" => Some("events"),
-        "pad-input" => Some("input.bind"),
-        "input-camera-ext" => Some("input.bind"),
-        "world-builder-ext" => Some("world.build"),
-        "assets" => Some("assets.preload"),
-        "events-v031" => Some("events"),
-        "audio-3d-ext" => Some("audio.play"),
-        "spatial-query-ext" => Some("game.read"),
-        "world-sim-ext" => Some("world.sim"),
-        "audio-live" => Some("audio.control"),
-        "pose-control" => Some("anim.pose"),
-        "movement-control" => Some("anim.movement"),
-        "anim-assets" => Some("anim.assets"),
-        "motion-kernels" => Some("anim.pose"),
-        "anim-events" => Some("anim.pose"),
-        "physical-rig" => Some("physics.rig"),
-        "motion-debug" => Some("debug.draw"),
-        "radio-audio" => Some("audio.radio"),
-        "combat-vats" => Some("combat.vats"),
-        "camera-cinematic" => Some("camera.cinematic"),
-        "world-destruct" => Some("world.destruct"),
-        "procedural-gfx" => Some("vfx.procedural"),
+        "anim-ik" | "anim-ik-ext" => &["anim.rig"],
+        "ui-menus" => &["ui.menus"],
+        "world-sim" => &["world.sim"],
+        "events-v03" => &["events"],
+        "pad-input" => &["input.bind"],
+        "input-camera-ext" => &["input.bind"],
+        "world-builder-ext" => &["world.build"],
+        "assets" => &["assets.preload"],
+        "events-v031" => &["events"],
+        "audio-3d-ext" => &["audio.play"],
+        "spatial-query-ext" => &["game.read"],
+        "world-sim-ext" => &["world.sim"],
+        "audio-live" => &["audio.control"],
+        "pose-control" => &["anim.pose"],
+        "movement-control" => &["anim.movement"],
+        "anim-assets" => &["anim.assets"],
+        "motion-kernels" => &["anim.pose"],
+        "anim-events" => &["anim.pose"],
+        "physical-rig" => &["physics.rig"],
+        "motion-debug" => &["debug.draw"],
+        "radio-audio" => &["audio.radio"],
+        "combat-vats" => &["combat.vats"],
+        "camera-cinematic" => &["camera.cinematic"],
+        "world-destruct" => &["world.destruct"],
+        "procedural-gfx" => &["vfx.procedural"],
         "external-bridge" => match function {
-            Some("telemetry-broadcast") => Some("net.localhost"),
-            _ => Some("net.localhost"),
+            Some("telemetry-broadcast") => &["net.localhost"],
+            _ => &["net.localhost", "net.http"],
         },
-        "events-v04" => Some("events"),
-        _ => None,
+        "events-v04" => &["events"],
+        _ => &[],
     }
 }
 
-/// Permissions any one of which satisfies a callable import at preflight.
-/// Most interfaces require a single permission; `external-bridge` HTTP/WS
-/// functions accept either `net.localhost` or `net.http` (enforced per-target
-/// at runtime alongside player opt-in approval).
-pub(crate) fn import_any_permissions(
-    interface: &str,
-    function: Option<&str>,
-) -> &'static [&'static str] {
-    if interface == "external-bridge" && function != Some("telemetry-broadcast") {
-        return &["net.localhost", "net.http"];
-    }
-    match import_permission(interface, function) {
-        Some(token) => match token {
-            "game.read" => &["game.read"],
-            "game.write" => &["game.write"],
-            "events" => &["events"],
-            "script.functions" => &["script.functions"],
-            "hooks" => &["hooks"],
-            "save" => &["save"],
-            "config" => &["config"],
-            "ui" => &["ui"],
-            "visual.bones" => &["visual.bones"],
-            "visual.nif-data" => &["visual.nif-data"],
-            "visual.world" => &["visual.world"],
-            "weather.write" => &["weather.write"],
-            "vfx.draw" => &["vfx.draw"],
-            "audio.play" => &["audio.play"],
-            "physics.write" => &["physics.write"],
-            "input.bind" => &["input.bind"],
-            "anim.play" => &["anim.play"],
-            "ui.overlay" => &["ui.overlay"],
-            "combat.write" => &["combat.write"],
-            "content.define" => &["content.define"],
-            "ai.control" => &["ai.control"],
-            "dialogue.write" => &["dialogue.write"],
-            "vehicles.control" => &["vehicles.control"],
-            "net.sync" => &["net.sync"],
-            "world.build" => &["world.build"],
-            "render.rtt" => &["render.rtt"],
-            "render.material" => &["render.material"],
-            "interop.export" => &["interop.export"],
-            "interop.call" => &["interop.call"],
-            "anim.rig" => &["anim.rig"],
-            "ui.menus" => &["ui.menus"],
-            "world.sim" => &["world.sim"],
-            "render.shader" => &["render.shader"],
-            "assets.preload" => &["assets.preload"],
-            "audio.control" => &["audio.control"],
-            "anim.pose" => &["anim.pose"],
-            "anim.movement" => &["anim.movement"],
-            "physics.rig" => &["physics.rig"],
-            "debug.draw" => &["debug.draw"],
-            "anim.assets" => &["anim.assets"],
-            "audio.radio" => &["audio.radio"],
-            "combat.vats" => &["combat.vats"],
-            "camera.cinematic" => &["camera.cinematic"],
-            "world.destruct" => &["world.destruct"],
-            "vfx.procedural" => &["vfx.procedural"],
-            "net.localhost" => &["net.localhost"],
-            "net.http" => &["net.http"],
-            _ => &[],
-        },
-        None => &[],
+/// Convenience helper for single-token interfaces; returns `None` when an interface
+/// accepts multiple alternative tokens (use [`import_any_permissions`] instead).
+#[cfg(test)]
+pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Option<&'static str> {
+    match import_any_permissions(interface, function) {
+        [only] => Some(*only),
+        _ => None,
     }
 }
 
@@ -839,9 +793,33 @@ mod tests {
                 ImportRule::Gated
             );
             assert!(import_rule(ApiVersion::V03, (0, 4, 0), interface).is_err());
-            let token = import_permission(interface, None).unwrap();
-            assert!(capability(token).unwrap().interfaces.contains(interface));
+            let tokens = import_any_permissions(interface, None);
+            assert!(!tokens.is_empty(), "V04 gated interface {interface} must map to >=1 token");
+            for &token in tokens {
+                assert!(capability(token).unwrap().interfaces.contains(interface));
+            }
         }
+        assert_eq!(
+            import_any_permissions("external-bridge", None),
+            &["net.localhost", "net.http"]
+        );
+        assert_eq!(
+            import_any_permissions("external-bridge", Some("http-request")),
+            &["net.localhost", "net.http"]
+        );
+        assert_eq!(
+            import_any_permissions("external-bridge", Some("ws-connect")),
+            &["net.localhost", "net.http"]
+        );
+        assert_eq!(
+            import_any_permissions("external-bridge", Some("telemetry-broadcast")),
+            &["net.localhost"]
+        );
+        assert_eq!(import_permission("external-bridge", None), None);
+        assert_eq!(
+            import_permission("external-bridge", Some("telemetry-broadcast")),
+            Some("net.localhost")
+        );
         assert_eq!(
             import_rule(ApiVersion::V04, (0, 4, 0), "motion-types").unwrap(),
             ImportRule::Ungated

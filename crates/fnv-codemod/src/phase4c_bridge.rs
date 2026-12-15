@@ -209,8 +209,14 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// True if `ip` is loopback, RFC1918 private LAN, link-local, CGNAT, ULA, unspecified,
-/// broadcast, or multicast (must be blocked for SSRF on public `net.http` targets!).
+/// True if `ip` is non-public and must be blocked by the SSRF guard on `net.http`
+/// targets: `0.0.0.0/8` (reaches localhost on Linux), loopback, RFC1918 private LAN,
+/// link-local, RFC 6598 CGNAT, IETF/benchmark/reserved IPv4, broadcast, multicast,
+/// IPv6 ULA (`fc00::/7`), link-local (`fe80::/10`), site-local (`fec0::/10`),
+/// documentation (`2001:db8::/32`), and IPv4-embedding/tunneling forms (IPv4-mapped
+/// `::ffff:0:0/96` carrying a non-public IPv4, IPv4-compatible `::/96`, IPv4-translated
+/// `::ffff:0:0:0/96`, 6to4 `2002::/16`, NAT64 well-known `64:ff9b::/96` and local-use
+/// `64:ff9b:1::/48`, and Teredo `2001::/32`).
 pub fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_non_public_v4(v4),
@@ -218,31 +224,60 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_non_public_v4(mapped);
             }
-            let seg0 = v6.segments()[0];
+            // Deprecated IPv4-compatible `::a.b.c.d` (`::/96`, excluding `::` and `::1` handled below).
+            if let Some(compat) = v6.to_ipv4() {
+                return is_non_public_v4(compat);
+            }
+            let segs = v6.segments();
+            let seg0 = segs[0];
+            let is_ipv4_translated =
+                segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0xffff && segs[5] == 0;
+            let is_6to4 = seg0 == 0x2002; // 2002::/16 embeds IPv4 in bytes [2..6]
+            let is_nat64_well_known = seg0 == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0; // 64:ff9b::/96 (RFC 6052)
+            let is_nat64_local = seg0 == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001; // 64:ff9b:1::/48 (RFC 8215)
+            let is_teredo = seg0 == 0x2001 && segs[1] == 0x0000; // 2001::/32 (RFC 4380)
+            let is_doc_v6 = seg0 == 0x2001 && segs[1] == 0x0db8; // 2001:db8::/32 (RFC 3849)
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
                 || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
+                || is_ipv4_translated
+                || is_6to4
+                || is_nat64_well_known
+                || is_nat64_local
+                || is_teredo
+                || is_doc_v6
         }
     }
 }
 
 fn is_non_public_v4(v4: Ipv4Addr) -> bool {
-    let [a, b, _, _] = v4.octets();
-    v4.is_loopback()
+    let [a, b, c, _] = v4.octets();
+    a == 0 // 0.0.0.0/8 ("this network"; routes to loopback on Linux)
+        || v4.is_loopback()
         || v4.is_private()
         || v4.is_link_local()
         || v4.is_broadcast()
         || v4.is_multicast()
         || v4.is_unspecified()
         || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT 100.64.0.0/10
+        || (a == 192 && b == 0 && c == 0) // RFC 6890 IETF protocol assignments 192.0.0.0/24
+        || (a == 198 && (b == 18 || b == 19)) // RFC 2544 benchmarking 198.18.0.0/15
+        || a >= 240 // RFC 1112 reserved 240.0.0.0/4
 }
 
 /// Validate a resolved IP address against the endpoint and mod capabilities.
 /// - If `localhost_only` is true (`net.localhost`), ONLY `is_loopback_ip` is allowed.
-/// - If `net.http` is used for a non-loopback target, rejects any private/link-local/
-///   loopback/multicast IP UNLESS the approved endpoint was an exact IP literal matching `ip`.
+/// - If `localhost_only` is false (`net.http`), ANY non-public IP (including loopback,
+///   `0.0.0.0/8`, private LAN, link-local, CGNAT, 6to4, NAT64, Teredo, ULA, multicast)
+///   is rejected.
 pub fn validate_resolved_ip(
     endpoint: &ParsedEndpoint,
     ip: IpAddr,
@@ -258,11 +293,6 @@ pub fn validate_resolved_ip(
         return Ok(());
     }
     if is_non_public_ip(ip) {
-        // Allow loopback only if the explicitly approved endpoint itself is loopback
-        // (e.g. `127.0.0.1:8080` or `localhost:8080` in `allow_hosts`).
-        if endpoint.is_loopback_host && is_loopback_ip(ip) {
-            return Ok(());
-        }
         return Err(format!(
             "SSRF guard blocked non-public resolved IP {ip} for {}",
             endpoint.canonical_host_port
@@ -529,5 +559,75 @@ mod tests {
         assert!(validate_resolved_ip(&pub_ep, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), false).is_err());
         assert!(validate_resolved_ip(&pub_ep, IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), false).is_err());
         assert!(validate_resolved_ip(&pub_ep, IpAddr::V4(Ipv4Addr::LOCALHOST), false).is_err());
+    }
+
+    #[test]
+    fn ssrf_blocks_zero_slash_8_and_ipv4_embedded_ipv6_forms_while_allowing_public_ips() {
+        let pub_ep = parse_http_url("http://example.com:80/test").unwrap();
+
+        // 0.0.0.0/8 reaches localhost on Linux and must always be rejected.
+        for addr in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "0.255.255.255",
+            "100.64.0.1",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "240.0.0.1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(is_non_public_ip(ip), "{addr} must be non-public");
+            assert!(
+                validate_resolved_ip(&pub_ep, ip, false).is_err(),
+                "net.http must block {addr}"
+            );
+        }
+
+        // IPv4-embedded / tunneling IPv6 forms (6to4, NAT64, IPv4-mapped, Teredo, ULA, link-local).
+        for addr in [
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:0.1.2.3",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "2002:7f00:0001::1",
+            "2002:0a00:0001::1",
+            "2002:0001:0203::1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::0.1.2.3",
+            "64:ff9b:1::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(is_non_public_ip(ip), "{addr} must be non-public");
+            assert!(
+                validate_resolved_ip(&pub_ep, ip, false).is_err(),
+                "net.http must block {addr}"
+            );
+        }
+
+        // Genuine public IPv4, IPv4-mapped public IPv4, and public IPv6 remain allowed.
+        for addr in [
+            "1.1.1.1",
+            "93.184.216.34",
+            "::ffff:93.184.216.34",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "2001:4860:4860::8888",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!is_non_public_ip(ip), "{addr} must be public");
+            assert!(
+                validate_resolved_ip(&pub_ep, ip, false).is_ok(),
+                "net.http must allow public {addr}"
+            );
+        }
     }
 }

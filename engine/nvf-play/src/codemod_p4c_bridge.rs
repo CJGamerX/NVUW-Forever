@@ -126,8 +126,11 @@ impl Phase4cBridge {
             ));
         }
         if endpoint.is_loopback_host {
-            if !has_localhost && !has_http {
-                return Err("external-bridge denied: requires net.localhost or net.http".into());
+            if !has_localhost {
+                return Err(format!(
+                    "external-bridge denied: loopback host {} requires net.localhost",
+                    endpoint.canonical_host_port
+                ));
             }
             // Loopback target -> enforce loopback-only IP check.
             Ok(true)
@@ -1094,6 +1097,38 @@ mod tests {
             timeout_ms: 1000,
         };
         assert!(bridge.http_request(&o, true, false, lan_req).is_err());
+
+        // net.localhost-only strictly rejects public hosts even when listed in allow_hosts.
+        bridge.set_mod_policy(
+            "net-mod",
+            &["127.0.0.1:8080".into(), "93.184.216.34:80".into()],
+            true,
+        );
+        let pub_req = HttpRequestSpec {
+            method: HttpMethod::Get,
+            url: "http://93.184.216.34:80/public".into(),
+            headers: vec![],
+            body: vec![],
+            timeout_ms: 1000,
+        };
+        let err = bridge.http_request(&o, true, false, pub_req).unwrap_err();
+        assert!(err.contains("requires net.http"), "got: {err}");
+
+        // net.http-only strictly rejects loopback hosts even when listed in allow_hosts.
+        let loopback_req = HttpRequestSpec {
+            method: HttpMethod::Get,
+            url: "http://127.0.0.1:8080/ping".into(),
+            headers: vec![],
+            body: vec![],
+            timeout_ms: 1000,
+        };
+        let err = bridge.http_request(&o, false, true, loopback_req).unwrap_err();
+        assert!(err.contains("requires net.localhost"), "got: {err}");
+        let tok = HandleToken::new(91).unwrap();
+        let err = bridge
+            .ws_connect(&o, tok, false, true, "ws://127.0.0.1:8080/live".into())
+            .unwrap_err();
+        assert!(err.contains("requires net.localhost"), "got: {err}");
     }
 
     #[test]
