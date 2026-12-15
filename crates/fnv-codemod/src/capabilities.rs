@@ -261,6 +261,21 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         "Register destructible props, fracture stages, and bounded physics debris",
         &["world-destruct"],
     ),
+    v04(
+        "vfx.procedural",
+        "Create dynamic canvas textures and procedural triangle meshes",
+        &["procedural-gfx"],
+    ),
+    v04(
+        "net.localhost",
+        "Communicate with local loopback services on this computer (off by default)",
+        &["external-bridge"],
+    ),
+    v04(
+        "net.http",
+        "Make outbound HTTP and WebSocket requests to approved hosts (off by default)",
+        &["external-bridge"],
+    ),
 ];
 
 /// Whether a permission token belongs to the compiled-Wasm-only 0.4 motion tier.
@@ -389,6 +404,8 @@ const V04_GATED: &[&str] = &[
     "combat-vats",
     "camera-cinematic",
     "world-destruct",
+    "procedural-gfx",
+    "external-bridge",
     "events-v04",
 ];
 
@@ -545,8 +562,78 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "combat-vats" => Some("combat.vats"),
         "camera-cinematic" => Some("camera.cinematic"),
         "world-destruct" => Some("world.destruct"),
+        "procedural-gfx" => Some("vfx.procedural"),
+        "external-bridge" => match function {
+            Some("telemetry-broadcast") => Some("net.localhost"),
+            _ => Some("net.localhost"),
+        },
         "events-v04" => Some("events"),
         _ => None,
+    }
+}
+
+/// Permissions any one of which satisfies a callable import at preflight.
+/// Most interfaces require a single permission; `external-bridge` HTTP/WS
+/// functions accept either `net.localhost` or `net.http` (enforced per-target
+/// at runtime alongside player opt-in approval).
+pub(crate) fn import_any_permissions(
+    interface: &str,
+    function: Option<&str>,
+) -> &'static [&'static str] {
+    if interface == "external-bridge" && function != Some("telemetry-broadcast") {
+        return &["net.localhost", "net.http"];
+    }
+    match import_permission(interface, function) {
+        Some(token) => match token {
+            "game.read" => &["game.read"],
+            "game.write" => &["game.write"],
+            "events" => &["events"],
+            "script.functions" => &["script.functions"],
+            "hooks" => &["hooks"],
+            "save" => &["save"],
+            "config" => &["config"],
+            "ui" => &["ui"],
+            "visual.bones" => &["visual.bones"],
+            "visual.nif-data" => &["visual.nif-data"],
+            "visual.world" => &["visual.world"],
+            "weather.write" => &["weather.write"],
+            "vfx.draw" => &["vfx.draw"],
+            "audio.play" => &["audio.play"],
+            "physics.write" => &["physics.write"],
+            "input.bind" => &["input.bind"],
+            "anim.play" => &["anim.play"],
+            "ui.overlay" => &["ui.overlay"],
+            "combat.write" => &["combat.write"],
+            "content.define" => &["content.define"],
+            "ai.control" => &["ai.control"],
+            "dialogue.write" => &["dialogue.write"],
+            "vehicles.control" => &["vehicles.control"],
+            "world.build" => &["world.build"],
+            "render.rtt" => &["render.rtt"],
+            "render.material" => &["render.material"],
+            "interop.export" => &["interop.export"],
+            "interop.call" => &["interop.call"],
+            "anim.rig" => &["anim.rig"],
+            "ui.menus" => &["ui.menus"],
+            "world.sim" => &["world.sim"],
+            "render.shader" => &["render.shader"],
+            "assets.preload" => &["assets.preload"],
+            "audio.control" => &["audio.control"],
+            "anim.pose" => &["anim.pose"],
+            "anim.movement" => &["anim.movement"],
+            "physics.rig" => &["physics.rig"],
+            "debug.draw" => &["debug.draw"],
+            "anim.assets" => &["anim.assets"],
+            "audio.radio" => &["audio.radio"],
+            "combat.vats" => &["combat.vats"],
+            "camera.cinematic" => &["camera.cinematic"],
+            "world.destruct" => &["world.destruct"],
+            "vfx.procedural" => &["vfx.procedural"],
+            "net.localhost" => &["net.localhost"],
+            "net.http" => &["net.http"],
+            _ => &[],
+        },
+        None => &[],
     }
 }
 
@@ -622,6 +709,9 @@ mod tests {
                 "combat.vats",
                 "camera.cinematic",
                 "world.destruct",
+                "vfx.procedural",
+                "net.localhost",
+                "net.http",
             ]
         );
         let mut unique: Vec<_> = CAPABILITIES.iter().map(|c| c.token).collect();
@@ -677,10 +767,21 @@ mod tests {
         let ac_err = validate_permission(ApiVersion::V03, "audio.control").unwrap_err();
         assert!(ac_err.to_string().contains("requires api = \"0.3.1\""));
         validate_permission(ApiVersion::V031, "audio.control").unwrap();
-        assert!(validate_permission(ApiVersion::V03, "net.http")
-            .unwrap_err()
-            .to_string()
-            .contains("unknown permission"));
+        assert!(
+            validate_permission(ApiVersion::V03, "net.http")
+                .unwrap_err()
+                .to_string()
+                .contains("requires api = \"0.4\"")
+        );
+        validate_permission(ApiVersion::V04, "net.http").unwrap();
+        validate_permission(ApiVersion::V04, "net.localhost").unwrap();
+        validate_permission(ApiVersion::V04, "vfx.procedural").unwrap();
+        assert!(
+            validate_permission(ApiVersion::V04, "net.raw-socket")
+                .unwrap_err()
+                .to_string()
+                .contains("unknown permission")
+        );
     }
 
     #[test]

@@ -80,10 +80,13 @@ pub enum HandleKind {
     VatsPart,
     Cutscene,
     Destructible,
+    DynamicTexture,
+    ProceduralMesh,
+    WebSocket,
 }
 
 impl HandleKind {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 49] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -130,6 +133,9 @@ impl HandleKind {
         Self::VatsPart,
         Self::Cutscene,
         Self::Destructible,
+        Self::DynamicTexture,
+        Self::ProceduralMesh,
+        Self::WebSocket,
     ];
 
     /// WIT spelling.
@@ -181,6 +187,9 @@ impl HandleKind {
             Self::VatsPart => "vats-part",
             Self::Cutscene => "cutscene",
             Self::Destructible => "destructible",
+            Self::DynamicTexture => "dynamic-texture",
+            Self::ProceduralMesh => "procedural-mesh",
+            Self::WebSocket => "web-socket",
         }
     }
 
@@ -192,7 +201,8 @@ impl HandleKind {
     pub const fn domain(self) -> CleanupDomain {
         match self {
             Self::Light | Self::Beam | Self::Rope | Self::ParticleEmitter | Self::Decal
-            | Self::MeshInstance | Self::PostShader | Self::RenderCamera | Self::HudRtt => CleanupDomain::Render,
+            | Self::MeshInstance | Self::PostShader | Self::RenderCamera | Self::HudRtt
+            | Self::DynamicTexture | Self::ProceduralMesh => CleanupDomain::Render,
             Self::Sound | Self::RadioStation | Self::MusicStems => CleanupDomain::Audio,
             Self::InputBinding | Self::Cutscene => CleanupDomain::Input,
             Self::Tether | Self::Destructible => CleanupDomain::Physics,
@@ -219,7 +229,7 @@ impl HandleKind {
             Self::InteriorCell | Self::DoorPortal | Self::NavmeshRegion => {
                 CleanupDomain::WorldBuilder
             }
-            Self::SimAgent => CleanupDomain::Gameplay,
+            Self::SimAgent | Self::WebSocket => CleanupDomain::Gameplay,
         }
     }
 }
@@ -820,7 +830,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_cleanup_domain_and_round_trips_its_name() {
-        assert_eq!(HandleKind::ALL.len(), 46);
+        assert_eq!(HandleKind::ALL.len(), 49);
         for kind in HandleKind::ALL {
             assert_eq!(HandleKind::from_name(kind.name()), Some(kind));
             assert_eq!(OwnedResource::new(kind, 0).domain, kind.domain());
