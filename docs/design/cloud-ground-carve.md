@@ -223,7 +223,12 @@ for the 1M-texel upsample.
 - A composition that panics (its row workers' among them) stops unwinding at a `catch_unwind` on
   the compute pool: it does not come back on the main thread, the game goes on with the envelope
   alone for the rest of the run, and the override logs one warning (`cloud shadows: a carved ground
-  map composition failed; ...`). It is not silent: the process's panic hook (crash.rs `set_hook`)
+  map composition failed; ...`). However the finished job is taken, by the carve's own poll or by a
+  forget (a snap, the carve off, the sun under the fade, the march stopped), its result is looked at
+  in one place (cloud_shadows.rs `CarvedGround::poll`, `finished`): a failure ends the carve either
+  way, a good map taken by a forget is discarded. [design, an outside review of 15 Dec 2026: the
+  forget had discarded a finished job unseen, so a failed one consumed there let the carve be tried
+  again.] It is not silent: the process's panic hook (crash.rs `set_hook`)
   runs before the unwind is stopped, twice (for the row worker's panic, then for
   `std::thread::scope`'s re-panic on the pool thread), and each time writes a crash report (or keeps
   the one already written under the same name), logs `error!("panic on thread ...")` and prints
@@ -255,7 +260,8 @@ for the 1M-texel upsample.
   fade (a sine of 0.02), where the carved map is also forgotten, so the one composed at sunset
   (with that hour's envelope in it) is not left published; the envelope until the first carve
   after the sun is up again. A forget also takes a composition that has finished but was not
-  polled (the carve off, the march stopped) and discards it, so its buffers are not held. The
+  polled (the carve off, the march stopped) and discards it, so its buffers are not held (one that
+  failed still ends the carve, above). The
   carved shape lags the march by at most 2 s plus a composition. Upload:
   1 MiB every 2 s (the envelope's 256 KiB as before).
 - Memory: 2.8 MiB of CPU copies (the shape volume, the regime, the LUT and the curl map's level),
@@ -310,6 +316,7 @@ for the 1M-texel upsample.
   `the_column_samples_on_its_ray_under_a_bend` (a thin layer in one strip under a shell of radius
   1e6: shaded where the ray meets the dropped layer, not where the first cut put it),
   cloud_shadows.rs `the_carved_map_is_held_on_a_snaps_frame_in_source_order`,
+  `a_failed_carve_taken_by_a_forget_still_ends_the_carve`,
   `the_aids_parse` (cloud_archetypes.rs: `a_frozen_clock_snaps_every_frame_but_only_a_change_counts`),
   and
   `the_carved_map_has_harder_patches_and_the_envelope_beyond` (the baked maps and noise, fair

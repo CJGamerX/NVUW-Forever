@@ -956,15 +956,40 @@ pub(crate) struct CarvedGround {
 impl CarvedGround {
     /// Forget the carved map: the envelope is published until a new one lands. A composition in
     /// flight runs to its end (dropping its task would not stop it) and is discarded when it lands
-    /// (`CarveSchedule::reset`), so at most one runs. One that has finished is discarded here, so
-    /// it is not held while nothing else polls it (the carve off, the march stopped).
+    /// (`CarveSchedule::reset`), so at most one runs. One that has finished is taken here
+    /// ([`Self::poll`]), so it is not held while nothing else polls it (the carve off, the march
+    /// stopped): a good map is discarded, a failed one still ends the carve for the run.
     fn forget(&mut self) {
         self.schedule.reset();
         self.last_inputs = None;
-        if self.job.as_mut().and_then(check_ready).is_some() {
-            self.job = None;
+        if self.poll().is_some() {
             self.schedule.landed(false);
         }
+    }
+
+    /// Take the composition in flight if it has finished, through [`Self::finished`]: the map, or
+    /// `None` while it runs, with none, or when it failed. Every place that takes a finished job
+    /// goes through here, so a failure is never dropped unseen.
+    fn poll(&mut self) -> Option<crate::cloud_ground_carve::CarvedMap> {
+        let landed = self.job.as_mut().and_then(check_ready)?;
+        self.job = None;
+        self.finished(landed)
+    }
+
+    /// A finished composition's result (`None`: it failed, a panic caught on the compute pool): a
+    /// map is given back for the caller to install or discard; a failure sets [`Self::failed`]
+    /// (the envelope alone for the rest of the run; one warning), and the map is forgotten.
+    fn finished(&mut self, landed: Option<crate::cloud_ground_carve::CarvedMap>) -> Option<crate::cloud_ground_carve::CarvedMap> {
+        if landed.is_none() {
+            if !self.failed {
+                warn!("cloud shadows: a carved ground map composition failed; the envelope of the archetype maps alone for the rest of the run");
+            }
+            self.failed = true;
+            self.schedule.landed(false);
+            self.schedule.reset();
+            self.last_inputs = None;
+        }
+        landed
     }
 
     /// The archetype ground map left the slot (the march stopped, the shadows switched off, an
@@ -1267,15 +1292,13 @@ fn carve_ground(
             h
         }
     };
-    if let Some(landed) = cache.carved.job.as_mut().and_then(check_ready) {
-        cache.carved.job = None;
-        let Some(map) = landed else {
-            // A composition failed (caught on the compute pool): the envelope alone from now on.
-            warn!("cloud shadows: a carved ground map composition failed; the envelope of the archetype maps alone for the rest of the run");
-            cache.carved.failed = true;
-            cache.carved.forget();
-            return handle;
-        };
+    let landed = cache.carved.poll();
+    if cache.carved.failed {
+        // A composition failed (caught on the compute pool, `CarvedGround::finished`): the envelope
+        // alone from now on.
+        return handle;
+    }
+    if let Some(map) = landed {
         let carved = !map.empty;
         // Of this epoch, or for terms gone by (a snap, the march stopping, its inputs leaving):
         // discarded then.
@@ -1335,13 +1358,13 @@ fn carve_ground(
         cache.carved.last_inputs = Some((u, geom));
         // A panic in the composition (its row workers' among them) stops unwinding here, so it does
         // not come back on the main thread when the task is polled; it lands as `None` and the
-        // game goes on with the envelope (one `warn!` above). Not silent: the process's panic hook
-        // (crash.rs `set_hook`) runs first, for the row worker's panic and again for
-        // `std::thread::scope`'s re-panic on the pool thread: each writes a crash report (or keeps
-        // the one of the same name), logs `error!("panic on thread ...")` and prints "thread ...
-        // panicked" (which fails a smoke run), and the session's report ends as "panic"
-        // (reports/mod.rs `finish_earlier`). A hook guard is a later option
-        // (docs/design/cloud-ground-carve.md).
+        // game goes on with the envelope (one `warn!`, `CarvedGround::finished`, however the job
+        // is taken). Not silent: the process's panic hook (crash.rs `set_hook`) runs first, for
+        // the row worker's panic and again for `std::thread::scope`'s re-panic on the pool
+        // thread: each writes a crash report (or keeps the one of the same name), logs
+        // `error!("panic on thread ...")` and prints "thread ... panicked" (which fails a smoke
+        // run), and the session's report ends as "panic" (reports/mod.rs `finish_earlier`). A
+        // hook guard is a later option (docs/design/cloud-ground-carve.md).
         cache.carved.job = Some(AsyncComputeTaskPool::get().spawn(async move { std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| carve::compose_carved(&job))).ok() }));
     }
     handle
@@ -3482,6 +3505,43 @@ mod tests {
         let body = &src[src.find("pub(crate) fn override_archetype_cloud_shadows(").expect("the system")..];
         let early = &body[..body.find("let (Some(sky), Some(archetypes)) = (sky, archetypes)").expect("its early return")];
         assert!(early.contains("cache.job = None;\n        cache.schedule.reset();\n        return;"), "{early}");
+    }
+
+    /// A composition that failed (a panic caught on the compute pool lands as `None`) ends the carve
+    /// for the run however it is taken: by the carve's own poll or by a `forget()` (a snap, the
+    /// carve off, the sun under the fade) that takes a finished job without installing it (an
+    /// outside review, 15 Dec 2026: the forget discarded it unseen, and the carve was tried again).
+    /// A good map taken by a forget is discarded and ends nothing.
+    #[test]
+    fn a_failed_carve_taken_by_a_forget_still_ends_the_carve() {
+        let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let map = crate::cloud_ground_carve::CarvedMap { bytes: vec![255; 4], depth: 1.0, mean_envelope: 1.0, mean_carved: 1.0, steps: 1, workers: 1, millis: 0.0, empty: false };
+        let finished = |result: Option<crate::cloud_ground_carve::CarvedMap>| {
+            let mut ground = CarvedGround::default();
+            ground.schedule.started(0, 0.0, [0, 0]);
+            let task = pool.spawn(async move { result });
+            for _ in 0..4_000 {
+                if task.is_finished() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(task.is_finished(), "the job did not finish");
+            ground.job = Some(task);
+            ground
+        };
+        let mut failed = finished(None);
+        failed.forget();
+        assert!(failed.failed && failed.job.is_none(), "a failure taken by a forget ends the carve");
+        assert!(!failed.schedule.due(0, 100.0, true, false), "nothing starts on the frame of the forget");
+        let mut good = finished(Some(map.clone()));
+        good.forget();
+        assert!(!good.failed && good.job.is_none() && !good.schedule.ready, "a good map taken by a forget is discarded");
+        // The one step both takers share, on results made by hand.
+        let mut ground = CarvedGround::default();
+        assert!(ground.finished(Some(map)).is_some() && !ground.failed, "a map is given back");
+        assert!(ground.finished(None).is_none() && ground.failed, "a failure latches");
+        assert!(ground.finished(None).is_none() && ground.failed, "and stays latched");
     }
 
     /// The carved map's turn in the override, in source order: the frame's `new_frame()` comes
