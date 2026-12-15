@@ -122,10 +122,6 @@ advanced by the engine's playback of the mod's last clip choice when the mod ret
 
 ### 5.4 Parallel workers (built in M5, §19) [design]
 
-**In a later pull request.** The motion tooling (record and replay, `motion-debug`, motion
-workers and the Motion instances row) comes in its own pull request after the core tier
-and the physical rigs; this section is the design it follows. [design]
-
 The host may instantiate a motion mod K times on a thread pool and split actors between
 them. Per-actor state lives in a host-held blob (`actor-frame-in.state`, returned in
 `motion-out.state`), so instances hold no per-actor state and nothing is shared between
@@ -300,10 +296,6 @@ traversal) stays as the requirement for that extension. [design]
 
 ### 6.5 `physical-rig` (capability `physics.rig`)
 
-**In the next pull request.** Physical rigs (`physical-rig`, `physics.rig`, the engine's
-motors, hit reactions and death holds) come in their own pull request on top of the core
-tier; this section is the design it follows. [design]
-
 ```wit
 interface physical-rig {
     enum body-mode { kinematic, powered, limp }
@@ -385,10 +377,6 @@ mods stay consistent.
 hit, return `vanilla`, `suppress` (the mod reacts physically) or `replace(knockdown-secs)`.
 
 ### 6.8 `motion-debug` (capability `debug.draw`, only with `--codemod-dev`)
-
-**In a later pull request.** The motion tooling (record and replay, `motion-debug`, motion
-workers and the Motion instances row) comes in its own pull request after the core tier
-and the physical rigs; this section is the design it follows. [design]
 
 Lines, spheres, arrows and text in the world per frame; a mod-registered tab in the F9
 DevTools panel (built on the existing [codemod_devtools.rs](../../engine/nvforever/src/codemod_devtools.rs));
@@ -710,10 +698,6 @@ far less [hypothesis].
 
 ## 16. M4 as built (2026-12-09)
 
-**In the next pull request.** Physical rigs (`physical-rig`, `physics.rig`, the engine's
-motors, hit reactions and death holds) come in their own pull request on top of the core
-tier; this section is the design it follows. [design]
-
 **Interface** (`physical-rig`, capability `physics.rig`, label "Drive physical bodies on
 living characters"). `create-rig(actor)` and `destroy-rig` run in the gameplay tier and
 make an owned handle (`physical-rig`; at most 24 per mod: 16 until 2026-12-12, raised so 20 people and the player each hold one), released with the mod's other
@@ -792,10 +776,6 @@ velocity is not handed over to a corpse; rigs are not replicated in co-op.
 
 ## 17. M5 record and replay as built (2026-12-09)
 
-**In a later pull request.** The motion tooling (record and replay, `motion-debug`, motion
-workers and the Motion instances row) comes in its own pull request after the core tier
-and the physical rigs; this section is the design it follows. [design]
-
 - **Recording.** The F9 profiler's motion section has a Record button (10 s); the test aid
   `NVF_PLAY_TEST_MOTION_CAPTURE=<seconds>` starts one at the first motion call. While it
   runs, every `on-motion-prepare` and `on-pose-finalize` call of every mod is kept with
@@ -832,10 +812,6 @@ every open is anchored to the folder and a write replaces its file whole
 what the game built. `read-game-clip`: §25. [design]
 
 ## 19. M5 motion workers as built (2026-12-09)
-
-**In a later pull request.** The motion tooling (record and replay, `motion-debug`, motion
-workers and the Motion instances row) comes in its own pull request after the core tier
-and the physical rigs; this section is the design it follows. [design]
 
 - **Asking.** A mod that keeps no per-actor state in its instance (§5.4) declares
   `[limits] motion-workers = K` (1 by default, at most 4). The engine runs
@@ -1019,10 +995,6 @@ legs, the engine's foot placement (`foot_ik.rs`) stays off that actor
 fork, 2026-12-11) checks that Easy Pete's head turns. [design]
 
 ## 24. Stunned players and impacts (2026-12-09)
-
-**In the next pull request.** Physical rigs (`physical-rig`, `physics.rig`, the engine's
-motors, hit reactions and death holds) come in their own pull request on top of the core
-tier; this section is the design it follows. [design]
 
 - **The player cannot fire while stunned.** While the player's rig has its root body out
   of the animation's hands (§16), `codemod_p4a::hold_stunned` takes back the trigger,

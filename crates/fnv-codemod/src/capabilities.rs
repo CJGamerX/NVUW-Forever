@@ -199,6 +199,16 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         &["movement-control"],
     ),
     v04(
+        "physics.rig",
+        "Drive physical bodies on living characters",
+        &["physical-rig"],
+    ),
+    v04(
+        "debug.draw",
+        "Draw debug shapes over the world (development mode only)",
+        &["motion-debug"],
+    ),
+    v04(
         "anim.assets",
         "Read its own animation data files",
         &["anim-assets"],
@@ -303,6 +313,8 @@ const V04_GATED: &[&str] = &[
     "anim-assets",
     "motion-kernels",
     "anim-events",
+    "physical-rig",
+    "motion-debug",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -434,6 +446,8 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "anim-assets" => Some("anim.assets"),
         "motion-kernels" => Some("anim.pose"),
         "anim-events" => Some("anim.pose"),
+        "physical-rig" => Some("physics.rig"),
+        "motion-debug" => Some("debug.draw"),
         _ => None,
     }
 }
@@ -488,7 +502,7 @@ mod tests {
         let added_v04: Vec<_> = tokens(ApiVersion::V04).skip(32).collect();
         assert_eq!(
             added_v04,
-            ["anim.pose", "anim.movement", "anim.assets"]
+            ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"]
         );
         let mut unique: Vec<_> = CAPABILITIES.iter().map(|c| c.token).collect();
         unique.sort_unstable();
