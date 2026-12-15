@@ -866,7 +866,7 @@ const SHADOW_SHADER_HANDLE: Handle<Shader> = uuid_handle!("b7c3e904-2d18-4f5a-8e
 /// Uniform uploaded to `@group(2) @binding(0)` of `medium_trace.wesl` (via
 /// `cloud_archetype_march.wesl`) under Physical lighting. Layout: 576 bytes (36 × vec4: 14
 /// the look's, 22 the lab's).
-#[derive(Clone, Copy, Debug, Default, ShaderType)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
 pub struct CloudArchetypeUniform {
     pub weights: Vec4,
     pub map_xform: Vec4,
@@ -3265,6 +3265,10 @@ pub(crate) struct CloudAtmosphereState {
     was_interior: bool,
     /// The last [`Self::step`] snapped to its targets.
     snapped: bool,
+    /// The last [`Self::step`] snapped for a change (the first step, an interior exit, a clock
+    /// jump, an instant weather change), not only because the scroll clock is frozen
+    /// ([`Self::snapped_by_change`]).
+    snapped_by_change: bool,
     /// Real seconds the terms go on following a fade at [`FADE_FOLLOW_TAU_SECS`]: refilled to
     /// [`FADE_FOLLOW_TAIL_SECS`] while a fade runs, counted down after it (0: the plain ease).
     follow_secs: f32,
@@ -3291,6 +3295,7 @@ impl Default for CloudAtmosphereState {
             last_instant: None,
             was_interior: false,
             snapped: false,
+            snapped_by_change: false,
             follow_secs: 0.0,
             shaped: false,
             last_target: None,
@@ -3366,12 +3371,8 @@ impl CloudAtmosphereState {
         // `SkyState::instant_changes`) [design, #5492].
         let instant_weather = inp.prev_id.is_none() && self.last_weather_id.is_some_and(|id| id != inp.weather_id);
         let counted = self.last_instant.is_some_and(|n| n != inp.instant_changes);
-        let snap = !self.initialized
-            || self.was_interior
-            || inp.frozen_phase.is_some()
-            || time_jumped
-            || instant_weather
-            || counted;
+        let changed = !self.initialized || self.was_interior || time_jumped || instant_weather || counted;
+        let snap = changed || inp.frozen_phase.is_some();
 
         let dt = inp.dt_secs.clamp(0.0, 0.25);
         // In a fade (and its short tail) the fade sets the pace: the terms follow its blend
@@ -3435,6 +3436,7 @@ impl CloudAtmosphereState {
         self.initialized = true;
         self.was_interior = false;
         self.snapped = snap;
+        self.snapped_by_change = changed;
         self.last_weather_id = Some(inp.weather_id);
         self.last_instant = Some(inp.instant_changes);
     }
@@ -3444,6 +3446,14 @@ impl CloudAtmosphereState {
     /// `ground_compose_due`, #5492).
     pub(crate) fn snapped(&self) -> bool {
         self.snapped
+    }
+
+    /// The last [`Self::step`] snapped for a change of the weather, the clock or the place: as
+    /// [`Self::snapped`] with the clock running; under a frozen scroll clock
+    /// (`NVF_PLAY_DEBUG_CLOUD_PHASE`), where every step snaps, only on such a change (the carved
+    /// ground map follows it: cloud_shadows.rs `override_archetype_cloud_shadows`).
+    pub(crate) fn snapped_by_change(&self) -> bool {
+        self.snapped_by_change
     }
 
     /// LAB `high`: ease [`Self::upper`] toward `target` (`None`: no cover composed, it holds) over
@@ -6565,6 +6575,43 @@ mod tests {
         let f_secs = frozen.cloud_secs;
         frozen.step(AtmosphereInput { frozen_phase: Some(100.0), game_hours: 23.0, ..base });
         assert_eq!(frozen.cloud_secs, f_secs);
+    }
+
+    /// Under a frozen scroll clock every step snaps, but only a change (the first step, a clock
+    /// jump, an instant weather change) is `snapped_by_change`; with the clock running the two
+    /// agree.
+    #[test]
+    fn a_frozen_clock_snaps_every_frame_but_only_a_change_counts() {
+        let base = AtmosphereInput {
+            real_secs: 10.0,
+            dt_secs: 0.016,
+            frozen_phase: Some(100.0),
+            game_hours: 15.0,
+            interior: false,
+            weather_id: 1,
+            prev_id: None,
+            fade: 1.0,
+            cur_classification: 1,
+            prev_classification: None,
+            target_amount: 0.29,
+            instant_changes: 0,
+            curve: 0.0,
+        };
+        let mut s = CloudAtmosphereState::default();
+        s.step(base);
+        assert!(s.snapped() && s.snapped_by_change(), "the first step");
+        s.step(AtmosphereInput { real_secs: 10.016, game_hours: 15.001, ..base });
+        assert!(s.snapped() && !s.snapped_by_change(), "frozen, nothing changed");
+        s.step(AtmosphereInput { real_secs: 10.032, game_hours: 19.0, ..base });
+        assert!(s.snapped_by_change(), "a wait");
+        s.step(AtmosphereInput { real_secs: 10.048, game_hours: 19.0, weather_id: 2, ..base });
+        assert!(s.snapped_by_change(), "an instant weather change");
+        s.step(AtmosphereInput { real_secs: 10.064, game_hours: 19.0, weather_id: 2, ..base });
+        assert!(s.snapped() && !s.snapped_by_change());
+        let mut live = CloudAtmosphereState::default();
+        live.step(AtmosphereInput { frozen_phase: None, ..base });
+        live.step(AtmosphereInput { frozen_phase: None, real_secs: 10.016, game_hours: 15.001, ..base });
+        assert!(!live.snapped() && !live.snapped_by_change(), "the clock running: neither");
     }
 
     /// The sky as `sky_follows_game` leaves it on a frame it follows the calendar `c` of the
