@@ -61,10 +61,9 @@ pub const LY_MIN: f32 = 0.10;
 pub const CELLS_CUT: f32 = 0.005;
 /// The envelope's clamp on its optical depth (`compose_ground_envelope`).
 const OPT_MAX: f32 = 1.25;
-/// The gain's search range (map units per unit of the march's optical depth) [design: the march's
-/// cores reach depths of 10 to 30, the map's `opt` 1.25 at most].
-const GAIN_MIN: f32 = 1e-5;
-const GAIN_MAX: f32 = 1e3;
+/// The depth scale's range for the aid (`NVF_PLAY_DEBUG_CLOUD_GROUND_DEPTH`) [design].
+const DEPTH_MIN: f32 = 0.25;
+const DEPTH_MAX: f32 = 4.0;
 /// One repeat of the shape volume, world units: cloud_archetype_march.wesl `ARCH_INV_SHAPE`.
 const INV_SHAPE: f32 = 1.0 / 32_768.0;
 /// The curl map's level the march's bulge reads within 220,000 units of the camera
@@ -467,20 +466,23 @@ pub struct CarveJob {
     /// The region's side in texels ([`REGION`]; the tests take smaller ones).
     pub region: i32,
     pub workers: usize,
+    /// The scale on the carved columns' optical depth ([`depth_scale`]: 1, the march's own).
+    pub depth: f32,
 }
 
-/// A carved composition: the map's bytes ([`CARVE_SIDE`] a side, R8, 255 clear), the gain found,
-/// the region's mean transmittance of the envelope and of the carve, whether the gain was held at
-/// an end of its range, the samples a column took, the time it took and whether there was anything
-/// to carve (no cloud column in the region: `empty`, the envelope stays published).
+/// A carved composition: the map's bytes ([`CARVE_SIDE`] a side, R8, 255 clear), the depth scale
+/// it was made with ([`depth_scale`]), the region's mean transmittance of the envelope and of the
+/// carve (every second texel each way), the samples a column took, the workers that composed it,
+/// the time it took and whether there was anything to carve (no cloud column in the region:
+/// `empty`, the envelope stays published).
 #[derive(Clone, Debug)]
 pub struct CarvedMap {
     pub bytes: Vec<u8>,
-    pub gain: f32,
+    pub depth: f32,
     pub mean_envelope: f32,
     pub mean_carved: f32,
-    pub held: bool,
     pub steps: u32,
+    pub workers: usize,
     pub millis: f32,
     pub empty: bool,
 }
@@ -498,47 +500,23 @@ fn deck_at(env: &GroundEnvelope, uv: Vec2) -> f32 {
     taps_wrap(ARCHETYPE_SIZE as usize, uv).iter().map(|&(j, t)| t * env.deck_opt[j]).sum()
 }
 
-/// A texel's transmittance at gain `g`: the envelope's own law on the deck's part plus the carved
-/// column (`compose_ground_envelope`: `clamp(exp(-tau clamp(opt, 0, 1.25)) inv_ref, 0, 1)`).
-fn carved_t(env: &GroundEnvelope, deck: f32, tau_c: f32, g: f32) -> f32 {
-    let t = (-env.tau * (deck + g * tau_c).clamp(0.0, OPT_MAX)).exp().clamp(0.0, 1.0);
+/// A texel's transmittance: the envelope's own law (`compose_ground_envelope`:
+/// `clamp(exp(-tau clamp(opt, 0, 1.25)) inv_ref, 0, 1)`) with the deck's part as the envelope has it
+/// and the carved column entering as its own transmittance, `opt = deck + depth tau_c / tau`, so
+/// with no deck and no overcast lift `T = exp(-depth tau_c)`: at `depth` 1 the march's own column
+/// transmittance, held at the envelope's floor (`exp(-tau 1.25)`, 0.012 in fair weather).
+fn carved_t(env: &GroundEnvelope, deck: f32, tau_c: f32, depth: f32) -> f32 {
+    let tau = env.tau.max(1e-3);
+    let t = (-tau * (deck + depth * tau_c / tau).clamp(0.0, OPT_MAX)).exp().clamp(0.0, 1.0);
     (t * env.inv_ref).clamp(0.0, 1.0)
 }
 
-/// The gain at which `samples` (deck depth, carved depth) have the mean transmittance `target`
-/// under `env`'s law, and whether it is held at an end (the mean is not reachable): the mean falls
-/// as the gain rises, so a bisection on its logarithm, 32 steps.
-pub fn solve_gain(env: &GroundEnvelope, samples: &[[f32; 2]], target: f32) -> (f32, bool) {
-    let mean = |g: f32| {
-        if samples.is_empty() {
-            return 1.0;
-        }
-        samples.iter().map(|s| carved_t(env, s[0], s[1], g)).sum::<f32>() / samples.len() as f32
-    };
-    if mean(0.0) <= target {
-        return (0.0, true);
-    }
-    if mean(GAIN_MAX) > target {
-        return (GAIN_MAX, true);
-    }
-    let (mut lo, mut hi) = (GAIN_MIN.ln(), GAIN_MAX.ln());
-    if mean(GAIN_MIN) <= target {
-        return (GAIN_MIN, false);
-    }
-    for _ in 0..32 {
-        let mid = 0.5 * (lo + hi);
-        if mean(mid.exp()) > target {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    (hi.exp(), false)
-}
-
 /// Compose the carved map: the envelope (its 512 map, bilinearly to [`CARVE_SIDE`]) everywhere;
-/// in the region around the camera the deck's part plus the carved columns at the gain that keeps
-/// the envelope's mean there, blended into the envelope over [`BAND`] texels at its edge.
+/// in the region around the camera the deck's part plus the carved columns' own transmittance
+/// ([`carved_t`] at the job's `depth`), blended into the envelope over [`BAND`] texels at its edge.
+/// The region's mean is not held to the envelope's [design, round 2: the march's clouds cover less
+/// of the ground than the envelope shades, so even black columns could not reach its mean
+/// (logged: 0.820 against 0.758 with every carved column at the floor); both means are reported].
 pub fn compose_carved(job: &CarveJob) -> CarvedMap {
     let start = std::time::Instant::now();
     let side = CARVE_SIDE;
@@ -556,11 +534,11 @@ pub fn compose_carved(job: &CarveJob) -> CarvedMap {
     });
     let empty = |bytes: Vec<u8>| CarvedMap {
         bytes,
-        gain: 0.0,
+        depth: job.depth,
         mean_envelope: 0.0,
         mean_carved: 0.0,
-        held: false,
         steps: job.geom.steps,
+        workers: job.workers,
         millis: start.elapsed().as_secs_f32() * 1000.0,
         empty: true,
     };
@@ -590,18 +568,18 @@ pub fn compose_carved(job: &CarveJob) -> CarvedMap {
     if !cells.iter().any(|c| c[2] > 1e-9) {
         return empty(bytes);
     }
-    // The gain that keeps the envelope's mean over the region (every second texel each way).
-    let (mut target, mut samples) = (0.0f32, Vec::with_capacity(r * r / 4));
+    // The region's means, the envelope's and the carve's (every second texel each way).
+    let (mut mean_envelope, mut mean_carved, mut n) = (0.0f32, 0.0f32, 0usize);
     for y in (0..r).step_by(2) {
         for x in (0..r).step_by(2) {
             let c = cells[y * r + x];
-            target += c[0];
-            samples.push([c[1], c[2]]);
+            mean_envelope += c[0];
+            mean_carved += carved_t(env, c[1], c[2], job.depth);
+            n += 1;
         }
     }
-    target /= samples.len().max(1) as f32;
-    let (gain, held) = solve_gain(env, &samples, target);
-    let mean_carved = samples.iter().map(|s| carved_t(env, s[0], s[1], gain)).sum::<f32>() / samples.len().max(1) as f32;
+    mean_envelope /= n.max(1) as f32;
+    mean_carved /= n.max(1) as f32;
     // The region into the map, blended into the envelope at its edge.
     for y in 0..r {
         for x in 0..r {
@@ -609,7 +587,7 @@ pub fn compose_carved(job: &CarveJob) -> CarvedMap {
             let (ox, oy) = (x as f32 - half as f32 + 0.5, y as f32 - half as f32 + 0.5);
             let edge = half as f32 - ox.abs().max(oy.abs());
             let w = smoothstep(0.0, BAND, edge);
-            let t = mix(c[0], carved_t(env, c[1], c[2], gain), w);
+            let t = mix(c[0], carved_t(env, c[1], c[2], job.depth), w);
             let tx = (job.centre[0] + x as i64 - half).rem_euclid(side as i64) as usize;
             let ty = (job.centre[1] + y as i64 - half).rem_euclid(side as i64) as usize;
             bytes[ty * side + tx] = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -617,11 +595,11 @@ pub fn compose_carved(job: &CarveJob) -> CarvedMap {
     }
     CarvedMap {
         bytes,
-        gain,
-        mean_envelope: target,
+        depth: job.depth,
+        mean_envelope,
         mean_carved,
-        held,
         steps: job.geom.steps,
+        workers: job.workers,
         millis: start.elapsed().as_secs_f32() * 1000.0,
         empty: false,
     }
@@ -723,6 +701,28 @@ pub fn archetype_strength(shipped: f32) -> f32 {
     aid.unwrap_or(shipped)
 }
 
+/// The aid's depth scale (`NVF_PLAY_DEBUG_CLOUD_GROUND_DEPTH`, held to 0.25..4): `None` unset or
+/// not a finite number.
+pub fn parse_ground_depth(text: Option<&str>) -> Option<f32> {
+    text.and_then(|t| t.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(DEPTH_MIN, DEPTH_MAX))
+}
+
+/// The scale on the carved columns' optical depth: 1, the march's own column transmittance
+/// [design, round 2: the ground sees what the drawn cloud lets through; a scale chosen to match the
+/// envelope's mean ran to its cap and still did not reach it], or the aid's in a dev-aids build
+/// (thicker or thinner patches for a ladder; logged once).
+pub fn depth_scale() -> f32 {
+    static AID: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let aid = *AID.get_or_init(|| {
+        let v = parse_ground_depth(crate::dev_aids::var("NVF_PLAY_DEBUG_CLOUD_GROUND_DEPTH").as_deref());
+        if let Some(v) = v {
+            info!("cloud shadows: the carved ground map's depth scale {v:.2} (NVF_PLAY_DEBUG_CLOUD_GROUND_DEPTH; 1 the march's own)");
+        }
+        v
+    });
+    aid.unwrap_or(1.0)
+}
+
 /// Composition times of one kind of ground map: how many, their sum and the worst (ms).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ComposeTimes {
@@ -754,26 +754,30 @@ pub struct GroundComposeStats {
     pub carved: ComposeTimes,
 }
 
-/// The exit summary line, or `None` when no map was composed.
-pub fn summary_line(s: &GroundComposeStats) -> Option<String> {
+/// The exit summary line after `run_secs` of real time, or `None` when no map was composed. The
+/// carved maps' rate is per minute of the run's real time (its loading included).
+pub fn summary_line(s: &GroundComposeStats, run_secs: f64) -> Option<String> {
     if s.envelope.count == 0 && s.carved.count == 0 {
         return None;
     }
+    let per_minute = if run_secs > 0.0 { f64::from(s.carved.count) * 60.0 / run_secs } else { 0.0 };
     Some(format!(
-        "cloud shadows: ground map summary: envelope {} composed, mean {:.1} ms, worst {:.1} ms; carved {} composed, mean {:.1} ms, worst {:.1} ms",
+        "cloud shadows: ground map summary: envelope {} composed, mean {:.1} ms, worst {:.1} ms; carved {} composed ({:.1} a minute over {:.0} s), mean {:.1} ms, worst {:.1} ms",
         s.envelope.count,
         s.envelope.mean_ms(),
         s.envelope.worst_ms,
         s.carved.count,
+        per_minute,
+        run_secs,
         s.carved.mean_ms(),
         s.carved.worst_ms
     ))
 }
 
 /// At exit: one line with the compositions' count, mean and worst time of each kind.
-pub fn report_ground_compose(mut exit: MessageReader<AppExit>, stats: Res<GroundComposeStats>) {
+pub fn report_ground_compose(mut exit: MessageReader<AppExit>, stats: Res<GroundComposeStats>, real: Res<Time<Real>>) {
     if exit.read().next().is_some() {
-        if let Some(line) = summary_line(&stats) {
+        if let Some(line) = summary_line(&stats, real.elapsed_secs_f64()) {
             info!("{line}");
         }
     }
@@ -904,22 +908,23 @@ mod tests {
         assert!(include_str!("cloud_shadow_field.wesl").contains("let ly = max(ldir.y, 0.10);"), "LY_MIN is the shadow field's");
     }
 
-    /// The gain keeps the mean: a field of columns whose mean transmittance is reached in the
-    /// gain's range comes out at it; one with nothing to darken (or too much) is held at an end.
+    /// A texel's transmittance: the carved column's own `exp(-depth tau_c)` with no deck and no
+    /// lift, floored at the envelope's `exp(-tau 1.25)`; the deck's part adds as the envelope's.
     #[test]
-    fn the_gain_keeps_the_envelopes_mean() {
+    fn a_texel_takes_the_columns_own_transmittance() {
         let env = GroundEnvelope { bytes: Vec::new(), deck_opt: Vec::new(), tau: 3.55, inv_ref: 1.0 };
-        let samples: Vec<[f32; 2]> = (0..400).map(|i| [0.0, if i % 4 == 0 { 10.0 + i as f32 * 0.05 } else { 0.0 }]).collect();
-        let (g, held) = solve_gain(&env, &samples, 0.83);
-        let mean = samples.iter().map(|s| carved_t(&env, s[0], s[1], g)).sum::<f32>() / samples.len() as f32;
-        assert!(!held && (mean - 0.83).abs() < 1e-3, "{g} {mean}");
-        // A quarter of the columns cannot take a mean under 0.75 plus their clamp's floor.
-        let floor = 0.75 + 0.25 * (-3.55f32 * 1.25).exp();
-        assert_eq!(solve_gain(&env, &samples, floor - 0.01), (GAIN_MAX, true));
-        assert_eq!(solve_gain(&env, &samples, 1.0), (0.0, true));
-        // The deck's own part counts: a deck already as dark as the target leaves the gain at 0.
-        let decked: Vec<[f32; 2]> = samples.iter().map(|s| [0.5, s[1]]).collect();
-        assert_eq!(solve_gain(&env, &decked, (-3.55f32 * 0.5).exp() + 1e-4), (0.0, true));
+        assert!((carved_t(&env, 0.0, 1.0, 1.0) - (-1.0f32).exp()).abs() < 1e-6);
+        assert!((carved_t(&env, 0.0, 0.5, 2.0) - (-1.0f32).exp()).abs() < 1e-6, "the depth scale");
+        assert_eq!(carved_t(&env, 0.0, 0.0, 1.0), 1.0);
+        let floor = (-3.55f32 * 1.25).exp();
+        assert!((carved_t(&env, 0.0, 50.0, 1.0) - floor).abs() < 1e-6, "a core at the envelope's floor");
+        assert!((carved_t(&env, 0.4, 1.0, 1.0) - (-3.55f32 * 0.4 - 1.0).exp()).abs() < 1e-5, "the deck's part");
+        let lifted = GroundEnvelope { inv_ref: 1.5, ..env.clone() };
+        assert!((carved_t(&lifted, 0.0, 1.0, 1.0) - 1.5 * (-1.0f32).exp()).abs() < 1e-5);
+        assert_eq!(parse_ground_depth(Some("2")), Some(2.0));
+        assert_eq!(parse_ground_depth(Some("10")), Some(DEPTH_MAX));
+        assert_eq!(parse_ground_depth(Some("0")), Some(DEPTH_MIN));
+        assert_eq!(parse_ground_depth(Some("x")), None);
     }
 
     /// The region: recentred only off by more than RECENTRE texels (wrapping round the map).
@@ -968,17 +973,17 @@ mod tests {
         assert_eq!(parse_ground_strength(Some("nan")), None);
         assert_eq!(parse_ground_strength(None), None);
         let mut s = GroundComposeStats::default();
-        assert_eq!(summary_line(&s), None);
+        assert_eq!(summary_line(&s, 60.0), None);
         assert!(s.carved.add(120.0) && !s.carved.add(80.0));
         assert_eq!((s.carved.count, s.carved.mean_ms(), s.carved.worst_ms), (2, 100.0, 120.0));
-        assert!(summary_line(&s).is_some_and(|l| l.contains("carved 2 composed, mean 100.0 ms, worst 120.0 ms")));
+        assert!(summary_line(&s, 60.0).is_some_and(|l| l.contains("carved 2 composed (2.0 a minute over 60 s), mean 100.0 ms, worst 120.0 ms")));
     }
 
-    /// The baked maps and noise at a fair amount of 0.25 with the shipped look: the region's mean
-    /// transmittance is the envelope's (within 0.01), its pattern harder (a larger spread of values
-    /// over the same texels), and outside the region the map is the envelope's.
+    /// The baked maps and noise at a fair amount of 0.25 with the shipped look: the region's pattern
+    /// is harder than the envelope's (a larger spread of values over the same texels), both means
+    /// are reported, and outside the region the map is the envelope's.
     #[test]
-    fn the_carved_map_keeps_the_envelopes_mean_with_harder_patches() {
+    fn the_carved_map_has_harder_patches_and_the_envelope_beyond() {
         use crate::cloud_archetypes as ca;
         let baked = ca::bake_all();
         let maps = CloudArchetypeCpuMaps::from_baked(&baked).with_carve(CarveInputs::new(&baked, crate::cloud_noise::production_volumes().shape.clone()));
@@ -1029,11 +1034,13 @@ mod tests {
             geom: ColumnGeom { cam_xz: cam, plane_y: 24_000.0, light, steps: steps_for(u.domain.y, light.y) },
             region,
             workers: 2,
+            depth: 1.0,
         };
         let map = compose_carved(&job);
         assert!(!map.empty, "fair cumulus at 0.25: something to carve");
-        let terms = format!("gain {} held {} means {} against {}", map.gain, map.held, map.mean_carved, map.mean_envelope);
-        assert!(map.held || (map.mean_carved - map.mean_envelope).abs() < 0.01, "{terms}");
+        // The means are reported, not held to each other; both are transmittances.
+        assert!((0.0..=1.0).contains(&map.mean_carved) && (0.0..=1.0).contains(&map.mean_envelope), "{} {}", map.mean_carved, map.mean_envelope);
+        assert_eq!((map.depth, map.workers), (1.0, 2));
         // The region's texels (inside the band) against the envelope's at the same places.
         let side = CARVE_SIDE as i64;
         let inner = (region as i64) / 2 - BAND as i64;

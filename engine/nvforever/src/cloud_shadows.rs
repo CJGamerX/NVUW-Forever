@@ -1119,8 +1119,14 @@ pub(crate) fn override_archetype_cloud_shadows(
     let snapped = atmo.as_deref().is_some_and(|s| s.initialized && s.snapped());
     if snapped {
         cache.job = None;
-        // The carved map is for the clouds gone by too: the envelope until a new one lands.
-        cache.carved.forget();
+        // The carved map is for the clouds gone by too: the envelope until a new one lands. Not
+        // under a frozen scroll clock (`NVF_PLAY_DEBUG_CLOUD_PHASE`), where the atmosphere snaps on
+        // every frame (`CloudAtmosphereState::step`) and the clouds stand still: forgotten each
+        // frame, no carved map ever landed (round 2). A change of the envelope is followed there by
+        // its generation (`CarveSchedule::due`).
+        if frozen_phase().is_none() {
+            cache.carved.forget();
+        }
     }
     match cache.schedule.next(key, real.elapsed_secs_f64(), snapped) {
         GroundCompose::Wait => {}
@@ -1240,11 +1246,11 @@ fn carve_ground(
             if let Some(s) = stats.as_deref_mut() {
                 if s.carved.add(map.millis) {
                     info!(
-                        "cloud shadows: first carved ground map composed in {:.1} ms ({side}x{side}, region {region}x{region}, {} samples a column, gain {:.4}{}, mean transmittance {:.3} against the envelope's {:.3})",
+                        "cloud shadows: first carved ground map composed in {:.1} ms on {} workers ({side}x{side}, region {region}x{region}, {} samples a column, depth scale {:.2}, mean transmittance {:.3} against the envelope's {:.3})",
                         map.millis,
+                        map.workers,
                         map.steps,
-                        map.gain,
-                        if map.held { " held" } else { "" },
+                        map.depth,
                         map.mean_carved,
                         map.mean_envelope,
                         side = carve::CARVE_SIDE,
@@ -1272,6 +1278,7 @@ fn carve_ground(
             geom: carve::ColumnGeom { cam_xz, plane_y: plane_height, light, steps: carve::steps_for(u.domain.y, light.y) },
             region: carve::REGION,
             workers: carve::carve_workers(),
+            depth: carve::depth_scale(),
         };
         cache.carved.schedule.started(cache.env_gen, now, centre);
         cache.carved.job = Some(AsyncComputeTaskPool::get().spawn(async move { carve::compose_carved(&job) }));
