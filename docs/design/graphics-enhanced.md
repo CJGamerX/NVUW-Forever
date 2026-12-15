@@ -5430,7 +5430,7 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     Near the camera the fair and broken clouds' shadows are carved with the march's own 3D shape
     noise on a finer map (1024 a side, a 140,000-unit region around the camera, the envelope beyond
     it, the same mapping for every reader), and the archetype ground map ships at strength 0.8 where
-    the flat layers keep 0.6 [design, decided by the fork's owner on 15 Dec 2026 from stills at 0.6, 0.8
+    the flat layers keep 0.6 [design: chosen by the contributor on 15 Dec 2026 from stills at 0.6, 0.8
     and 1.0]: [cloud-ground-carve.md](cloud-ground-carve.md).
     Every consumer follows the march that draws, one decision (`CloudMarch`):
 

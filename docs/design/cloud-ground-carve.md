@@ -114,7 +114,7 @@ mean; one that ran to the cap made every wisp black. So the ground takes the phy
   The first carved map: `mean transmittance 0.903 against the envelope's 0.769`; in the stills at
   strength 0.6 the ground's median brightness rose from 94 to 103 of 255 at noon and from 100 to
   106 at 16:00, and the envelope's one broad shaded region became separate patches with lit ground
-  between. [design, decided by the fork's owner on 15 Dec 2026 from stills at 0.6, 0.8 and 1.0]
+  between. [design: chosen by the contributor on 15 Dec 2026 from stills at 0.6, 0.8 and 1.0]
   The brighter land under fair skies is accepted as accurate (the ground sees what the drawn clouds
   let through): a known and intended change, not a regression.
 - The aid `NVF_PLAY_DEBUG_CLOUD_GROUND_DEPTH` (0.25 to 4, dev-aids builds) scales `tau_c` for a
@@ -122,7 +122,7 @@ mean; one that ran to the cap made every wisp black. So the ground takes the phy
 
 ### Strength
 
-[design, decided by the fork's owner on 15 Dec 2026 from stills at 0.6, 0.8 and 1.0] The archetype
+[design: chosen by the contributor on 15 Dec 2026 from stills at 0.6, 0.8 and 1.0] The archetype
 ground map ships at strength **0.8** (his eye preferred 1.0; 0.8 chosen to be safe):
 cloud_ground_carve.rs `ARCHETYPE_STRENGTH`, read through `archetype_strength()` by
 cloud_shadows.rs `override_archetype_cloud_shadows`, which no longer takes the producer's
