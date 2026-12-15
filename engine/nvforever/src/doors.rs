@@ -22,10 +22,9 @@ use nvf_play::sim::SimState;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// How far into its "Open" sequence an ajar load door stands at progress 1: a bit over a
-/// third of the way through opening [design, #8227; the owner, 2026-12-15: the crack was
-/// hard to see].
-pub const AJAR_FRACTION: f32 = 0.35;
+/// How far into its "Open" sequence an ajar load door stands at progress 1: a crack, 15%
+/// [design, #8227; the owner, 2026-12-15: 25% was hard to see and 35% opened far too far].
+pub const AJAR_FRACTION: f32 = 0.15;
 
 /// Whether load doors are drawn with their node hierarchy for the ajar pose: seamless
 /// doors on and the `FadeAjar` transition [design, #8227]. Read where references spawn

@@ -213,7 +213,7 @@ player picks another [design, #8227]:
   then as Fade. [design, #8227]
 
 The ajar pose is cosmetic only [design, #8227]: the render poses the door at that
-fraction of its own "Open" sequence time (`AJAR_FRACTION` 0.35 at full progress; at
+fraction of its own "Open" sequence time (`AJAR_FRACTION` 0.15 at full progress; at
 progress p, at p × `AJAR_FRACTION` × the sequence's end time, in nvforever `doors.rs`).
 It never touches the door's open state, its collision bodies, the simulation,
 `nvf_play::doors::Doors`, its locks or its sounds, and the door is closed again from
@@ -294,7 +294,7 @@ and showed a rock face]
 | `FADE_OUT` / `FADE_IN` | 0.18 s / 0.25 s | seamless::fade |
 | `AJAR_SECS` | 0.45 s | seamless::fade |
 | `AJAR_FADE_FROM` / `AJAR_FADE_SECS` | 0.35 s / 0.30 s | seamless::fade |
-| `AJAR_FRACTION` | 0.35 | nvforever doors.rs |
+| `AJAR_FRACTION` | 0.15 | nvforever doors.rs |
 | `WATCH_SECS` | 15 s | seamless::fade |
 | `COUNT_LAG` | 3 render frames | seamless::fade |
 | `LATE_BLACK_FROM` | 8 pipelines | seamless::fade |
