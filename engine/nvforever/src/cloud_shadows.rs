@@ -1217,16 +1217,16 @@ pub(crate) fn override_archetype_cloud_shadows(
     let raise = height.as_deref().map_or(0.0, crate::cloud_height::CloudHeight::raise);
     let plane_height = archetype_shadow_plane(base_plane, total_lift, raise);
     let uniform = main_arch.as_deref().and_then(|m| m.drawn_uniform());
-    let cam_xz = cam.single().ok().map(|t| Vec2::new(t.translation().x, t.translation().z));
+    let cam_pos = cam.single().ok().map(|t| t.translation());
     // Gated on the drawn uniform's weights, the ones `cell_sigma` reads, so the carve is on exactly
     // while the march it mirrors has cells to draw (the atmosphere's are a frame ahead of them).
     let carve_on = crate::cloud_ground_carve::ground_mode() == crate::cloud_ground_carve::GroundMode::Carved
         && uniform.is_some_and(|u| u.weights.x + u.weights.y > crate::cloud_ground_carve::CELLS_CUT)
         && !cache.carved.failed
         && archetypes.carve.is_some()
-        && cam_xz.is_some()
+        && cam_pos.is_some()
         && cache.envelope.is_some();
-    let carved_handle = if carve_on { Some(carve_ground(&mut cache, &archetypes, uniform, cam_xz, plane_height, real.elapsed_secs_f64(), &mut images, stats.as_deref_mut())) } else {
+    let carved_handle = if carve_on { Some(carve_ground(&mut cache, &archetypes, uniform, cam_pos, plane_height, real.elapsed_secs_f64(), &mut images, stats.as_deref_mut())) } else {
         cache.carved.forget();
         None
     };
@@ -1289,7 +1289,7 @@ fn carve_ground(
     cache: &mut ArchetypeShadowCache,
     archetypes: &crate::cloud_archetypes::CloudArchetypeCpuMaps,
     uniform: Option<crate::cloud_archetypes::CloudArchetypeUniform>,
-    cam_xz: Option<Vec2>,
+    cam: Option<Vec3>,
     plane_height: f32,
     now: f64,
     images: &mut Assets<Image>,
@@ -1342,9 +1342,8 @@ fn carve_ground(
             }
         }
     }
-    let (Some(u), Some(cam_xz), Some(envelope)) = (uniform, cam_xz, cache.envelope.clone()) else { return handle };
-    let (cam_uv, at) = carve::camera_texel(cam_xz, &u);
-    let (centre, moved) = carve::region_centre(at, cache.carved.schedule.centre);
+    let (Some(u), Some(cam), Some(envelope)) = (uniform, cam, cache.envelope.clone()) else { return handle };
+    let cam_xz = Vec2::new(cam.x, cam.z);
     let light = Vec3::new(u.light_dir.x, u.light_dir.y, u.light_dir.z).normalize_or(Vec3::Y);
     // Under the receivers' fade the ground shows no cloud shadow: nothing is composed, and the
     // carved map is forgotten (it holds the envelope of a sun gone down: at dawn the envelope, then
@@ -1353,6 +1352,12 @@ fn carve_ground(
         cache.carved.forget();
         return handle;
     }
+    // The region about the point of the plane the ground around the camera reads, not the camera's
+    // own x, z (`region_anchor`): under a low sun or a raised plane that lies far toward the sun.
+    // The light and the plane are in the job's inputs, so the anchor moving with them recomposes.
+    let anchor = carve::region_anchor(cam, light, plane_height);
+    let (cam_uv, at) = carve::camera_texel(anchor, &u);
+    let (centre, moved) = carve::region_centre(at, cache.carved.schedule.centre);
     let geom = carve::ColumnGeom { cam_xz, plane_y: plane_height, light, steps: carve::steps_for(u.domain.y, light.y) };
     let unchanged = cache.carved.last_inputs == Some((u, geom));
     if cache.carved.schedule.due(cache.env_gen, now, moved, unchanged) {
@@ -1360,6 +1365,7 @@ fn carve_ground(
             envelope,
             maps: archetypes.clone(),
             uniform: u,
+            anchor,
             cam_uv,
             centre,
             geom,

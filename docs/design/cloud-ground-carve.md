@@ -171,7 +171,7 @@ they are given. The cloud IBL and the shadow field read the archetype maps, not 
 
 - 1024 x 1024 R8 over the maps' repeat: 273 units a texel, half the envelope's 547 [design: the
   smallest lobe, 2,048 units, is 7.5 texels; 2048 texels a side would be 4 MiB an upload].
-- A camera-centred region of 512 x 512 texels (140,000 units) is carved; the rest of the image is
+- A region of 512 x 512 texels (140,000 units) about the anchor (below) is carved; the rest of the image is
   the envelope (the 512 map, bilinearly to 1024), so far land keeps exactly today's shadows; a band
   of 32 texels (8,750 units) at the region's edge blends from carved to envelope. The two means
   are not the same (the mean is reported, not held: "The land's brightness" above): in fair
@@ -180,9 +180,21 @@ they are given. The cloud IBL and the shadow field read the archetype maps, not 
   `K` about 0.92 against 0.82 at strength 0.8), over 8,750 units at least 43,750 units from the
   camera [estimate from the logged means; not seen in stills, hypothesis that aerial perspective
   hides it there].
-- Recentred, in whole texels of the map's own lattice, when the camera's map position is more than
+- **The anchor** (`region_anchor`): the point of the plane the ground around the camera reads, the
+  camera's position projected along the light to the published plane, `cam.xz + L.xz (plane -
+  cam.y) / L.y` (the receivers' own expression, sun_visibility.wesl `nvf_cloud_weather`), the
+  light's sine held at 0.10 as the column holds it (`LY_MIN`, `column_dir`), the camera's own x, z
+  when it is at or above the plane. The map's texels are points of the plane (a receiver at `P`
+  reads `P.xz + L.xz (plane - P.y) / L.y`), not of the ground, so the ground at the camera reads the
+  map `(plane - ground) cot(e)` toward the sun from the camera's x, z: 23,500 units over the ground
+  (fair weather) is 87,700 units at 15 degrees, beyond the region's full-weight half-width, and a
+  raised plane multiplies it (Highest by 3.6). [observed in the code, 15 Dec 2026, from a review;
+  not seen in a still] Until then the region was centred on the camera's own x, z.
+- Recentred, in whole texels of the map's own lattice, when the anchor's map position is more than
   64 texels (17,500 units) from the region's centre: the carve is fully there at least 160 texels
-  (43,750 units) from the camera in every direction, about 61,000 typically. The texels sit on the
+  (43,750 units) from the anchor in every direction, about 61,000 typically; around the camera
+  that holds for what the ground near it reads (a receiver `dy` under the camera reads `dy cot(e)`
+  from the anchor, toward the sun). The texels sit on the
   clouds' own lattice (map coordinates), so moving the region resamples nothing: nothing swims.
 - Glued under the clouds between compositions by the drift alone (`uv_offset`, as before): the
   2D maps move by exactly it; the noise moves with `wind`, which differs from the maps' drift only
@@ -318,6 +330,8 @@ for the 1M-texel upsample.
   1e6: shaded where the ray meets the dropped layer, not where the first cut put it),
   `the_carve_follows_the_cloud_height_row` (the raised plane, below: "Cloud height (#8151) merged
   in"),
+  `the_region_follows_where_the_ground_reads_the_map` and
+  `the_ground_under_the_camera_reads_the_full_carve` (the region's anchor, below),
   cloud_shadows.rs `the_carved_map_is_held_on_a_snaps_frame_in_source_order`,
   `a_failed_carve_taken_by_a_forget_still_ends_the_carve`,
   `the_aids_parse` (cloud_archetypes.rs: `a_frozen_clock_snaps_every_frame_but_only_a_change_counts`),
@@ -452,10 +466,33 @@ that stays right. Known limits [hypothesis, read from the code, not looked at]: 
 in `Update` is the frame before's, so a composition started during the ease traces from this frame's
 plane through the frame before's slab, one frame's step of the ease apart (at most about 1,000 units
 from Default to Highest at 60 fps, the shadow about 750 units off at a sun of 53 degrees, until the
-next composition; the weather's lift has the same one-frame gap, smaller); and the region is centred
-on the camera's own point of the map, not on where the ground around the camera projects onto the
-plane (`(plane - y) x cot` toward the sun), so with the plane raised that point leaves the part
-of the region that is fully carved (at least 43,750 units from the camera, "The map") at a higher
-sun than before: in fair weather (its 3,500-unit lift) under a sun of about 28 degrees at Default,
-about 62 at Highest; the ground near the camera then reads the band and the envelope. The region is
-not moved for it here.
+next composition; the weather's lift has the same one-frame gap, smaller); and the region follows the
+point of the raised plane the ground around the camera reads ("The region's anchor", below).
+
+## The region's anchor
+
+A review read from the code (15 Dec 2026) that the region was centred on the camera's own x, z
+while the receivers read the map where their ray toward the sun crosses the plane; the code agrees
+(the map's mapping is of the plane, `ColumnGeom`'s `q` is a point of the plane, and the region's
+centre was `camera_texel(cam_xz)`). With the anchor ("The map") the ground under the camera reads a
+texel the carve covers at full weight with 64 texels to spare at 15, 30 and 60 degrees of sun, at
+Default and at Highest (`the_ground_under_the_camera_reads_the_full_carve`; before, it left the
+full-weight region under a sun of about 28 degrees at Default and about 62 at Highest).
+`the_region_follows_where_the_ground_reads_the_map` pins the anchor (a low sun, a raised plane, the
+held sine, a camera over the plane). The columns are traced from the texels' own points about the
+anchor (`CarveJob.anchor`; the repeat of the map nearest it, so an offset past the map's 280,000
+units wraps as the receivers' lookup does); the bend stays about the camera, as the march's.
+
+[estimate] The anchor moves with the sun: `(plane - cam.y) de / sin^2(e)` with `de` at most 2 pi a
+game day (0.0022 radians a real second at timescale 30). Over fair weather's 23,350 units at
+Default: about 70 units a second at 60 degrees, 200 at 30, 760 at 15 and 5,100 at the held sine (5.7
+degrees, under which it stops); at Highest (83,350) 240, 730, 2,700 and 18,000. A recentre (the
+anchor 17,500 units off the centre) then comes every 4 minutes to 23 s at Default between 60 and 15
+degrees, every 70 to 6.5 s at Highest, and down to about once a second at Highest near the held
+sine; the camera's own height moves it too (`cot(e)` units a unit). Each is followed at the usual
+`CARVE_FOLLOW_SECS` (1 s) after the last start, so the compositions stay at most one a second, as
+for a camera that moves; between the recentre and the new map landing the anchor goes on at most
+about 18,000 units more, inside the 61,000-unit full-weight half-width. The light and the plane are
+already in the job's inputs ("unchanged"), so the anchor needs no key of its own: a camera that only
+rises moves the region only by a recentre, and the texels' points do not depend on the anchor
+otherwise. Under the receivers' fade (a sine of 0.02) nothing is composed, as before.

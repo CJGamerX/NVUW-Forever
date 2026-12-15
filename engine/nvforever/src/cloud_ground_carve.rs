@@ -31,9 +31,10 @@ pub const REGION: i32 = 512;
 /// The band at the region's edge over which the carve blends into the envelope, texels (8,750
 /// units) [design].
 pub const BAND: f32 = 32.0;
-/// How far the camera's map position may stray from the region's centre before the next
-/// composition recentres it, texels (17,500 units) [design: the carve then reaches at least
-/// `REGION / 2 - BAND - RECENTRE` = 160 texels, 43,750 units, from the camera].
+/// How far the region's anchor ([`region_anchor`], the point of the plane the ground around the
+/// camera reads) may stray from the region's centre before the next composition recentres it,
+/// texels (17,500 units) [design: the carve then reaches at least `REGION / 2 - BAND - RECENTRE` =
+/// 160 texels, 43,750 units, from the anchor].
 pub const RECENTRE: i32 = 64;
 /// Seconds between two carved compositions while nothing else changes [design: the march's carve
 /// moves in the clouds' own frame by the boil, the bulge field sliding through the clouds (about
@@ -503,6 +504,21 @@ pub fn camera_texel(cam_xz: Vec2, u: &CloudArchetypeUniform) -> ([f64; 2], [i64;
     (uv, uv.map(|c| ((c * s).floor() as i64).rem_euclid(CARVE_SIDE as i64)))
 }
 
+/// The point of the receivers' plane (Bevy x, z) the ground around the camera reads: a receiver at
+/// `P` reads the map at `P.xz + L.xz (plane_y - P.y) / L.y` (sun_visibility.wesl
+/// `nvf_cloud_weather`), here for `P` the camera `cam` (Bevy x, y, z), the light `light` (unit,
+/// toward it) taken as the column takes it ([`column_dir`]: its elevation's sine held at
+/// [`LY_MIN`], so the point stays within about ten heights of the camera, where the receivers'
+/// fade has the shadow mostly gone), and `plane_y` the published (raised) plane. A camera at or
+/// above the plane reads its own x, z. The carved region is centred here, not on the camera's own
+/// x, z: under a low sun or a raised plane the ground at the camera reads the map that far toward
+/// the sun.
+pub fn region_anchor(cam: Vec3, light: Vec3, plane_y: f32) -> Vec2 {
+    let dir = column_dir(light);
+    let h = (plane_y - cam.y).max(0.0);
+    Vec2::new(cam.x, cam.z) + Vec2::new(dir.x, dir.z) * (h / dir.y)
+}
+
 /// The region's centre for a camera in texel `at` (wrapped) when the last one was `last`: kept
 /// while the camera is within [`RECENTRE`] texels of it on both axes, else the camera's texel; and
 /// whether it moved.
@@ -518,7 +534,9 @@ pub struct CarveJob {
     pub envelope: std::sync::Arc<GroundEnvelope>,
     pub maps: CloudArchetypeCpuMaps,
     pub uniform: CloudArchetypeUniform,
-    /// The camera's map coordinates (unwrapped, [`camera_texel`]) and the region's centre texel.
+    /// The region's anchor ([`region_anchor`], world x, z), its map coordinates (unwrapped,
+    /// [`camera_texel`] of it) and the region's centre texel.
+    pub anchor: Vec2,
     pub cam_uv: [f64; 2],
     pub centre: [i64; 2],
     pub geom: ColumnGeom,
@@ -614,13 +632,13 @@ pub fn compose_carved(job: &CarveJob) -> CarvedMap {
             let ox = col as i64 - half;
             let tx = job.centre[0] + ox;
             let ty = job.centre[1] + oy;
-            // The texel's map coordinates and, from the camera's, its place on the receivers' plane
-            // (the camera's own repeat of the map: the region is under half the map).
+            // The texel's map coordinates and, from the anchor's, its place on the receivers' plane
+            // (the anchor's own repeat of the map: the region is under half the map).
             let uv = Vec2::new(((tx.rem_euclid(side as i64)) as f32 + 0.5) * inv_side, ((ty.rem_euclid(side as i64)) as f32 + 0.5) * inv_side);
             let du = (tx as f64 + 0.5) / side as f64 - job.cam_uv[0];
             let dv = (ty as f64 + 0.5) / side as f64 - job.cam_uv[1];
             let (du, dv) = (du - du.round(), dv - dv.round());
-            let q = job.geom.cam_xz + Vec2::new((du * span) as f32, (dv * span) as f32);
+            let q = job.anchor + Vec2::new((du * span) as f32, (dv * span) as f32);
             *out = [envelope_at(env, uv), deck_at(env, uv), carve.column(rg, &job.uniform, q, &job.geom)];
         }
     });
@@ -1063,7 +1081,7 @@ mod tests {
         let body = &src[src.find("pub(crate) fn override_archetype_cloud_shadows(").expect("the override")..];
         let body = &body[..body.find("\n}\n").expect("its end")];
         assert!(body.contains("let plane_height = archetype_shadow_plane(base_plane, total_lift, raise);"), "the raised plane");
-        assert!(body.contains("carve_ground(&mut cache, &archetypes, uniform, cam_xz, plane_height,"), "handed to the carve");
+        assert!(body.contains("carve_ground(&mut cache, &archetypes, uniform, cam_pos, plane_height,"), "handed to the carve");
         assert!(body.contains("        plane_height,\n"), "and published");
         assert!(!body.contains("base_plane + total_lift"), "no un-raised plane left");
     }
@@ -1215,6 +1233,63 @@ mod tests {
         let (uv, t) = camera_texel(Vec2::new(140_136.72, -69_863.28), &u);
         assert!((uv[0] - 512.5 / 1024.0).abs() < 1e-6 && (uv[1] + 255.5 / 1024.0).abs() < 1e-6, "{uv:?}");
         assert_eq!(t, [512, 768]);
+    }
+
+    /// The region follows the point of the plane the ground around the camera reads
+    /// ([`region_anchor`], the projection of sun_visibility.wesl `nvf_cloud_weather`), not the
+    /// camera's own x, z: at a sun of 30 degrees to +x a plane 20,000 units over the camera puts it
+    /// 20,000 x cot 30 = 34,641 units toward the sun, a plane raised to 80,000 four times that; under
+    /// [`LY_MIN`] the sine is held (about ten heights); a camera at or above the plane reads its own
+    /// x, z.
+    #[test]
+    fn the_region_follows_where_the_ground_reads_the_map() {
+        let sun = |deg: f32| Vec3::new(deg.to_radians().cos(), deg.to_radians().sin(), 0.0);
+        let cam = Vec3::new(1_000.0, 150.0, -2_000.0);
+        let a = region_anchor(cam, sun(30.0), 20_150.0);
+        assert!((a - Vec2::new(1_000.0 + 20_000.0 * 3f32.sqrt(), -2_000.0)).length() < 1.0, "{a}");
+        let raised = region_anchor(cam, sun(30.0), 80_150.0);
+        assert!((raised - Vec2::new(1_000.0 + 80_000.0 * 3f32.sqrt(), -2_000.0)).length() < 4.0, "{raised}");
+        let low = region_anchor(cam, Vec3::new((1.0f32 - 0.05 * 0.05).sqrt(), 0.05, 0.0), 20_150.0);
+        let held = 20_000.0 * (1.0 - LY_MIN * LY_MIN).sqrt() / LY_MIN;
+        assert!((low.x - 1_000.0 - held).abs() < 2.0 && (low.y + 2_000.0).abs() < 1e-3, "{low}");
+        assert_eq!(region_anchor(Vec3::new(5.0, 30_000.0, 7.0), sun(30.0), 20_000.0), Vec2::new(5.0, 7.0));
+    }
+
+    /// The receiver on the ground under the camera reads a texel the carve covers at full weight,
+    /// with [`RECENTRE`] texels to spare (so also with the region's centre as far from the anchor as
+    /// the hysteresis lets it be), at a sun of 15, 30 and 60 degrees on two bearings, at Default and
+    /// at Highest (fair weather's lift; at Highest and 15 degrees the point lies over a repeat of the
+    /// map away, wrapped). The camera's own x, z, the centre before, leaves the full-weight region at
+    /// 15 degrees even at Default.
+    #[test]
+    fn the_ground_under_the_camera_reads_the_full_carve() {
+        use crate::cloud_shadows::{archetype_shadow_plane, projected_uv, PLANE_ABOVE_GROUND};
+        let u = plain_uniform();
+        let full = i64::from(REGION / 2) - BAND as i64 - 1;
+        let inner = full - i64::from(RECENTRE);
+        let ground = -3_000.0f32;
+        let cam = Vec3::new(40_000.0, ground + 150.0, -90_000.0);
+        let receiver = Vec3::new(cam.x, ground, cam.z);
+        let apart = |a: [i64; 2], b: [i64; 2]| (0..2).map(|k| wrap_signed(a[k] - b[k], CARVE_SIDE as i64).abs()).max().unwrap_or(0);
+        for factor in [crate::cloud_height::CHOICES[0].1, crate::cloud_height::CHOICES[3].1] {
+            let raise = crate::cloud_height::raise_for(factor, PLANE_ABOVE_GROUND);
+            let plane = archetype_shadow_plane(ground + PLANE_ABOVE_GROUND, crate::cloud_archetypes::FAIR_ALTITUDE_LIFT, raise);
+            for deg in [15.0f32, 30.0, 60.0] {
+                for bearing in [0.0f32, 2.0] {
+                    let e = deg.to_radians();
+                    let light = Vec3::new(e.cos() * bearing.cos(), e.sin(), e.cos() * bearing.sin());
+                    let (_, centre) = camera_texel(region_anchor(cam, light, plane), &u);
+                    let hit = projected_uv(receiver, light, plane, Vec2::ONE, Vec2::ZERO).expect("under the plane");
+                    let (_, read) = camera_texel(hit, &u);
+                    let off = apart(read, centre);
+                    assert!(off <= inner, "x{factor} at {deg} degrees, bearing {bearing}: {off} texels from the centre");
+                    if factor == 1.0 && deg == 15.0 && bearing == 0.0 {
+                        let (_, own) = camera_texel(Vec2::new(cam.x, cam.z), &u);
+                        assert!(apart(read, own) > full, "the camera's own texel as the centre: {} texels", apart(read, own));
+                    }
+                }
+            }
+        }
     }
 
     /// The schedule: the first at once, one in flight at a time, every CARVE_SECS, a new envelope or
@@ -1392,6 +1467,7 @@ mod tests {
             envelope: envelope.clone(),
             maps: maps.clone(),
             uniform: u,
+            anchor: cam,
             cam_uv,
             centre: at,
             geom: ColumnGeom { cam_xz: cam, plane_y: 24_000.0, light, steps: steps_for(u.domain.y, light.y) },
