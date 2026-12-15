@@ -4160,6 +4160,8 @@ fn keys(
 /// transition time synced before this frame's chain, as main's order (the clock before
 /// `sync_weather_visuals`) gave it, so a script pass that sets or clears one times the fades from
 /// the next frame, as on main (test `a_transition_time_times_the_clock_from_the_next_frame_as_main`).
+/// That equivalence assumes the script pass runs wholly before or wholly after this chain, as on
+/// main, which leaves their order to the scheduler too.
 /// Nothing else in `script_weather` or `script_sky` reads an override, and the colours, fog,
 /// image-space adapters and transition time are read by `update_sky` and later, after the whole
 /// chain, as before.
@@ -4236,8 +4238,10 @@ pub(crate) fn sky_follows_game(
     // chain, as main's order (the clock, then `sync_weather_visuals`) gave it, so a script pass
     // that sets or clears one times the fades from the next frame, as on main; this frame's is kept
     // for the next (#5492).
+    // On the first frame none was synced before: main's clock took the sky's own then (none, the
+    // sync coming after it), so this frame's is not taken yet either.
     let now = sky.weather_visual_overrides.transition_seconds;
-    let step_transition = synced.replace(now).unwrap_or(now);
+    let step_transition = synced.replace(now).flatten();
     // A short fast travel under the player's Improved Weather tweak keeps the weather.
     if let Some(mut h) = hold.filter(|h| h.0) {
         h.0 = false;

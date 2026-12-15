@@ -2104,16 +2104,6 @@ impl SkyState {
         self.set_hour(h, false);
     }
 
-    /// The Volumetric clouds row was switched off in a stretched drawn fade ([`fade_cadence`]):
-    /// ease the drawn fade to the game's over [`LOOK_CATCH_UP_SECS`], `dt` real seconds at a time,
-    /// with no snap and no change counted at once [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
-    /// Possible without a jump while both fade from the same weather (the drawn fraction eases to
-    /// the game's) and while only the drawn one fades (to 1); a drawn fade already over is left
-    /// settled, never eased back towards the game's outgoing weather. When they fade from different weathers
-    /// (a third weather taken in a stretched fade, each by its own fraction) no single drawn fade
-    /// leads from one to the other without a jump: the drawn fade then goes on by itself at the
-    /// weather's own rate, and the two meet when both are over [design, #5492: the pull request
-    /// author's decision, 15 Dec 2026].
     /// End a catch-up under way ([`Look::catch_up`]) at once: the drawn fade takes the game's to the
     /// bit. Nothing when none is under way.
     fn end_catch_up(&mut self) {
@@ -2124,6 +2114,16 @@ impl SkyState {
         }
     }
 
+    /// The Volumetric clouds row is off and the drawn fade differs from the game's ([`fade_cadence`]):
+    /// ease the drawn fade to the game's over [`LOOK_CATCH_UP_SECS`], `dt` real seconds at a time,
+    /// with no snap and no change counted at once [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+    /// Possible without a jump while both fade from the same weather (the drawn fraction eases to
+    /// the game's) and while only the drawn one fades (to 1); a drawn fade already over is left
+    /// settled, never eased back towards the game's outgoing weather. When they fade from different weathers
+    /// (a third weather taken in a stretched fade, each by its own fraction) no single drawn fade
+    /// leads from one to the other without a jump: the drawn fade then goes on by itself at the
+    /// weather's own rate, and the two meet when both are over [design, #5492: the pull request
+    /// author's decision, 15 Dec 2026].
     pub(crate) fn catch_up_look(&mut self, dt: f32) {
         let Some(left) = self.look.catch_up else { return };
         let target = match (&self.look.prev, &self.prev) {
@@ -4156,10 +4156,17 @@ pub(crate) fn apply_cell_fog_scaled(
 /// dropped to the legacy light, costlier still]. The fade takes it when it starts
 /// ([`SkyState::fade_to`]) and keeps it: the march drawn and the cloud amount it is chosen by do
 /// not turn it, since the stretch's curve moves that amount (a fade from or to a weather of
-/// almost no cover had the marches and the rate take turns). The row switched off ends a stretch:
-/// a drawn fade under way then eases to the game's over [`LOOK_CATCH_UP_SECS`] of `Time`
-/// ([`SkyState::catch_up_look`]; at once without a clock), a settled one is left as it is, and
-/// the row back on within that second ends the ease where it stands [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+/// almost no cover had the marches and the rate take turns). The row switched off ends a stretch,
+/// and while it is off a drawn fade under way that differs from the game's (the row switched off
+/// in a stretched fade, also again after the row was on for a moment) eases to it over
+/// [`LOOK_CATCH_UP_SECS`] of `Time` ([`SkyState::catch_up_look`]; at once without a clock); a
+/// settled one is left as it is, and the row back on within that second ends the ease where it
+/// stands [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079]. With the row off from the start the two fades are the same to the bit. After the
+/// row is switched off in a fade the drawn one differs from the game's until both end in two
+/// cases: a drawn fade ended by ForceWeather (to the weather fading in) while the game's still
+/// runs, which is left settled; and fades from different outgoing weathers (a third weather taken
+/// in a stretched fade), which are not eased. A SetWeather within the ease instead makes the drawn
+/// fade take the game's at once (a jump), the same from there on.
 /// The game's fade, the one scripts read, has no stretch and no cadence of its own here: it takes
 /// the clock's half-minute steps. Run wherever the sky runs (main.rs: before a script's weather and the game's clock are
 /// read under `--play`, so a fade started in the frame the row turns takes this frame's row,
@@ -4180,11 +4187,21 @@ pub fn fade_cadence(
     if sky.stretch_ready != stretch_ready {
         sky.stretch_ready = stretch_ready;
     }
-    // The row switched off in a stretched drawn fade: the drawn fade eases to the game's over a
-    // second ([`SkyState::catch_up_look`]). Without a clock (a test's world) it is caught up at once.
+    // The row off, the drawn fade under way and apart from the game's (the row switched off in a
+    // stretched fade, also again after it was on for a moment): the drawn fade eases to the game's
+    // over a second ([`SkyState::catch_up_look`]). Only where that has no jump: both fading from the
+    // same weather, or the game's over; fades from different weathers are left to end by themselves
+    // [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079]. Without a clock (a test's world) it is caught up at once.
     if !row && sky.look.stretched {
         sky.look.stretched = false;
-        if sky.look.prev.is_some() {
+    }
+    if !row && sky.look.catch_up.is_none() {
+        let apart = match (&sky.look.prev, &sky.prev) {
+            (Some(l), Some(g)) => l.form_id == g.form_id && sky.look.fade.to_bits() != sky.fade.to_bits(),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if apart {
             sky.look.catch_up = Some(LOOK_CATCH_UP_SECS);
         }
     }
@@ -5954,6 +5971,27 @@ mod tests {
         row_frames(&mut app, true, 1, 0.25);
         let s = app.world().resource::<SkyState>();
         assert!(s.look.catch_up.is_none() && s.look.fade == before && s.look.fade < s.fade, "the row on: where it stands");
+    }
+
+    /// #5492: the row off, on and off again in a stretched fade, with `Time` running between the
+    /// switches and with it standing still (as in a pause menu): the second switch off eases the
+    /// drawn fade to the game's again, and a second later the two are the same to the bit.
+    #[test]
+    fn the_row_off_on_off_still_eases_the_drawn_fade() {
+        for between in [0.25f32, 0.0] {
+            let mut app = stretched_app(5);
+            row_frames(&mut app, false, 1, between);
+            row_frames(&mut app, true, 1, between);
+            {
+                let s = app.world().resource::<SkyState>();
+                assert!(s.look.catch_up.is_none() && !s.look.stretched && s.look.fade < s.fade, "{between}: the row on, behind the game's");
+            }
+            row_frames(&mut app, false, 1, between);
+            assert!(app.world().resource::<SkyState>().look.catch_up.is_some(), "{between}: off again, easing");
+            row_frames(&mut app, false, 4, 0.25);
+            let s = app.world().resource::<SkyState>();
+            assert!(s.look.catch_up.is_none() && s.look.prev == s.prev && s.look.fade.to_bits() == s.fade.to_bits(), "{between}: the game's, {} against {}", s.look.fade, s.fade);
+        }
     }
 
     /// #5492: whether the clock's step is a skip is the step's own length, not what smooth

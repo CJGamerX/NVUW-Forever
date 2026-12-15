@@ -5356,8 +5356,15 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
         light, GetActorLightAmount and GetLightAmountAtPoint read those lights, detection.rs), and the
         grass fires' wind (grass_fire_fx.rs, which steers the spread and so what burns and who is hurt)
         [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
-      - With the rows off the two fades are the same to the bit, and the game's is main's. With the rows
-        on the game's is the one with them off, frame for frame; against main that differs in one way:
+      - With the rows off from the start the two fades are the same to the bit, and the game's is
+        main's. After the row is switched off in a fade, the drawn fade differs from the game's until
+        both end in two cases: a drawn fade ended by ForceWeather (to the weather fading in) while the
+        game's still runs, left settled; and fades from different outgoing weathers (a third weather
+        taken in a stretched fade), not eased. A SetWeather within the second of the ease instead makes
+        the drawn fade take the game's at once (a jump), the same from there on. While the row is off, a
+        drawn fade under way and apart from the game's from the same weather (also after the row was
+        on for a moment and off again) eases to it (test `the_row_off_on_off_still_eases_the_drawn_fade`).
+        With the rows on the game's is the one with them off, frame for frame; against main that differs in one way:
         main moved the game's fade between the half-minute steps while the volume was drawn (the smooth
         cadence), here only the drawn one moves so (tests `the_look_stretches_the_game_does_not`,
         `a_graphics_setting_changes_nothing_scripts_or_code_mods_see`,
