@@ -383,6 +383,12 @@ branch at its head 7b67929397 (15 Dec 2026). What it asked of the carve, done:
   0.97), cloud_ground_carve.rs `the_ground_map_is_continuous_across_the_cell_cutoff` (just under
   0.95 the carve lands empty and the envelope shown agrees with the one at 0.95 within 0.02 at
   every texel of the region, 2D cells included).
+- **The envelope's threads**: #8203 composes its rows on up to 8 threads when a lab term is on
+  (one without). Composed off the main thread on the compute pool (cloud_shadows.rs, the
+  `Start` path) it now takes the carve's cap instead (`carve_workers`, half the machine's, one to
+  four), so the two jobs beside the game's own threads keep to it; on the main thread
+  (`ENVELOPE_WORKERS`, 8) as #8203 has it. The bytes do not depend on the count
+  (`the_ground_map_does_not_depend_on_its_worker_count`).
 - Not followed, as before #8203 too: the envelope takes not the march's deck scale between 0.95
   and 0.995 (`mix(w_deck, 1, smoothstep(0.95, 0.995, w_deck))`); its deck is the shaders'
   `arch_deck_gain` share (`ground_deck_weights`).

@@ -1303,7 +1303,7 @@ mod tests {
             lab19: e.uniform_height(),
             ..Default::default()
         };
-        let envelope = std::sync::Arc::new(maps.compose_ground_envelope(weights, amount, &ca::ground_lab(0.0)));
+        let envelope = std::sync::Arc::new(maps.compose_ground_envelope(weights, amount, &ca::ground_lab(0.0), ca::ENVELOPE_WORKERS));
         let light = Vec3::new(0.3, 0.9, 0.2).normalize();
         let cam = Vec2::new(10_000.0, -20_000.0);
         let (cam_uv, at) = camera_texel(cam, &u);
@@ -1410,7 +1410,7 @@ mod tests {
         let published = &q.plain;
         let at = [0.03, 0.02, 0.95, 0.0];
         assert!(at[0] + at[1] <= CELLS_CUT, "the carve is off at the cutoff");
-        let envelope = q.maps.compose_ground_envelope(at, 0.85, &crate::cloud_archetypes::ground_lab(0.0));
+        let envelope = q.maps.compose_ground_envelope(at, 0.85, &crate::cloud_archetypes::ground_lab(0.0), 2);
         let side = ARCHETYPE_SIZE as usize;
         let (mut worst, mut under_cells) = (0.0f32, 0usize);
         for (k, uv) in q.uvs.iter().enumerate() {

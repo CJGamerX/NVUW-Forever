@@ -1852,6 +1852,10 @@ fn deck_gain(w_deck: f32) -> f32 {
     w_deck * smoothstep(DECK_CUT, DECK_FULL, w_deck)
 }
 
+/// The most threads the ground map's rows are composed on when it is composed on the main thread
+/// ([`CloudArchetypeCpuMaps::compose_ground_envelope`]; with a lab term on).
+pub(crate) const ENVELOPE_WORKERS: usize = 8;
+
 /// The deck's share from which the fair and broken cells ease out, and the share at or over which
 /// there are none (the shaders' ARCH_CELLS_FULL and ARCH_CELLS_CUT).
 pub(crate) const CELLS_FULL: f32 = 0.88;
@@ -2809,13 +2813,16 @@ impl CloudArchetypeCpuMaps {
     /// clouds do. With them off ([`GroundLab::default`]) the map is the one without the lab.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn compose_shadow_map_lab(&self, weights: [f32; 4], mean_cover: f32, lab: &GroundLab) -> Vec<u8> {
-        self.compose_ground_envelope(weights, mean_cover, lab).bytes
+        self.compose_ground_envelope(weights, mean_cover, lab, ENVELOPE_WORKERS).bytes
     }
 
     /// [`Self::compose_shadow_map_lab`] with the parts the carved ground map takes from it
     /// ([`GroundEnvelope`]): the deck's optical depth per texel, `tau` and the overcast lift. The
-    /// bytes are the map's, unchanged.
-    pub fn compose_ground_envelope(&self, weights: [f32; 4], mean_cover: f32, lab: &GroundLab) -> GroundEnvelope {
+    /// bytes are the map's, unchanged. The rows are composed on up to `max_workers` threads (at
+    /// most the machine's, one without a lab term): [`ENVELOPE_WORKERS`] on the main thread, the
+    /// carve's own cap on the compute pool (cloud_shadows.rs), beside the game's threads. The bytes
+    /// do not depend on the count.
+    pub fn compose_ground_envelope(&self, weights: [f32; 4], mean_cover: f32, lab: &GroundLab, max_workers: usize) -> GroundEnvelope {
         let side = ARCHETYPE_SIZE as usize;
         let n = side * side;
         let cover_gain = (0.86 + 0.36 * mean_cover.clamp(0.0, 1.0)).clamp(0.86, 1.24);
@@ -2835,7 +2842,7 @@ impl CloudArchetypeCpuMaps {
         let inv_window = 1.0 / shape.window.max(0.01);
         let march_cov_scale = 0.76 + 0.42 * smoothstep(0.08, 0.90, mean_cover);
         let workers = if lab_on || deck_lab_on {
-            std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).clamp(1, 8)
+            std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).clamp(1, 8).min(max_workers.max(1))
         } else {
             1
         };
@@ -8059,5 +8066,25 @@ mod tests {
             assert_eq!(map, envelope_reference(&cpu, w, 0.85, 0.0), "{w:?}");
             assert_ne!(map, envelope_reference(&cpu, w, 0.85, 1.0), "{w:?}: the cells were there before");
         }
+    }
+
+    /// The ground map's bytes and the deck's depth do not depend on how many threads compose its
+    /// rows (the main thread's [`ENVELOPE_WORKERS`], the compute pool's carve cap, one), with the lab's
+    /// cell and deck terms on so the rows are shared out.
+    #[test]
+    fn the_ground_map_does_not_depend_on_its_worker_count() {
+        let cpu = CloudArchetypeCpuMaps::from_baked(&bake_all());
+        let lab = GroundLab { l17: Vec4::new(0.7, 0.4, 0.6, 0.0), l18: Vec4::new(0.8, 0.0, 0.0, 0.0), ..GroundLab::default() };
+        assert!(lab.on() && lab.deck_on());
+        let w = [0.3, 0.2, 0.3, 0.2];
+        let one = cpu.compose_ground_envelope(w, 0.6, &lab, 1);
+        assert!(!one.deck_opt.is_empty());
+        for workers in [2, 3, ENVELOPE_WORKERS] {
+            let many = cpu.compose_ground_envelope(w, 0.6, &lab, workers);
+            assert_eq!(many.bytes, one.bytes, "{workers}");
+            assert_eq!(many.deck_opt, one.deck_opt, "{workers}");
+            assert_eq!((many.tau, many.inv_ref), (one.tau, one.inv_ref), "{workers}");
+        }
+        assert_eq!(cpu.compose_shadow_map_lab(w, 0.6, &lab), one.bytes, "the main thread's count");
     }
 }

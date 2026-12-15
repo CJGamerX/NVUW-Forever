@@ -1183,7 +1183,7 @@ pub(crate) fn override_archetype_cloud_shadows(
         GroundCompose::Wait => {}
         GroundCompose::Now => {
             let started = std::time::Instant::now();
-            let envelope = archetypes.compose_ground_envelope(weights, mean_cover, &ground_lab);
+            let envelope = archetypes.compose_ground_envelope(weights, mean_cover, &ground_lab, crate::cloud_archetypes::ENVELOPE_WORKERS);
             note_envelope_time(stats.as_deref_mut(), started.elapsed().as_secs_f32() * 1000.0);
             if let Some(mut img) = images.get_mut(&handle) {
                 img.data = Some(envelope.bytes.clone());
@@ -1195,7 +1195,8 @@ pub(crate) fn override_archetype_cloud_shadows(
             let maps = (*archetypes).clone();
             cache.job = Some(AsyncComputeTaskPool::get().spawn(async move {
                 let started = std::time::Instant::now();
-                let envelope = maps.compose_ground_envelope(weights, mean_cover, &ground_lab);
+                // On the compute pool: the carve's cap on threads, beside the game's own.
+                let envelope = maps.compose_ground_envelope(weights, mean_cover, &ground_lab, crate::cloud_ground_carve::carve_workers());
                 (envelope, started.elapsed().as_secs_f32() * 1000.0)
             }));
         }
