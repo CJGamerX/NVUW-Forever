@@ -5362,8 +5362,11 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
         game's still runs, left settled; and fades from different outgoing weathers (a third weather
         taken in a stretched fade), not eased. A SetWeather within the second of the ease instead makes
         the drawn fade take the game's at once (a jump), the same from there on. While the row is off, a
-        drawn fade under way and apart from the game's from the same weather (also after the row was
-        on for a moment and off again) eases to it (test `the_row_off_on_off_still_eases_the_drawn_fade`).
+        drawn fade under way and behind the game's from the same weather (also after the row was
+        on for a moment and off again) eases to it (test `the_row_off_on_off_still_eases_the_drawn_fade`);
+        one ahead, the smooth cadence's lead between two half-minute steps, is not eased back: the next
+        step gives it only the time it has not had (test
+        `the_fade_is_smooth_no_more_in_the_frame_the_row_goes_off`).
         With the rows on the game's is the one with them off, frame for frame; against main that differs in one way:
         main moved the game's fade between the half-minute steps while the volume was drawn (the smooth
         cadence), here only the drawn one moves so (tests `the_look_stretches_the_game_does_not`,

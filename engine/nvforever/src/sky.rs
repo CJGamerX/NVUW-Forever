@@ -4157,11 +4157,11 @@ pub(crate) fn apply_cell_fog_scaled(
 /// ([`SkyState::fade_to`]) and keeps it: the march drawn and the cloud amount it is chosen by do
 /// not turn it, since the stretch's curve moves that amount (a fade from or to a weather of
 /// almost no cover had the marches and the rate take turns). The row switched off ends a stretch,
-/// and while it is off a drawn fade under way that differs from the game's (the row switched off
-/// in a stretched fade, also again after the row was on for a moment) eases to it over
+/// and while it is off a drawn fade under way that is behind the game's (the row switched off in a
+/// stretched fade, also again after the row was on for a moment) eases to it over
 /// [`LOOK_CATCH_UP_SECS`] of `Time` ([`SkyState::catch_up_look`]; at once without a clock); a
 /// settled one is left as it is, and the row back on within that second ends the ease where it
-/// stands [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079]. With the row off from the start the two fades are the same to the bit. After the
+/// stands; one ahead (the smooth cadence's lead between two steps) waits for the next step [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079]. With the row off from the start the two fades are the same to the bit. After the
 /// row is switched off in a fade the drawn one differs from the game's until both end in two
 /// cases: a drawn fade ended by ForceWeather (to the weather fading in) while the game's still
 /// runs, which is left settled; and fades from different outgoing weathers (a third weather taken
@@ -4187,9 +4187,12 @@ pub fn fade_cadence(
     if sky.stretch_ready != stretch_ready {
         sky.stretch_ready = stretch_ready;
     }
-    // The row off, the drawn fade under way and apart from the game's (the row switched off in a
+    // The row off, the drawn fade under way and behind the game's (the row switched off in a
     // stretched fade, also again after it was on for a moment): the drawn fade eases to the game's
-    // over a second ([`SkyState::catch_up_look`]). Only where that has no jump: both fading from the
+    // over a second ([`SkyState::catch_up_look`]). Only behind: a drawn fade ahead is the smooth
+    // cadence's lead between two half-minute steps, which the next step settles by giving it only
+    // the time it has not had (`Look::fade_given`); easing it would move the sky backwards. Only
+    // where that has no jump: both fading from the
     // same weather, or the game's over; fades from different weathers are left to end by themselves
     // [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079]. Without a clock (a test's world) it is caught up at once.
     if !row && sky.look.stretched {
@@ -4197,7 +4200,7 @@ pub fn fade_cadence(
     }
     if !row && sky.look.catch_up.is_none() {
         let apart = match (&sky.look.prev, &sky.prev) {
-            (Some(l), Some(g)) => l.form_id == g.form_id && sky.look.fade.to_bits() != sky.fade.to_bits(),
+            (Some(l), Some(g)) => l.form_id == g.form_id && sky.look.fade < sky.fade,
             (Some(_), None) => true,
             (None, _) => false,
         };
