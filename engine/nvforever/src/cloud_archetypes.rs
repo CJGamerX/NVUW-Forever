@@ -1852,6 +1852,20 @@ fn deck_gain(w_deck: f32) -> f32 {
     w_deck * smoothstep(DECK_CUT, DECK_FULL, w_deck)
 }
 
+/// The deck's share from which the fair and broken cells ease out, and the share at or over which
+/// there are none (the shaders' ARCH_CELLS_FULL and ARCH_CELLS_CUT).
+pub(crate) const CELLS_FULL: f32 = 0.88;
+pub(crate) const CELLS_OFF_AT: f32 = 0.95;
+
+/// The cells' ease under a heavy deck at the deck's share `w_deck`: 1 up to [`CELLS_FULL`], 0 from
+/// [`CELLS_OFF_AT`], a smoothstep between (cloud_shadow_field.wesl and cloud_ibl.wesl scale the
+/// cells' density by it; cloud_archetype_march.wesl `arch_cells_gain` is `(1 - w_deck)` times it).
+/// The one definition the ground map ([`CloudArchetypeCpuMaps::compose_ground_envelope`]) and the
+/// carved map (cloud_ground_carve.rs `cells_share`) take, so the two cannot drift.
+pub(crate) fn cells_ease(w_deck: f32) -> f32 {
+    1.0 - smoothstep(CELLS_FULL, CELLS_OFF_AT, w_deck)
+}
+
 /// The overcast and storm layers' weights the CPU ground shadow map takes, by the rule the shaders
 /// take the deck with (cloud_shadow_field.wesl `shadow_macro_sigma`): none at or under DECK_CUT,
 /// the deck's share [`deck_gain`] of its weight above it, and a layer only while its share of the
@@ -2811,6 +2825,9 @@ impl CloudArchetypeCpuMaps {
         let cells_w: f32 = weights[..2].iter().filter(|w| **w > 1e-4).sum();
         let deck_w = ground_deck_weights(weights);
         let deck_active = deck_w[0] > 0.0 || deck_w[1] > 0.0;
+        // The cells' ease under a heavy deck, as the shadow field, the cloud light and the march
+        // take it: 1 up to a deck share of 0.88 (the bytes as before), none from 0.95.
+        let cells_k = cells_ease((weights[2] + weights[3]).clamp(0.0, 1.0));
         let lab_on = lab.on();
         let deck_lab_on = lab.deck_on() && deck_active;
         let inv_cells = if cells_w > 0.0 { 1.0 / (255.0 * cells_w) } else { 0.0 };
@@ -2832,8 +2849,9 @@ impl CloudArchetypeCpuMaps {
                 let i = row_base + tx;
                 let mut opt = 0.0f32;
                 // Fair and broken: the blended percentile against the threshold, as the shader does,
-                // with its floor under thin coverage; the column's top from the vigour.
-                if cells_w > 0.0 {
+                // with its floor under thin coverage; the column's top from the vigour; eased out
+                // under a heavy deck ([`cells_ease`]).
+                if cells_w > 0.0 && cells_k > 0.0 {
                     let (mut p, mut v) = (0.0f32, 0.0f32);
                     for (k, &w) in weights[..2].iter().enumerate() {
                         if w > 1e-4 {
@@ -2845,7 +2863,7 @@ impl CloudArchetypeCpuMaps {
                     if !lab_on {
                         let cov = shape.cover(p * inv_cells);
                         let cov = cov * smoothstep(0.10, 0.26, cov);
-                        opt += cells_w * cov * (0.35 + 0.65 * shape.top_at(v * inv_cells));
+                        opt += cells_w * cov * (0.35 + 0.65 * shape.top_at(v * inv_cells)) * cells_k;
                     } else {
                         let uv = Vec2::new((tx as f32 + 0.5) * inv_side, uv_y);
                         // LAB varheight: a raised cloud casts from higher up, so the cloud whose shadow
@@ -2914,7 +2932,7 @@ impl CloudArchetypeCpuMaps {
                         // shaders' `top_c`).
                         let top = shape.top_at(v * inv_cells) * flat_k;
                         let top = if raise > 0.0 { top.min(1.0 - raise) } else { top };
-                        let mut cell_opt = cells_w * cov * (0.35 + 0.65 * top);
+                        let mut cell_opt = cells_w * cov * (0.35 + 0.65 * top) * cells_k;
                         if cell_opt > 0.0 {
                             cell_opt *= thin_keep(lab.l16, d_cap);
                             if lab.l14.x != 0.0 {
@@ -7942,5 +7960,104 @@ mod tests {
         assert!(march.contains("empty_streak = 0u;\n                in_cloud = dense_hit;")
             || march.contains("empty_streak = 0u;\r\n                in_cloud = dense_hit;"));
         assert!(march.contains("taken >= 0.003"));
+    }
+
+    /// The ground map without the lab as it was composed before it took the cells' ease, with the
+    /// cell term scaled by `cells_k` (1: the map as it was), one texel after another: the reference
+    /// `the_ground_maps_cells_ease_out_under_a_heavy_deck` holds the envelope to.
+    fn envelope_reference(cpu: &CloudArchetypeCpuMaps, weights: [f32; 4], mean_cover: f32, cells_k: f32) -> Vec<u8> {
+        let n = (ARCHETYPE_SIZE * ARCHETYPE_SIZE) as usize;
+        let cover_gain = (0.86 + 0.36 * mean_cover.clamp(0.0, 1.0)).clamp(0.86, 1.24);
+        let overcast = (weights[2] + 0.85 * weights[3]).clamp(0.0, 1.0);
+        let tau = 3.55 - 0.90 * overcast;
+        let shape = shape_params(weights, mean_cover);
+        let cells_w: f32 = weights[..2].iter().filter(|w| **w > 1e-4).sum();
+        let deck_w = ground_deck_weights(weights);
+        let inv_cells = if cells_w > 0.0 { 1.0 / (255.0 * cells_w) } else { 0.0 };
+        let mut raw = vec![1.0f32; n];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            let mut opt = 0.0f32;
+            if cells_w > 0.0 && cells_k > 0.0 {
+                let (mut p, mut v) = (0.0f32, 0.0f32);
+                for (k, &w) in weights[..2].iter().enumerate() {
+                    if w > 1e-4 {
+                        let [r, g] = cpu.rg[k][i];
+                        p += w * f32::from(r);
+                        v += w * f32::from(g);
+                    }
+                }
+                let cov = shape.cover(p * inv_cells);
+                let cov = cov * smoothstep(0.10, 0.26, cov);
+                opt += cells_w * cov * (0.35 + 0.65 * shape.top_at(v * inv_cells)) * cells_k;
+            }
+            for (k, &w) in deck_w.iter().enumerate().map(|(j, w)| (j + 2, w)) {
+                if w > 0.0 {
+                    let [r, g] = cpu.rg[k][i];
+                    let cov = f32::from(r) * (1.0 / 255.0);
+                    let h = f32::from(g) * (1.0 / 255.0);
+                    let thickness = (cov * (0.35 + 0.65 * h)).clamp(0.0, 1.0);
+                    opt += w * (((thickness * 255.0 + 0.5) as u8) as f32 * (1.0 / 255.0)) * cover_gain;
+                }
+            }
+            *slot = (-tau * opt.clamp(0.0, 1.25)).exp().clamp(0.0, 1.0);
+        }
+        let mut ref_t = 1.0f32;
+        if overcast > 0.15 {
+            let mut hist = [0u32; 256];
+            for &t in &raw {
+                hist[((t * 255.0 + 0.5) as usize).min(255)] += 1;
+            }
+            let target = ((n as f32) * 0.92) as u32;
+            let mut acc = 0u32;
+            for (bin, &cnt) in hist.iter().enumerate() {
+                acc += cnt;
+                if acc >= target {
+                    ref_t = (bin as f32 / 255.0).max(0.32);
+                    break;
+                }
+            }
+        }
+        let inv_ref = 1.0 / (1.0 + (ref_t - 1.0) * overcast * 0.85).max(0.32);
+        raw.iter().map(|t| ((t * inv_ref).clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect()
+    }
+
+    /// The ground map's fair and broken cells take the ease the shadow field, the cloud light and
+    /// the march take under a heavy deck ([`cells_ease`]): the bytes as they were up to a deck share
+    /// of 0.88, the cell term scaled between, none from 0.95.
+    #[test]
+    fn the_ground_maps_cells_ease_out_under_a_heavy_deck() {
+        // One definition, the shaders' constants and form.
+        assert_eq!((CELLS_FULL, CELLS_OFF_AT), (0.88, 0.95));
+        for (name, src) in [
+            ("march", include_str!("cloud_archetype_march.wesl")),
+            ("field", include_str!("cloud_shadow_field.wesl")),
+            ("ibl", include_str!("cloud_ibl.wesl")),
+        ] {
+            assert!(src.contains(&format!("const ARCH_CELLS_FULL: f32 = {CELLS_FULL:?};")), "{name}");
+            assert!(src.contains(&format!("const ARCH_CELLS_CUT: f32 = {CELLS_OFF_AT:?};")), "{name}");
+            assert!(src.contains("1.0 - smoothstep(ARCH_CELLS_FULL, ARCH_CELLS_CUT, w_deck)"), "{name}");
+        }
+        for w in [0.0f32, 0.5, 0.88] {
+            assert_eq!(cells_ease(w).to_bits(), 1.0f32.to_bits(), "{w}");
+        }
+        assert_eq!((cells_ease(0.95), cells_ease(0.97)), (0.0, 0.0));
+        assert!((cells_ease(0.9) - 0.801_749).abs() < 1e-5, "{}", cells_ease(0.9));
+
+        let cpu = CloudArchetypeCpuMaps::from_baked(&bake_all());
+        // Up to 0.88: the bytes as they were.
+        for w in [[0.3, 0.2, 0.5, 0.0], [0.07, 0.05, 0.88, 0.0]] {
+            assert_eq!(cpu.compose_shadow_map(w, 0.7), envelope_reference(&cpu, w, 0.7, 1.0), "{w:?}");
+        }
+        // Between: the cell term scaled by the ease; the map differs from what it was.
+        let w = [0.05, 0.03, 0.6, 0.32];
+        let eased = cpu.compose_shadow_map(w, 0.8);
+        assert_eq!(eased, envelope_reference(&cpu, w, 0.8, cells_ease((w[2] + w[3]).clamp(0.0, 1.0))));
+        assert_ne!(eased, envelope_reference(&cpu, w, 0.8, 1.0));
+        // From 0.95: the deck alone, the cells' term gone.
+        for w in [[0.03, 0.02, 0.95, 0.0], [0.02, 0.01, 0.6, 0.37]] {
+            let map = cpu.compose_shadow_map(w, 0.85);
+            assert_eq!(map, envelope_reference(&cpu, w, 0.85, 0.0), "{w:?}");
+            assert_ne!(map, envelope_reference(&cpu, w, 0.85, 1.0), "{w:?}: the cells were there before");
+        }
     }
 }

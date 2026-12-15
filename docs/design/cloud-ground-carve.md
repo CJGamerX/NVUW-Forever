@@ -346,7 +346,7 @@ Upstream #8203 ("Clouds: cut heavy-overcast and transition GPU/CPU cost") was me
 branch at its head 7b67929397 (15 Dec 2026). What it asked of the carve, done:
 
 - **The mirror follows the march's cell cutoff** (cloud_ground_carve.rs). `CELLS_OFF_AT` is the
-  march's `ARCH_CELLS_CUT`, 0.95 (was 0.995), with `CELLS_FULL` 0.88 (`ARCH_CELLS_FULL`);
+  march's `ARCH_CELLS_CUT`, 0.95 (was 0.995), with `CELLS_FULL` 0.88 (`ARCH_CELLS_FULL`; both now in cloud_archetypes.rs beside `cells_ease`);
   `cells_share` is `arch_cells_gain` times the base's blend, `(1 - w_deck)(1 - smoothstep(0.88,
   0.95, w_deck))`, still 1 at or under the deck cut; and `cell_sigma` returns 0 where that share is
   at most 1e-4 (`CELLS_SKIP`, the march's `cell_w > 1e-4`: the march then skips the cells, so their
@@ -365,10 +365,27 @@ branch at its head 7b67929397 (15 Dec 2026). What it asked of the carve, done:
   before); from 0.95 the ground map is the envelope alone. Fair weather (a deck share under 0.88)
   is unchanged; no number measured in this note was taken under a deck that heavy (all in fair
   weather, amount 0.25 to 0.29), so none was measured before #8203 in a way the cutoff moves.
-- Not followed, as before #8203 too: the envelope (`compose_ground_envelope`) takes neither the
-  march's deck scale between 0.95 and 0.995 (`mix(w_deck, 1, smoothstep(0.95, 0.995, w_deck))`)
-  nor the cell cutoff: its 2D cell term still takes the fair and broken weights as they are. #8203
-  synced the shadow field and the cloud IBL, not the ground map.
+- **The envelope's cells take the same ease** [design, after the review of the merge]: the
+  envelope's 2D cell term (`compose_ground_envelope`, with and without the lab) is scaled by
+  `cells_ease(w_deck) = 1 - smoothstep(0.88, 0.95, w_deck)` (cloud_archetypes.rs, the one
+  definition the carve's `cells_share` takes too) and not computed from 0.95. Without it the
+  envelope was the one reader of the cells that ignored the cutoff: the shadow field
+  (cloud_shadow_field.wesl) and the cloud light (cloud_ibl.wesl) scale the cells' density by that
+  ease, the march draws none from 0.95, and the ground map kept 2D cells of weight `w_fair +
+  w_broken` under a sky that showed none. Worked out by the review: at the cutoff the carve turned
+  off and the envelope's cells (weight 0.05) came back in one frame, up to about 13 % less light
+  where they cover, once per crossing, with the carved region (cells thinning from 0.88) parting
+  from the envelope beyond it over the band. **This changes the envelope's bytes for a deck share
+  over 0.88 only**: the ground between the deck's own shade is lighter there, none of the cells'
+  shade from 0.95; up to 0.88 the bytes are bit for bit those before (the ease is exactly 1).
+  Tests: cloud_archetypes.rs `the_ground_maps_cells_ease_out_under_a_heavy_deck` (the bytes against
+  the map as it was at deck shares 0.5 and 0.88, the cell term scaled at 0.92, gone at 0.95 and
+  0.97), cloud_ground_carve.rs `the_ground_map_is_continuous_across_the_cell_cutoff` (just under
+  0.95 the carve lands empty and the envelope shown agrees with the one at 0.95 within 0.02 at
+  every texel of the region, 2D cells included).
+- Not followed, as before #8203 too: the envelope takes not the march's deck scale between 0.95
+  and 0.995 (`mix(w_deck, 1, smoothstep(0.95, 0.995, w_deck))`); its deck is the shaders'
+  `arch_deck_gain` share (`ground_deck_weights`).
 
 **The timing commit on that head** (fde7681c5e, "Clouds: log the archetype ground map's compose
 time", on a base before #8079's off-thread schedule): it times the composition and the write to

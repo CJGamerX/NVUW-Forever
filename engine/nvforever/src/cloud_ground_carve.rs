@@ -16,9 +16,9 @@ use bevy::prelude::*;
 use fnv_world::sky::smoothstep;
 
 use crate::cloud_archetypes::{
-    cloud_body_terms, cloud_edge_terms, cloud_form, cloud_raise, cloud_vars, frag_cap, raise_field, thin_keep, tuft_field, BakedCloudArchetypes,
-    CloudArchetypeCpuMaps, CloudArchetypeUniform, GroundEnvelope, ARCHETYPE_MIPS, ARCHETYPE_SIZE, ARCHETYPE_WORLD_SPAN, CURL_MIPS, CURL_SIZE, HEIGHT_LUT_H,
-    HEIGHT_LUT_W,
+    cells_ease, cloud_body_terms, cloud_edge_terms, cloud_form, cloud_raise, cloud_vars, frag_cap, raise_field, thin_keep, tuft_field,
+    BakedCloudArchetypes, CloudArchetypeCpuMaps, CloudArchetypeUniform, GroundEnvelope, ARCHETYPE_MIPS, ARCHETYPE_SIZE, ARCHETYPE_WORLD_SPAN, CELLS_OFF_AT,
+    CURL_MIPS, CURL_SIZE, HEIGHT_LUT_H, HEIGHT_LUT_W,
 };
 use crate::cloud_noise::NoiseVolume;
 
@@ -56,17 +56,12 @@ pub const MAX_STEPS: u32 = 16;
 /// (cloud_shadow_field.wesl `march_sun_slice`); receivers fade the cloud shadow out under a sine of
 /// 0.10 (sun_visibility.rs `CLOUD_FADE_TO`) [design].
 pub const LY_MIN: f32 = 0.10;
-/// The deck's share of the sky at or over which the march evaluates no cells
-/// (`arch_sample_density`, `ARCH_CELLS_CUT`).
-const CELLS_OFF_AT: f32 = 0.95;
-/// The deck's share from which the cells' share eases out, reaching 0 at [`CELLS_OFF_AT`]
-/// (`ARCH_CELLS_FULL`, `arch_cells_gain`).
-const CELLS_FULL: f32 = 0.88;
 /// The cells' share at or under which the march does not evaluate the cells (`cell_w > 1e-4` in
 /// `arch_sample_density`): their density there is 0, not the share times it.
 const CELLS_SKIP: f32 = 1e-4;
 /// The fair and broken weights' sum at or under which nothing is carved: the march's cells off
-/// (the weights sum to 1, so this is the deck's share at or over [`CELLS_OFF_AT`]) [design].
+/// (the weights sum to 1, so this is the deck's share at or over `CELLS_OFF_AT`, 0.95,
+/// cloud_archetypes.rs, the shaders' `ARCH_CELLS_CUT`) [design].
 pub const CELLS_CUT: f32 = 1.0 - CELLS_OFF_AT;
 /// The archetype ground map's strength, the carved region and the envelope beyond it alike, so the
 /// blend band and the carved map's landing after a load show no step in strength
@@ -435,14 +430,14 @@ pub fn shell_crossing(u: &CloudArchetypeUniform, q: Vec2, geom: &ColumnGeom, dir
 
 /// The cells' share of the density beside the deck at `above` over the floor for the deck's share
 /// `w_deck` (`arch_sample_density`, `cell_w`): 1 at or under the deck cut, else
-/// `(1 - w_deck)(1 - smoothstep(CELLS_FULL, CELLS_OFF_AT, w_deck))` (`arch_cells_gain`) times the
-/// base's blend, so none from the march's cell cutoff.
+/// `(1 - w_deck)` times the cells' ease ([`cells_ease`], the ground map's too; `arch_cells_gain`)
+/// times the base's blend, so none from the march's cell cutoff.
 fn cells_share(w_deck: f32, above: f32) -> f32 {
     if w_deck <= DECK_CUT {
         return 1.0;
     }
     let cell_base_blend = mix(1.0, smoothstep(0.0, 2200.0, above), smoothstep(0.20, 0.55, w_deck));
-    (1.0 - w_deck) * (1.0 - smoothstep(CELLS_FULL, CELLS_OFF_AT, w_deck)) * cell_base_blend
+    (1.0 - w_deck) * cells_ease(w_deck) * cell_base_blend
 }
 
 /// One cloud's edge and body terms (`arch_edge_terms`).
@@ -1231,7 +1226,7 @@ mod tests {
         assert!((cells_share(0.9, 1_100.0) - 0.040_087).abs() < 1e-6, "{}", cells_share(0.9, 1_100.0));
         assert_eq!(cells_share(CELLS_OFF_AT, 5_000.0), 0.0);
         assert_eq!(cells_share(0.97, 5_000.0), 0.0);
-        assert_eq!((CELLS_FULL, CELLS_OFF_AT, CELLS_SKIP), (0.88, 0.95, 1e-4), "the march's constants");
+        assert_eq!((crate::cloud_archetypes::CELLS_FULL, CELLS_OFF_AT, CELLS_SKIP), (0.88, 0.95, 1e-4), "the march's constants");
         assert_eq!(CELLS_CUT, 1.0 - CELLS_OFF_AT);
     }
 
@@ -1253,12 +1248,15 @@ mod tests {
         assert!(summary_line(&empty, 60.0).is_some_and(|l| l.contains("; 1 with nothing to carve, mean 50.0 ms")));
     }
 
-    /// The baked maps and noise at a fair amount of 0.25 with the shipped look, a 192-texel region
-    /// round a camera: the composition, the envelope, the camera's texel, and the inner region's
-    /// texels (inside the band, `2 x inner` a side, row by row) of the carved map and of the
-    /// envelope as the map publishes it (its bytes, upsampled) at the same places.
+    /// The baked maps and noise at a fair amount of 0.25 with the shipped look ([`quarter`] at other
+    /// weights), a 192-texel region round a camera: the composition, the envelope, the camera's
+    /// texel, and the inner region's texels (inside the band, `2 x inner` a side, row by row) of the
+    /// carved map and of the envelope as the map publishes it (its bytes, upsampled) at the same
+    /// places; the maps, and the region's texels' uv.
     struct FairQuarter {
         map: CarvedMap,
+        maps: CloudArchetypeCpuMaps,
+        uvs: Vec<Vec2>,
         envelope: std::sync::Arc<GroundEnvelope>,
         at: [i64; 2],
         side: usize,
@@ -1267,11 +1265,13 @@ mod tests {
     }
 
     fn fair_quarter() -> FairQuarter {
+        quarter([1.0, 0.0, 0.0, 0.0], 0.25)
+    }
+
+    fn quarter(weights: [f32; 4], amount: f32) -> FairQuarter {
         use crate::cloud_archetypes as ca;
         let baked = ca::bake_all();
         let maps = CloudArchetypeCpuMaps::from_baked(&baked).with_carve(CarveInputs::new(&baked, crate::cloud_noise::production_volumes().shape.clone()));
-        let weights = [1.0, 0.0, 0.0, 0.0];
-        let amount = 0.25;
         let lab = ca::CloudLab::shipped();
         let e = lab.edges;
         let [l9, l10, l11, l12] = e.uniform();
@@ -1325,16 +1325,17 @@ mod tests {
         // here).
         let side = CARVE_SIDE as i64;
         let inner = (region as i64) / 2 - BAND as i64;
-        let (mut carved, mut plain) = (Vec::new(), Vec::new());
+        let (mut carved, mut plain, mut uvs) = (Vec::new(), Vec::new(), Vec::new());
         for oy in -inner..inner {
             for ox in -inner..inner {
                 let (tx, ty) = ((at[0] + ox).rem_euclid(side), (at[1] + oy).rem_euclid(side));
                 carved.push(f32::from(map.bytes[(ty * side + tx) as usize]) / 255.0);
                 let uv = Vec2::new((tx as f32 + 0.5) / side as f32, (ty as f32 + 0.5) / side as f32);
                 plain.push(f32::from((envelope_at(&envelope, uv) * 255.0 + 0.5) as u8) / 255.0);
+                uvs.push(uv);
             }
         }
-        FairQuarter { map, envelope, at, side: (2 * inner) as usize, carved, plain }
+        FairQuarter { map, maps, uvs, envelope, at, side: (2 * inner) as usize, carved, plain }
     }
 
     /// A field's mean absolute step between neighbouring texels (across and down) and its mean
@@ -1388,5 +1389,39 @@ mod tests {
         let (tx, ty) = ((f.at[0] + side / 2).rem_euclid(side), (f.at[1] + side / 2).rem_euclid(side));
         let uv = Vec2::new((tx as f32 + 0.5) / side as f32, (ty as f32 + 0.5) / side as f32);
         assert_eq!(map.bytes[(ty * side + tx) as usize], (envelope_at(&f.envelope, uv) * 255.0 + 0.5) as u8);
+    }
+
+    /// What is published is continuous across the march's cell cutoff (a deck share of 0.95): just
+    /// under it the carve is on and its cells' share under the march's skip, so the carved map lands
+    /// empty and the envelope is shown, whose cells the ease has all but taken; at the cutoff the
+    /// envelope, the deck alone. The two agree at every texel of the region, those under a 2D
+    /// cell included (before the ease the envelope's cells there had a weight of 0.05 at the cut,
+    /// up to about 13 % of the ground's light).
+    #[test]
+    fn the_ground_map_is_continuous_across_the_cell_cutoff() {
+        let under = [0.031, 0.02, 0.949, 0.0];
+        assert!(under[0] + under[1] > CELLS_CUT, "the carve is on just under the cutoff");
+        for above in [10.0f32, 1_000.0, 2_500.0, 6_000.0] {
+            assert!(cells_share(0.949, above) <= CELLS_SKIP, "{above}");
+            assert!(cells_share(0.945, above) <= 1e-3, "{above}");
+        }
+        let q = quarter(under, 0.85);
+        assert!(q.map.empty, "nothing carved: the march skips the cells there");
+        let published = &q.plain;
+        let at = [0.03, 0.02, 0.95, 0.0];
+        assert!(at[0] + at[1] <= CELLS_CUT, "the carve is off at the cutoff");
+        let envelope = q.maps.compose_ground_envelope(at, 0.85, &crate::cloud_archetypes::ground_lab(0.0));
+        let side = ARCHETYPE_SIZE as usize;
+        let (mut worst, mut under_cells) = (0.0f32, 0usize);
+        for (k, uv) in q.uvs.iter().enumerate() {
+            let shown = f32::from((envelope_at(&envelope, *uv) * 255.0 + 0.5) as u8) / 255.0;
+            worst = worst.max((published[k] - shown).abs());
+            let j = ((uv.y * side as f32) as usize).min(side - 1) * side + ((uv.x * side as f32) as usize).min(side - 1);
+            if q.maps.rg[0][j][0] > 200 {
+                under_cells += 1;
+            }
+        }
+        assert!(under_cells > 100, "the region holds 2D cells: {under_cells}");
+        assert!(worst <= 0.02, "no step across the cutoff: {worst}");
     }
 }
