@@ -141,9 +141,14 @@ for the 1M-texel upsample and the gain's solve.
 - Memory: 2.8 MiB of CPU copies (the shape volume, the regime, the LUT and the curl map's level),
   the 1 MiB image on both sides, about 3 MiB of job buffers while one runs.
 - Logged: the first envelope and the first carved composition of a run with their times
-  (`cloud shadows: first ground map composed in ... ms`), and at exit one summary line of each
-  kind: count, mean and worst (`cloud shadows: ground map summary: ...`) [the maintainer's review
-  of #7861 asked for the compose time].
+  (`cloud shadows: first ground map composed in <ms> ms (the envelope, 512x512)`, `cloud shadows:
+  first carved ground map composed in <ms> ms (1024x1024, region 512x512, <n> samples a column,
+  gain <g>, mean transmittance <m> against the envelope's <e>)`), the switch of the published map
+  (`cloud shadows: the ground map carved by the clouds' shape noise near the camera ...` and back,
+  `... is the envelope of the archetype maps alone`), and at exit one line counting both kinds:
+  count, mean and worst (`cloud shadows: ground map summary: envelope <n> composed, mean <ms> ms,
+  worst <ms> ms; carved ...`; cloud_ground_carve.rs `report_ground_compose`, in `Last`) [the
+  maintainer's review of #7861 asked for the compose time].
 
 ## Aids (dev-aids builds only, through `crate::dev_aids::var`)
 
@@ -163,3 +168,22 @@ for the 1M-texel upsample and the gain's solve.
 | The air's reference mean (medium_air_grid.rs `texel_mean`, `cloud_mode.y`) | the image's mean, the same as the envelope's by the gain's match |
 | Shadow field, cloud IBL, sky mirror | not this image (the archetype maps), unchanged |
 | Flat layers' ground map (no archetype march) | unchanged, never carved |
+
+## Tests and smoke
+
+- cloud_ground_carve.rs: `the_cell_density_matches_a_column_worked_by_hand` (every step of the
+  density on flat synthetic inputs, worked in its comment, and steps 3 to 5 against
+  `cell_extinction_share`), `a_column_integrates_along_the_light`,
+  `the_mirror_follows_the_marchs_lines` (the march's lines read from its source),
+  `the_gain_keeps_the_envelopes_mean`, `the_region_recentres_with_hysteresis`,
+  `the_carved_schedule_follows_its_cadence`, `the_aids_parse`, and
+  `the_carved_map_keeps_the_envelopes_mean_with_harder_patches` (the baked maps and noise, fair
+  weather at 0.25, a 192-texel region: the mean kept within 0.01, a larger spread than the
+  envelope's over the same texels, the envelope outside).
+- Smoke `cloud-ground-carved` (Goodsprings at noon, NVWastelandClear, `physical-pbr,
+  volumetric-clouds,cloud-shadows`): the envelope's first composition, then the carved one, the
+  switch, the exit summary.
+- Stills [to take]: fair weather from a height with the sky and the ground in one frame, the
+  envelope (`NVF_PLAY_DEBUG_CLOUD_GROUND=envelope`) against the carved map at the same view and
+  clock (`NVF_PLAY_DEBUG_CLOUD_PHASE`), and a strength ladder
+  (`NVF_PLAY_DEBUG_CLOUD_GROUND_STRENGTH` 0.6, 0.8, 1.0).
