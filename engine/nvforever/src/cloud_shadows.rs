@@ -1226,7 +1226,7 @@ pub(crate) fn override_archetype_cloud_shadows(
         && archetypes.carve.is_some()
         && cam_pos.is_some()
         && cache.envelope.is_some();
-    let carved_handle = if carve_on { Some(carve_ground(&mut cache, &archetypes, uniform, cam_pos, plane_height, real.elapsed_secs_f64(), &mut images, stats.as_deref_mut())) } else {
+    let carved_handle = if carve_on { Some(carve_ground(&mut cache, &archetypes, uniform, cam_pos, plane_height, base_plane - plane_above_ground(), real.elapsed_secs_f64(), &mut images, stats.as_deref_mut())) } else {
         cache.carved.forget();
         None
     };
@@ -1283,7 +1283,9 @@ fn note_envelope_time(stats: Option<&mut crate::cloud_ground_carve::GroundCompos
 
 /// The carved ground map's turn this frame (docs/design/cloud-ground-carve.md): a composition that
 /// landed goes into its image; a new one starts on the compute pool when its schedule says
-/// (`CarveSchedule::due`), the region recentred on the camera when it strayed. Returns the image.
+/// (`CarveSchedule::due`), the region recentred on its anchor when it strayed (`ground_ref`: the
+/// worldspace's ground reference, the plane's base less its height over it, for a camera at or
+/// above the plane). Returns the image.
 #[allow(clippy::too_many_arguments)]
 fn carve_ground(
     cache: &mut ArchetypeShadowCache,
@@ -1291,6 +1293,7 @@ fn carve_ground(
     uniform: Option<crate::cloud_archetypes::CloudArchetypeUniform>,
     cam: Option<Vec3>,
     plane_height: f32,
+    ground_ref: f32,
     now: f64,
     images: &mut Assets<Image>,
     mut stats: Option<&mut crate::cloud_ground_carve::GroundComposeStats>,
@@ -1355,7 +1358,7 @@ fn carve_ground(
     // The region about the point of the plane the ground around the camera reads, not the camera's
     // own x, z (`region_anchor`): under a low sun or a raised plane that lies far toward the sun.
     // The light and the plane are in the job's inputs, so the anchor moving with them recomposes.
-    let anchor = carve::region_anchor(cam, light, plane_height);
+    let anchor = carve::region_anchor(cam, light, plane_height, ground_ref);
     let (cam_uv, at) = carve::camera_texel(anchor, &u);
     let (centre, moved) = carve::region_centre(at, cache.carved.schedule.centre);
     let geom = carve::ColumnGeom { cam_xz, plane_y: plane_height, light, steps: carve::steps_for(u.domain.y, light.y) };

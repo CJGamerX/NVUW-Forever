@@ -220,6 +220,10 @@ twice (about 0.3 to 0.5 us). At amount 0.25 to 0.5, about 2 us a column: 262,144
 0.5 s of one thread, on 4 worker threads (half the machine's, at most 4) about 0.13 s, plus 10 ms
 for the 1M-texel upsample.
 
+[observed 15 Dec 2026, an RTX 5070 Ti machine with three games running at once] At 07:00 (16
+samples a column) one carved composition took 301 ms on 99d3bf0a48 (the region's anchor; 334 ms on
+the head before it); at 12:00 114 to 176 ms.
+
 - Off the main thread always: the carved map is a second job on the compute pool, one at a time.
   The first map after a load or a snap is the envelope, composed at once as before; the carved one
   follows as soon as its job lands (about 0.15 s later).
@@ -331,7 +335,8 @@ for the 1M-texel upsample.
   `the_carve_follows_the_cloud_height_row` (the raised plane, below: "Cloud height (#8151) merged
   in"),
   `the_region_follows_where_the_ground_reads_the_map` and
-  `the_ground_under_the_camera_reads_the_full_carve` (the region's anchor, below),
+  `the_ground_under_the_camera_reads_the_full_carve`, `the_columns_are_traced_about_a_distant_anchor`
+  (the region's anchor, below),
   cloud_shadows.rs `the_carved_map_is_held_on_a_snaps_frame_in_source_order`,
   `a_failed_carve_taken_by_a_forget_still_ends_the_carve`,
   `the_aids_parse` (cloud_archetypes.rs: `a_frozen_clock_snaps_every_frame_but_only_a_change_counts`),
@@ -455,9 +460,12 @@ and publishes it.
 **During the row's ease** (1.5 real seconds, the raise moving every frame) nothing is recomposed for
 the height as such: the override publishes the new plane each frame it moves (a plane change
 publishes), so the envelope and the carved map shown are re-placed on it at once. That is right
-because the plane and the slab rise together: in the plane's coordinates a column meets the same
-cells (only the bend's radius changes, a drop of `d^2 / 2R` that differs by a few units within the
-region), and on the ground the shadow moves away from the sun by the raise times the light's
+to first order because the plane and the slab rise together: in the plane's coordinates a column
+meets the same cells but for the bend, whose radius changes with the height. With the region about
+the anchor (`h cot(e)` from the camera, "The region's anchor") the bend's drop `d^2 / 2R` there is
+large: at Highest's radius (about 1.06e6) 9,800 units at 30 degrees and 46,000 at 15, against 2,800
+and 13,000 with Default's radius at the same distances, so a map composed mid-ease is off by
+thousands of units there until the next one lands. On the ground the shadow moves away from the sun by the raise times the light's
 cotangent, as the raised clouds' does. The job's inputs (the uniform and `ColumnGeom`) change with the
 raise, so the next carved composition comes at the usual cadence (`CARVE_SECS`; under a running clock
 the drift changes them every frame anyway). A height change is not counted as a snap [design]: a snap
@@ -467,7 +475,13 @@ in `Update` is the frame before's, so a composition started during the ease trac
 plane through the frame before's slab, one frame's step of the ease apart (at most about 1,000 units
 from Default to Highest at 60 fps, the shadow about 750 units off at a sun of 53 degrees, until the
 next composition; the weather's lift has the same one-frame gap, smaller); and the region follows the
-point of the raised plane the ground around the camera reads ("The region's anchor", below).
+point of the raised plane the ground around the camera reads ("The region's anchor", below), which
+the ease sweeps: from Default to Highest by `60,000 cot(e)`, about 34,600 units at 60 degrees (within
+the full-weight margin), 104,000 at 30 and 224,000 at 15 in 1.5 s. The region follows it by
+recentres at most one a second (`CARVE_FOLLOW_SECS`), so at a low sun it lags and the player's
+ground reads the envelope from about 0.4 s into the ease (at 15 degrees; 0.7 s at 30) until up to
+about a second after it ends (the follow, plus a composition of 0.1 to 0.3 s). The schedule is not
+changed for it.
 
 ## The region's anchor
 
@@ -496,3 +510,23 @@ about 18,000 units more, inside the 61,000-unit full-weight half-width. The ligh
 already in the job's inputs ("unchanged"), so the anchor needs no key of its own: a camera that only
 rises moves the region only by a recentre, and the texels' points do not depend on the anchor
 otherwise. Under the receivers' fade (a sine of 0.02) nothing is composed, as before.
+
+A camera at or above the plane (a free or photo camera) takes the height from the worldspace's
+ground reference (the plane's base less its height over it, `base_plane - plane_above_ground()`), so
+the region follows the ground under it, not its own x, z (`region_anchor`'s `ground_y`; tested in
+`the_region_follows_where_the_ground_reads_the_map`). `the_columns_are_traced_about_a_distant_anchor`
+pins the columns' base: with the anchor 1.3 and 0.4 of a repeat from the camera, every full-weight
+texel holds `column(q)` for its point of the plane nearest the anchor (the bend about the camera
+taken there), and the point nearest the camera would give another map.
+
+Known limit, under the held sine [read from the code and worked out, 15 Dec 2026; not seen in a
+still]: the anchor holds the light's sine at 0.10 (`LY_MIN`, the column's floor) but the receivers
+do not (sun_visibility.wesl `nvf_cloud_weather`), and their fade, `smoothstep(0.02, 0.10, sine)`,
+keeps most of the shadow under it (0.84 at a sine of 0.08, 0.96 at 0.09, half at 0.06). So the
+ground at the camera reads the map `(cot_raw - cot_held) h` beyond the anchor (`cot_held` = 9.95).
+At Default (`h` about 23,350) that passes the 43,750 units the carve guarantees at a sine of about
+0.084 and leaves the region (70,000 units) at about 0.077; at Highest (about 83,350) it leaves the
+guaranteed full weight under about 0.095. The sine falls at most 0.0022 a real second at timescale
+30 (less at the Mojave's latitude), so at each dawn and dusk the player's ground shows the envelope
+for at least about 11 s (Default) to 16 s (Highest) to where the fade has half the shadow, and 29 to
+34 s to the fade's end: roughly 10 to 35 real seconds. Not changed for it.

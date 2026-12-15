@@ -495,8 +495,9 @@ fn wrap_signed(v: i64, side: i64) -> i64 {
     (v + side / 2).rem_euclid(side) - side / 2
 }
 
-/// The camera's position on the maps' lattice: its map coordinates `cam x inv_span + drift`
-/// (unwrapped) and, of the carved map's texels, the one it lies in (wrapped into the map).
+/// A point's place on the maps' lattice (the region's anchor, [`region_anchor`], or any point of
+/// the plane): its map coordinates `x inv_span + drift` (unwrapped) and, of the carved map's
+/// texels, the one it lies in (wrapped into the map).
 pub fn camera_texel(cam_xz: Vec2, u: &CloudArchetypeUniform) -> ([f64; 2], [i64; 2]) {
     let inv = f64::from(u.map_xform.z);
     let uv = [f64::from(cam_xz.x) * inv + f64::from(u.map_xform.x), f64::from(cam_xz.y) * inv + f64::from(u.map_xform.y)];
@@ -508,20 +509,26 @@ pub fn camera_texel(cam_xz: Vec2, u: &CloudArchetypeUniform) -> ([f64; 2], [i64;
 /// `P` reads the map at `P.xz + L.xz (plane_y - P.y) / L.y` (sun_visibility.wesl
 /// `nvf_cloud_weather`), here for `P` the camera `cam` (Bevy x, y, z), the light `light` (unit,
 /// toward it) taken as the column takes it ([`column_dir`]: its elevation's sine held at
-/// [`LY_MIN`], so the point stays within about ten heights of the camera, where the receivers'
-/// fade has the shadow mostly gone), and `plane_y` the published (raised) plane. A camera at or
-/// above the plane reads its own x, z. The carved region is centred here, not on the camera's own
-/// x, z: under a low sun or a raised plane the ground at the camera reads the map that far toward
-/// the sun.
-pub fn region_anchor(cam: Vec3, light: Vec3, plane_y: f32) -> Vec2 {
+/// [`LY_MIN`], so the point stays within about ten heights of the camera), and `plane_y` the
+/// published (raised) plane. Under [`LY_MIN`] the receivers do not hold the sine: the shadow is
+/// still mostly there (their fade, `smoothstep(0.02, 0.10, sine)`, keeps 0.84 of it at 0.08), and
+/// the ground at the camera reads `(cot_raw - cot_held) x height` beyond this point, out of the
+/// region's full weight at a sine under about 0.084 at Default (0.095 at Highest): a known limit
+/// (docs/design/cloud-ground-carve.md, "The region's anchor"). A camera at or above the plane (a
+/// free or photo camera) takes the height from `ground_y`, the worldspace's ground reference, so
+/// the region follows the ground under it rather than its own x, z. The carved region is centred
+/// here, not on the camera's own x, z: under a low sun or a raised plane the ground at the camera
+/// reads the map that far toward the sun.
+pub fn region_anchor(cam: Vec3, light: Vec3, plane_y: f32, ground_y: f32) -> Vec2 {
     let dir = column_dir(light);
-    let h = (plane_y - cam.y).max(0.0);
+    let from = if cam.y < plane_y { cam.y } else { ground_y };
+    let h = (plane_y - from).max(0.0);
     Vec2::new(cam.x, cam.z) + Vec2::new(dir.x, dir.z) * (h / dir.y)
 }
 
-/// The region's centre for a camera in texel `at` (wrapped) when the last one was `last`: kept
-/// while the camera is within [`RECENTRE`] texels of it on both axes, else the camera's texel; and
-/// whether it moved.
+/// The region's centre for an anchor ([`region_anchor`]) in texel `at` (wrapped) when the last one
+/// was `last`: kept while the anchor is within [`RECENTRE`] texels of it on both axes, else the
+/// anchor's texel; and whether it moved.
 pub fn region_centre(at: [i64; 2], last: Option<[i64; 2]>) -> ([i64; 2], bool) {
     match last {
         Some(c) if (0..2).all(|k| wrap_signed(at[k] - c[k], CARVE_SIDE as i64).abs() <= i64::from(RECENTRE)) => (c, false),
@@ -1239,20 +1246,25 @@ mod tests {
     /// ([`region_anchor`], the projection of sun_visibility.wesl `nvf_cloud_weather`), not the
     /// camera's own x, z: at a sun of 30 degrees to +x a plane 20,000 units over the camera puts it
     /// 20,000 x cot 30 = 34,641 units toward the sun, a plane raised to 80,000 four times that; under
-    /// [`LY_MIN`] the sine is held (about ten heights); a camera at or above the plane reads its own
-    /// x, z.
+    /// [`LY_MIN`] the sine is held (about ten heights); a camera at or above the plane projects from
+    /// the ground reference.
     #[test]
     fn the_region_follows_where_the_ground_reads_the_map() {
         let sun = |deg: f32| Vec3::new(deg.to_radians().cos(), deg.to_radians().sin(), 0.0);
         let cam = Vec3::new(1_000.0, 150.0, -2_000.0);
-        let a = region_anchor(cam, sun(30.0), 20_150.0);
+        let a = region_anchor(cam, sun(30.0), 20_150.0, 0.0);
         assert!((a - Vec2::new(1_000.0 + 20_000.0 * 3f32.sqrt(), -2_000.0)).length() < 1.0, "{a}");
-        let raised = region_anchor(cam, sun(30.0), 80_150.0);
+        let raised = region_anchor(cam, sun(30.0), 80_150.0, 0.0);
         assert!((raised - Vec2::new(1_000.0 + 80_000.0 * 3f32.sqrt(), -2_000.0)).length() < 4.0, "{raised}");
-        let low = region_anchor(cam, Vec3::new((1.0f32 - 0.05 * 0.05).sqrt(), 0.05, 0.0), 20_150.0);
+        let low = region_anchor(cam, Vec3::new((1.0f32 - 0.05 * 0.05).sqrt(), 0.05, 0.0), 20_150.0, 0.0);
         let held = 20_000.0 * (1.0 - LY_MIN * LY_MIN).sqrt() / LY_MIN;
         assert!((low.x - 1_000.0 - held).abs() < 2.0 && (low.y + 2_000.0).abs() < 1e-3, "{low}");
-        assert_eq!(region_anchor(Vec3::new(5.0, 30_000.0, 7.0), sun(30.0), 20_000.0), Vec2::new(5.0, 7.0));
+        // A camera at or above the plane (free, photo): the ground reference's height, not its own
+        // x, z.
+        let over = region_anchor(Vec3::new(5.0, 30_000.0, 7.0), sun(30.0), 20_000.0, 0.0);
+        assert!((over - Vec2::new(5.0 + 20_000.0 * 3f32.sqrt(), 7.0)).length() < 1.0, "{over}");
+        assert_eq!(region_anchor(Vec3::new(5.0, 20_000.0, 7.0), sun(30.0), 20_000.0, 0.0), over, "at the plane too");
+        assert_eq!(region_anchor(Vec3::new(5.0, 30_000.0, 7.0), sun(30.0), 20_000.0, 25_000.0), Vec2::new(5.0, 7.0), "a reference over the plane: nothing to project");
     }
 
     /// The receiver on the ground under the camera reads a texel the carve covers at full weight,
@@ -1278,7 +1290,7 @@ mod tests {
                 for bearing in [0.0f32, 2.0] {
                     let e = deg.to_radians();
                     let light = Vec3::new(e.cos() * bearing.cos(), e.sin(), e.cos() * bearing.sin());
-                    let (_, centre) = camera_texel(region_anchor(cam, light, plane), &u);
+                    let (_, centre) = camera_texel(region_anchor(cam, light, plane, ground), &u);
                     let hit = projected_uv(receiver, light, plane, Vec2::ONE, Vec2::ZERO).expect("under the plane");
                     let (_, read) = camera_texel(hit, &u);
                     let off = apart(read, centre);
@@ -1423,7 +1435,10 @@ mod tests {
         quarter([1.0, 0.0, 0.0, 0.0], 0.25)
     }
 
-    fn quarter(weights: [f32; 4], amount: f32) -> FairQuarter {
+    /// The baked maps with the carve's inputs, the shipped look's uniform for `weights` at `amount`
+    /// (a floor at 24,000 units, a bend of radius 4.2e6, the sun at (0.3, 0.9, 0.2)) and the
+    /// envelope.
+    fn quarter_setup(weights: [f32; 4], amount: f32) -> (CloudArchetypeCpuMaps, CloudArchetypeUniform, std::sync::Arc<GroundEnvelope>) {
         use crate::cloud_archetypes as ca;
         let baked = ca::bake_all();
         let maps = CloudArchetypeCpuMaps::from_baked(&baked).with_carve(CarveInputs::new(&baked, crate::cloud_noise::production_volumes().shape.clone()));
@@ -1459,6 +1474,11 @@ mod tests {
             ..Default::default()
         };
         let envelope = std::sync::Arc::new(maps.compose_ground_envelope(weights, amount, &ca::ground_lab(0.0), ca::ENVELOPE_WORKERS));
+        (maps, u, envelope)
+    }
+
+    fn quarter(weights: [f32; 4], amount: f32) -> FairQuarter {
+        let (maps, u, envelope) = quarter_setup(weights, amount);
         let light = Vec3::new(0.3, 0.9, 0.2).normalize();
         let cam = Vec2::new(10_000.0, -20_000.0);
         let (cam_uv, at) = camera_texel(cam, &u);
@@ -1492,6 +1512,49 @@ mod tests {
             }
         }
         FairQuarter { map, maps, uvs, envelope, at, side: (2 * inner) as usize, carved, plain }
+    }
+
+    /// The columns are traced about the anchor, not the camera: with the anchor more than a map
+    /// repeat away (1.3 and 0.4 of the 280,000-unit repeat toward +x and +z, as under a low sun or a
+    /// raised plane), every full-weight texel holds the column of its own point of the plane nearest
+    /// the anchor (`carved_t` of `column(q)`, within a byte), the shell's bend about the camera taken
+    /// there (a drop of about 17,000 units); the same texel's point nearest the camera gives another
+    /// map.
+    #[test]
+    fn the_columns_are_traced_about_a_distant_anchor() {
+        let (maps, u, envelope) = quarter_setup([1.0, 0.0, 0.0, 0.0], 0.25);
+        let carve = maps.carve.as_deref().expect("the carve's inputs");
+        let span = ARCHETYPE_WORLD_SPAN;
+        let light = Vec3::new(0.3, 0.9, 0.2).normalize();
+        let cam = Vec2::new(10_000.0, -20_000.0);
+        let anchor = cam + Vec2::new(1.3 * span, 0.4 * span);
+        let (cam_uv, at) = camera_texel(anchor, &u);
+        let region = 192;
+        let geom = ColumnGeom { cam_xz: cam, plane_y: 24_000.0, light, steps: steps_for(u.domain.y, light.y) };
+        let job = CarveJob { envelope: envelope.clone(), maps: maps.clone(), uniform: u, anchor, cam_uv, centre: at, geom, region, workers: 2, depth: 1.0 };
+        let map = compose_carved(&job);
+        assert!(!map.empty, "fair cumulus at 0.25: something to carve");
+        let side = CARVE_SIDE as i64;
+        let inner = i64::from(region) / 2 - BAND as i64;
+        let byte = |tau: f32, uv: Vec2| (carved_t(&envelope, deck_at(&envelope, uv), tau, 1.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        // A point of the plane moved by whole repeats to the one nearest `to`.
+        let nearest = |p: Vec2, to: Vec2| p + ((to - p) / span).round() * span;
+        let (mut checked, mut apart) = (0usize, 0usize);
+        for oy in (-inner..inner).step_by(3) {
+            for ox in (-inner..inner).step_by(3) {
+                let (tx, ty) = ((at[0] + ox).rem_euclid(side), (at[1] + oy).rem_euclid(side));
+                let uv = Vec2::new((tx as f32 + 0.5) / side as f32, (ty as f32 + 0.5) / side as f32);
+                // The texel's point of the plane in the map's first repeat (no drift here).
+                let p = uv * span;
+                let got = map.bytes[(ty * side + tx) as usize];
+                let want = byte(carve.column(&maps.rg[..], &u, nearest(p, anchor), &geom), uv);
+                assert!(got.abs_diff(want) <= 1, "texel ({tx}, {ty}): {got} against the anchor's column {want}");
+                let by_cam = byte(carve.column(&maps.rg[..], &u, nearest(p, cam), &geom), uv);
+                apart += usize::from(by_cam.abs_diff(want) > 2);
+                checked += 1;
+            }
+        }
+        assert!(apart * 10 >= checked, "the camera's repeat gives another map: {apart} of {checked} texels differ");
     }
 
     /// A field's mean absolute step between neighbouring texels (across and down) and its mean
