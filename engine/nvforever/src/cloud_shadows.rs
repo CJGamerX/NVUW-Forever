@@ -1028,6 +1028,13 @@ fn unlifted_plane(own: bool, current: f32, remembered: Option<f32>) -> f32 {
     }
 }
 
+/// The archetype ground map's plane (Bevy y): the producer's plane `base_plane` lifted by the
+/// weather's `lift` and the Cloud height row's `raise`, the base the archetype march draws its
+/// clouds on (cloud_archetypes.rs `archetype_plane`). `base_plane + lift` exactly at `raise` 0.
+pub fn archetype_shadow_plane(base_plane: f32, lift: f32, raise: f32) -> f32 {
+    crate::cloud_archetypes::archetype_plane(base_plane, PLANE_ABOVE_GROUND, lift, raise).plane_height
+}
+
 /// While the archetype march draws the clouds (Physical lighting,
 /// [`crate::cloud_archetypes::CloudMarch::Archetype`]), replace the published cloud shadow output
 /// with a 512x512 R8Unorm map composed directly from the Phase 1 `cloud_archetypes` maps at
@@ -1038,7 +1045,7 @@ fn unlifted_plane(own: bool, current: f32, remembered: Option<f32>) -> f32 {
 pub(crate) fn override_archetype_cloud_shadows(
     sky: Option<Res<crate::sky::SkyState>>,
     archetypes: Option<Res<crate::cloud_archetypes::CloudArchetypeCpuMaps>>,
-    (cover, march): (Option<Res<CloudCoverPublished>>, Option<Res<crate::cloud_archetypes::CloudMarch>>),
+    (cover, march, height): (Option<Res<CloudCoverPublished>>, Option<Res<crate::cloud_archetypes::CloudMarch>>, Option<Res<crate::cloud_height::CloudHeight>>),
     atmo: Option<Res<crate::cloud_archetypes::CloudAtmosphereState>>,
     work: Res<CloudShadowWork>,
     (time, real): (Res<Time>, Res<Time<Real>>),
@@ -1204,7 +1211,11 @@ pub(crate) fn override_archetype_cloud_shadows(
 
     // The carved map near the camera (docs/design/cloud-ground-carve.md): the fair and broken
     // clouds' columns through the march's own density, on the compute pool, beside the envelope.
-    let plane_height = base_plane + total_lift;
+    // The Cloud height row's raise (cloud_height.rs; 0 at Default), as the clouds take it
+    // (cloud_archetypes.rs `archetype_plane`), so the shadows stay under their clouds: the plane the
+    // carved columns are traced from and the one published are the raised one (#8151).
+    let raise = height.as_deref().map_or(0.0, crate::cloud_height::CloudHeight::raise);
+    let plane_height = archetype_shadow_plane(base_plane, total_lift, raise);
     let uniform = main_arch.as_deref().and_then(|m| m.drawn_uniform());
     let cam_xz = cam.single().ok().map(|t| Vec2::new(t.translation().x, t.translation().z));
     // Gated on the drawn uniform's weights, the ones `cell_sigma` reads, so the carve is on exactly
