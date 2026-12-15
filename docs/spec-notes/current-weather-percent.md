@@ -73,31 +73,30 @@ existing `GetIsCurrentWeather` precedence but do not masquerade as a measured sk
 
 ## Under a stretched fade (#5492)
 
-[design, #5492] What these readers report is the sky's own fade, so where NVForever
-lengthens a fade they follow the longer one. With the Volumetric clouds row on and the
-archetype march able to draw (Physical lighting; sky.rs `fade_cadence`,
-`SkyState::stretch_fade`), a fade to a weather of the climate or of SetWeather takes 90
-real seconds more than its WTHR record asks (docs/design/graphics-enhanced.md, "The
-length of a weather fade with the volume drawn"); a script's
-`SetWeatherTransitionTimeOverride` is taken as asked and is not lengthened. Then:
+[design, #5492: a graphics setting does not change what scripts see, the maintainer's
+decision of 15 Dec 2026] With the Volumetric clouds row on and the archetype march able to
+draw (Physical lighting), NVForever draws a weather fade 90 real seconds longer than its WTHR
+record asks (docs/design/graphics-enhanced.md, "The length of a weather fade with the volume
+drawn"). That longer fade is the picture's alone: the sky keeps two fades, the game's
+(`SkyState::prev`, `SkyState::fade`) and the drawn one (`SkyState::look`, sky.rs `Look`). Every
+reader on this page reads the game's fade, which keeps the record's timing whatever the
+graphics settings:
 
-- `GetCurrentWeatherPercent` is that fade's fraction, so it climbs over the lengthened
-  time (about 120 s for a Trans Delta 255 weather at TimeScale 30, against 30 s).
-- `IsPleasant` and `IsCloudy` are the fraction times the destination class, as above,
-  over the same lengthened time.
-- `IsRaining` and `IsSnowing`'s "settled" turn true at the incoming weather's
-  precipitation "begin fade in" share of the fade, where its rain or snow starts to fall
-  (`SkyState::precipitation_begun`, passed as `settled` by main.rs
-  `report_script_weather`), not at the fade's end; once true they stay true to the end.
-  `IsRaining` also stays true while the outgoing weather's rain still falls, to its
-  "end fade out" share.
-- The Code Mods' weather values that read the fade (codemod_weather.rs `transition`,
-  codemod_anim.rs) follow the same fraction.
+- `GetCurrentWeatherPercent` climbs over the record's length (30 s for a Trans Delta 255
+  weather at TimeScale 30), in the game clock's half-minute steps, with the rows on or off.
+- `IsPleasant` and `IsCloudy` are that fraction times the destination class, as above.
+- `IsRaining` and `IsSnowing`'s "settled" turn true when the game's fade is over, as
+  described above (main.rs `report_script_weather` passes `sky.prev.is_none()`).
+- `GetOutgoingWeather`, `GetIsCurrentWeather`, `GetCurrentSkyColor`, the stealth light
+  (detection.rs, `SkyState::color_bytes`) and the Code Mods' weather values
+  (codemod_weather.rs `transition`, outgoing weather, fog and wind, codemod_anim.rs, the
+  visual API's wind) follow the same fade.
 
-So under the stretch a script sees these values depend on a graphics row. With the row
-off, as in every preset, or without the archetype march (no Physical lighting), the fade
-keeps its record's length and every reader reports exactly as described above. None of
-this is a claim about the original's timing.
+So under the stretch a script can read a finished fade, or rain, up to 90 s before the picture
+shows it: the drawn rain, the ripples, the precipitation's sound and the lightning drawn follow
+the drawn fade [design, #5492: the pull request author's decisions, 15 Dec 2026, after the
+maintainer's decision on #8079]. A script's `SetWeatherTransitionTimeOverride` is taken as asked
+by both fades. None of this is a claim about the original's timing.
 
 ## Authored controls and qualification
 
