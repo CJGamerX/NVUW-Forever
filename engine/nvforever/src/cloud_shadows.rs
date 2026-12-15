@@ -989,7 +989,7 @@ fn unlifted_plane(own: bool, current: f32, remembered: Option<f32>) -> f32 {
 /// `ARCHETYPE_WORLD_SPAN` and identical wind drift, so ground shadows register 1:1 under the
 /// overhead clouds. While the refined march draws (or nothing volumetric does) the weather's
 /// layers stay the ground map, the producer's own output given back [design, #6078].
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn override_archetype_cloud_shadows(
     sky: Option<Res<crate::sky::SkyState>>,
     archetypes: Option<Res<crate::cloud_archetypes::CloudArchetypeCpuMaps>>,
@@ -1244,7 +1244,7 @@ fn carve_ground(
         cache.carved.job = None;
         let carved = !map.empty;
         if carved {
-            if let Some(s) = stats.as_deref_mut() {
+            if let Some(s) = stats.as_mut() {
                 if s.carved.add(map.millis) {
                     info!(
                         "cloud shadows: first carved ground map composed in {:.1} ms on {} workers ({side}x{side}, region {region}x{region}, {} samples a column, depth scale {:.2}, mean transmittance {:.3} against the envelope's {:.3})",
