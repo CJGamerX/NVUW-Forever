@@ -85,16 +85,9 @@ fn leaf_sign(frame: &DoorFrame) -> f32 {
 /// `rest` turned `angle` about the vertical line through `hinge` (Bevy
 /// space): `H + R·(rest − H)` for the translation, `R·rest.rotation` for the
 /// rotation, the scale unchanged. At angle 0, `rest` exactly.
+#[cfg(test)]
 fn leaf_transform(rest: Transform, hinge: Vec3, angle: f32) -> Transform {
-    if angle == 0.0 {
-        return rest;
-    }
-    let r = Quat::from_rotation_y(angle);
-    Transform {
-        translation: hinge + r * (rest.translation - hinge),
-        rotation: r * rest.rotation,
-        scale: rest.scale,
-    }
+    leaf_transform_in(rest, bevy::math::Affine3A::IDENTITY, hinge, angle)
 }
 
 /// On the root of a drawn door that opens in place.
@@ -236,7 +229,11 @@ pub fn pose(doors: Res<Doors>, mut rigs: Query<&mut DoorRig>, mut transforms: Qu
 /// `seamless: door ... opens a little` line; no `DoorSound` -- the
 /// activation already played the DOOR record's open sound
 /// (`nvf_play::world_sounds::objects` on `Activated`).
-pub fn ajar_leaf_pose(staged: Option<Res<Staged>>, time: Res<Time<Real>>, mut leaves: Query<(&mut AjarLeaf, &mut Transform)>) {
+/// The hinge comes from the crossing's frame in world (Bevy) space, while the leaf's
+/// `Transform` is relative to its parent (a cell placed away from the origin): the
+/// hinge is taken into the parent's space first, or the turn becomes a slide
+/// [owner playtest 2026-12-15: the door slid aside like a sliding door].
+pub fn ajar_leaf_pose(staged: Option<Res<Staged>>, time: Res<Time<Real>>, mut leaves: Query<(&mut AjarLeaf, &mut Transform, Option<&ChildOf>)>, parents: Query<&GlobalTransform>) {
     let now = time.elapsed_secs();
     let staged = staged.as_deref();
     let ajar = staged.and_then(|s| s.ajar(now));
@@ -244,7 +241,7 @@ pub fn ajar_leaf_pose(staged: Option<Res<Staged>>, time: Res<Time<Real>>, mut le
         (Some(a), Some(c)) if c.link.door == a.door => Some((leaf_hinge_free(&c.link.near).0, leaf_sign(&c.link.near))),
         _ => None,
     };
-    for (mut leaf, mut transform) in &mut leaves {
+    for (mut leaf, mut transform, parent) in &mut leaves {
         let here = ajar.filter(|a| a.door == leaf.form_id);
         if here.is_none() {
             leaf.announced = false;
@@ -260,11 +257,47 @@ pub fn ajar_leaf_pose(staged: Option<Res<Staged>>, time: Res<Time<Real>>, mut le
         if leaf.shown == Some(want) {
             continue;
         }
+        let to_parent = parent.and_then(|p| parents.get(p.parent()).ok()).map_or(bevy::math::Affine3A::IDENTITY, |g| g.affine().inverse());
         *transform = match (swing, want) {
-            (Some((hinge, _)), angle) if angle != 0.0 => leaf_transform(leaf.rest, hinge, angle),
+            (Some((hinge, _)), angle) if angle != 0.0 => leaf_transform_in(leaf.rest, to_parent, hinge, angle),
             _ => leaf.rest,
         };
         leaf.shown = Some(want);
+    }
+}
+
+/// [`leaf_transform`] with the world-space hinge and vertical axis taken into the
+/// parent's space by `to_parent` (the inverse of the parent's global affine).
+fn leaf_transform_in(rest: Transform, to_parent: bevy::math::Affine3A, hinge_world: Vec3, angle: f32) -> Transform {
+    if angle == 0.0 {
+        return rest;
+    }
+    let hinge = to_parent.transform_point3(hinge_world);
+    let axis = to_parent.transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+    let r = Quat::from_axis_angle(axis, angle);
+    Transform { translation: hinge + r * (rest.translation - hinge), rotation: r * rest.rotation, scale: rest.scale }
+}
+
+#[cfg(test)]
+mod parent_space_tests {
+    use super::*;
+    use bevy::math::Affine3A;
+
+    /// A door under a cell placed far from the origin turns about its hinge, not
+    /// slides: the hinge stays put in world space and the leaf moves only by the
+    /// swing (owner playtest 2026-12-15: it slid aside).
+    #[test]
+    fn a_door_in_an_offset_cell_turns_about_its_world_hinge() {
+        let parent = Affine3A::from_translation(Vec3::new(-67_000.0, 3_000.0, 8_000.0));
+        let hinge_world = Vec3::new(-66_950.0, 3_050.0, 8_010.0);
+        let hinge_local = parent.inverse().transform_point3(hinge_world);
+        let rest = Transform::from_translation(hinge_local + Vec3::new(-64.0, 0.0, 0.0));
+        let got = leaf_transform_in(rest, parent.inverse(), hinge_world, 0.07);
+        let world_before = parent.transform_point3(rest.translation);
+        let world_after = parent.transform_point3(got.translation);
+        let moved = (world_after - world_before).length();
+        assert!(moved < 64.0 * 0.07 * 1.01 && moved > 64.0 * 0.07 * 0.99, "moved {moved} units: a turn of 0.07 rad at 64 units, not a slide");
+        assert!((parent.transform_point3(hinge_local) - hinge_world).length() < 1e-2);
     }
 }
 
