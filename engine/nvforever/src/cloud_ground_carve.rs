@@ -1514,12 +1514,18 @@ mod tests {
         FairQuarter { map, maps, uvs, envelope, at, side: (2 * inner) as usize, carved, plain }
     }
 
-    /// The columns are traced about the anchor, not the camera: with the anchor more than a map
-    /// repeat away (1.3 and 0.4 of the 280,000-unit repeat toward +x and +z, as under a low sun or a
-    /// raised plane), every full-weight texel holds the column of its own point of the plane nearest
-    /// the anchor (`carved_t` of `column(q)`, within a byte), the shell's bend about the camera taken
-    /// there (a drop of about 17,000 units); the same texel's point nearest the camera gives another
-    /// map.
+    /// The columns are traced about the anchor, not the camera: with the anchor one map repeat
+    /// (280,000 units) from the camera, every full-weight texel holds the column of its own point
+    /// of the plane nearest the anchor (`carved_t` of `column(q)`, within a byte), the shell's bend
+    /// about the camera taken there (a drop of 280,000^2 / 2 x 4.2e6 = 9,333 units, inside the
+    /// 26,000-unit slab); the same texel's point nearest the camera gives another map. In the game
+    /// the anchor lies a repeat from the camera at Highest under a sun of about 17 degrees (83,350
+    /// cot(e) = 280,000). A whole repeat keeps the region on the quarter's own texels, which hold
+    /// cells (`the_carved_map_has_harder_patches_and_the_envelope_beyond`); this test's first cut
+    /// put it 1.3 and 0.4 of a repeat away, on another patch of the fair map, and found nothing to
+    /// carve there [hypothesis, from the arithmetic: that column's slab segment, from 18,000 units
+    /// of path before `q` to 9,100 after, samples the same heights as the quarter's, so the patch
+    /// held no cell over the threshold]. The quarter's high sun keeps the columns short.
     #[test]
     fn the_columns_are_traced_about_a_distant_anchor() {
         let (maps, u, envelope) = quarter_setup([1.0, 0.0, 0.0, 0.0], 0.25);
@@ -1527,7 +1533,7 @@ mod tests {
         let span = ARCHETYPE_WORLD_SPAN;
         let light = Vec3::new(0.3, 0.9, 0.2).normalize();
         let cam = Vec2::new(10_000.0, -20_000.0);
-        let anchor = cam + Vec2::new(1.3 * span, 0.4 * span);
+        let anchor = cam + Vec2::new(span, 0.0);
         let (cam_uv, at) = camera_texel(anchor, &u);
         let region = 192;
         let geom = ColumnGeom { cam_xz: cam, plane_y: 24_000.0, light, steps: steps_for(u.domain.y, light.y) };
@@ -1554,7 +1560,48 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(apart * 10 >= checked, "the camera's repeat gives another map: {apart} of {checked} texels differ");
+        assert!(apart * 100 >= checked && apart > 0, "the camera's repeat gives another map: {apart} of {checked} texels differ");
+    }
+
+    /// The game's geometry far from the camera: a receiver on the ground reference under the
+    /// camera, the sun at 60, 30 and 15 degrees, the plane and the bend of Default and of Highest
+    /// in fair weather (`archetype_plane`: 23,500 and 83,500 units over the reference, radii
+    /// 420,000^2 / 2H of 3.75e6 and 1.06e6). Its ray meets the bent floor where `d tan(e) = H -
+    /// d^2 / 2R`, `d = 420,000 (sqrt(T^2 + 4 H^2) - T) / 2H` with `T = 420,000 tan(e)`: at Default
+    /// 13,540, 40,330 and 84,180 units out, at Highest 47,590, 130,640 and 223,430 (the flat plane's
+    /// crossing, where `q` and the anchor lie: 13,570, 40,700, 87,700 and 48,210, 144,630, 311,630).
+    /// Since the floor meets the reference's horizontal at 420,000 units, every rising ray from the
+    /// ground meets it: the carve never loses the slab with distance. `shell_crossing` from the
+    /// receiver's `q` on the plane finds that entry behind `q` (`t0 < 0` once the floor has dropped
+    /// under the plane by more than nothing), at `above` 0, on the receiver's own ray, and the exit
+    /// after it.
+    #[test]
+    fn the_column_finds_the_bent_slab_far_from_the_camera() {
+        use crate::cloud_archetypes::{archetype_plane, FAIR_ALTITUDE_LIFT};
+        use crate::cloud_shadows::PLANE_ABOVE_GROUND;
+        let cases = [(1.0f32, [13_540.0f32, 40_330.0, 84_180.0]), (4.0, [47_590.0, 130_640.0, 223_430.0])];
+        for (factor, entries) in cases {
+            let raise = crate::cloud_height::raise_for(factor, PLANE_ABOVE_GROUND);
+            let p = archetype_plane(PLANE_ABOVE_GROUND, PLANE_ABOVE_GROUND, FAIR_ALTITUDE_LIFT, raise);
+            let u = CloudArchetypeUniform { domain: Vec4::new(p.plane_height, 26_000.0, p.shell_radius, 620_000.0), ..plain_uniform() };
+            for (deg, entry) in [60.0f32, 30.0, 15.0].into_iter().zip(entries) {
+                let e = deg.to_radians();
+                let light = Vec3::new(e.cos(), e.sin(), 0.0);
+                let dir = column_dir(light);
+                let q = region_anchor(Vec3::ZERO, light, p.plane_height, 0.0);
+                let geom = ColumnGeom { cam_xz: Vec2::ZERO, plane_y: p.plane_height, light, steps: steps_for(u.domain.y, light.y) };
+                let (t0, t1) = (shell_crossing(&u, q, &geom, dir, 0.0), shell_crossing(&u, q, &geom, dir, u.domain.y));
+                let at = |t: f32| Vec3::new(q.x + dir.x * t, p.plane_height + dir.y * t, q.y + dir.z * t);
+                let above = |v: Vec3| v.y - u.domain.x + (v.x * v.x + v.z * v.z) / (2.0 * u.domain.z);
+                let (enter, leave) = (at(t0), at(t1));
+                let terms = format!("x{factor} at {deg} degrees: t0 {t0}, t1 {t1}, enter {enter}");
+                assert!(t0 < 0.0 && t0 < t1, "{terms}");
+                assert!(above(enter).abs() < 2.0 && (above(leave) - u.domain.y).abs() < 2.0, "{terms}");
+                // On the receiver's ray (it starts at the origin, on the ground) and above the ground.
+                assert!(enter.y > 0.0 && (enter.x * light.y - enter.y * light.x).abs() < 1.0 && enter.z.abs() < 1e-3, "{terms}");
+                assert!((enter.x - entry).abs() < 0.005 * entry, "{terms}: the floor met {} units out, worked {entry}", enter.x);
+            }
+        }
     }
 
     /// A field's mean absolute step between neighbouring texels (across and down) and its mean

@@ -335,8 +335,8 @@ the head before it); at 12:00 114 to 176 ms.
   `the_carve_follows_the_cloud_height_row` (the raised plane, below: "Cloud height (#8151) merged
   in"),
   `the_region_follows_where_the_ground_reads_the_map` and
-  `the_ground_under_the_camera_reads_the_full_carve`, `the_columns_are_traced_about_a_distant_anchor`
-  (the region's anchor, below),
+  `the_ground_under_the_camera_reads_the_full_carve`, `the_columns_are_traced_about_a_distant_anchor`,
+  `the_column_finds_the_bent_slab_far_from_the_camera` (the region's anchor, below),
   cloud_shadows.rs `the_carved_map_is_held_on_a_snaps_frame_in_source_order`,
   `a_failed_carve_taken_by_a_forget_still_ends_the_carve`,
   `the_aids_parse` (cloud_archetypes.rs: `a_frozen_clock_snaps_every_frame_but_only_a_change_counts`),
@@ -515,9 +515,28 @@ A camera at or above the plane (a free or photo camera) takes the height from th
 ground reference (the plane's base less its height over it, `base_plane - plane_above_ground()`), so
 the region follows the ground under it, not its own x, z (`region_anchor`'s `ground_y`; tested in
 `the_region_follows_where_the_ground_reads_the_map`). `the_columns_are_traced_about_a_distant_anchor`
-pins the columns' base: with the anchor 1.3 and 0.4 of a repeat from the camera, every full-weight
+pins the columns' base: with the anchor a repeat (280,000 units) from the camera, every full-weight
 texel holds `column(q)` for its point of the plane nearest the anchor (the bend about the camera
 taken there), and the point nearest the camera would give another map.
+
+**Far from the camera the column still finds the slab** [worked out 15 Dec 2026; pinned by
+`the_column_finds_the_bent_slab_far_from_the_camera`]. A receiver on the ground reference under the
+camera has its ray meet the bent floor where `d tan(e) = H - d^2 / 2R`; with `R = 420,000^2 / 2H`
+(`archetype_plane`) that is `d = 420,000 (sqrt(T^2 + 4 H^2) - T) / 2H`, `T = 420,000 tan(e)`. Fair
+weather, Default (H 23,500): 13,540, 40,330 and 84,180 units out at 60, 30 and 15 degrees; Highest
+(H 83,500): 47,590, 130,640 and 223,430. The flat plane's crossing, where `q` and the anchor lie,
+is farther (Default 13,570, 40,700, 87,700; Highest 48,210, 144,630, 311,630), so the floor has
+dropped under the plane at `q` (by `d^2 / 2R`, 45,970 at Highest and 15 degrees, more than the
+26,000-unit slab: the whole segment then lies behind `q`), and `shell_crossing` finds the entry
+behind `q` (`t0 < 0`), on the receiver's own ray. The floor meets the reference's horizontal at
+420,000 units, so every rising ray from the ground meets it: there is no distance at which the carve
+loses the slab. The column is the receiver's own ray through the march's density, so it meets the
+cells the drawn clouds have there. Two differences remain [read from the code, not measured]: the
+carve reads the maps' and the shape noise's first level where the march, beyond 220,000 and about
+80,000 units from the camera, reads coarser ones (the same cells, less detail); and the envelope
+beyond the region places a cloud straight over its point of the flat plane, while with the bend the
+ray meets it up to 88,000 units nearer the camera (Highest, 15 degrees), so across the band the
+carve and the envelope disagree about where the far clouds are. Not changed.
 
 Known limit, under the held sine [read from the code and worked out, 15 Dec 2026; not seen in a
 still]: the anchor holds the light's sine at 0.10 (`LY_MIN`, the column's floor) but the receivers
