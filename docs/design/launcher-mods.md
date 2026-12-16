@@ -42,7 +42,10 @@ come from MO2; its code does not. Only this page changes.
   numbers it [hypothesis: to confirm on a running MO2]); a higher number sits lower and wins. A locked mod or a mod with a problem gets
   an icon, and the details are in its tooltip. Separators are written as MO2's
   `Name_separator`. They can collapse, and dragging one moves its group with it. Dragging
-  works only while the list is in priority order.
+  works only while the list is in priority order. The right-click menu of any row can
+  also collapse or expand every separator at once, the ones a filter hides too; whether
+  each one is collapsed is kept in the lock file beside the list (`mod-locks.txt`, or a
+  profile's `locks.txt`), not in the list itself.
 - **Search.** The search box matches name, type, tag and note. A filter list beside it
   picks All, On, Off, Conflicts or Has plugin.
 - **Tabs.**
@@ -129,6 +132,23 @@ come from MO2; its code does not. Only this page changes.
     only once the new copy is complete, after a journal is written; a launcher start puts
     it back if the swap was cut off, and removes dead copies
     ([mod-folders.md](mod-folders.md), "Folders that are never mods").
+
+### Selection (X2)
+
+`[design]` The mod list selects like a file manager's list (`src/mod_select.rs`):
+
+- A plain click selects that mod alone and makes it the anchor.
+- Ctrl (Cmd on macOS) + click adds the mod to the selection or takes it out, and makes it the anchor.
+- Shift + click selects the visible mods between the anchor and the clicked mod, in either
+  direction. Separators and rows hidden by the search or the filter are skipped. The anchor
+  stays, so a second Shift + click grows or shrinks the range from the same mod. Without a
+  visible anchor it selects the clicked mod alone.
+- Ctrl + Shift + click adds that range to the selection.
+- A right click on a mod outside the selection selects it alone; on a selected mod it keeps
+  the selection.
+- A click no longer filters the Plugins tab. The mod's context menu has **Show only its
+  plugins** (**Show all plugins** while it is the one shown); the Plugins tab's **Show every
+  plugin** button still clears it.
 
 The page is `mods_page` in `src/app.rs`; the tabs, the split and the log's line count are
 its constants there.

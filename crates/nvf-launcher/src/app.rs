@@ -438,8 +438,8 @@ pub struct App {
     plugin_ticks: HashMap<String, HashSet<String>>,
     /// The mod list before the last drag.
     drag_undo: Option<Vec<ModRow>>,
-    /// Mods in the multi-select. Ctrl-click adds one.
-    mod_selected: HashSet<String>,
+    /// Mods in the multi-select and the anchor a Shift+click range grows from (click, Ctrl+click, Shift+click).
+    mod_selected: crate::mod_select::ModSelection,
     /// Plugins in the multi-select. Ctrl-click adds one.
     plugin_selected: HashSet<String>,
     /// 0 all, 1 ticked, 2 unticked, 3 has an overwrite, 4 has a plugin.
@@ -502,6 +502,9 @@ pub struct App {
     monitors: Vec<crate::display::Monitor>,
     /// This PC's graphics cards, for the GPU row (asked once at start, src/gpu.rs, #6636).
     gpus: Vec<nvf_settings_layout::gpu::Gpu>,
+    /// This Windows build runs under Wine or Proton (src/wine.rs), for the ray-traced rows'
+    /// known-crash hint (#8367).
+    under_wine: bool,
     /// The Language list (the language files found at start).
     languages: Vec<crate::display::Choice>,
     /// "Delete them now": asking first, then the request's answer.
@@ -727,10 +730,14 @@ enum ModAct {
     Tags(usize),
     /// Fold or open the separator on this row.
     Fold(usize),
+    /// Collapse (true) or expand (false) every separator in the list, hidden ones too.
+    FoldAll(bool),
     /// Pick the colour of the separator on this row.
     Colour(usize),
     /// Put the mod list back to how it was before the last drag.
     Undo,
+    /// Show only this mod's plugins on the Plugins tab, or every plugin again.
+    FilterPlugins(usize),
     /// Enable or disable every mod in the multi-select.
     SetSelected(bool),
     /// A dated copy of the mod list and the load order. Not a copy of the mod files.
@@ -1106,7 +1113,7 @@ impl App {
             saved_lists: String::new(),
             plugin_ticks: HashMap::new(),
             drag_undo: None,
-            mod_selected: HashSet::new(),
+            mod_selected: crate::mod_select::ModSelection::default(),
             plugin_selected: HashSet::new(),
             mod_filter: 0,
             play_dirty_ask: false,
@@ -1139,6 +1146,7 @@ impl App {
             bar_h: 56.0,
             monitors: crate::display::monitors(),
             gpus: crate::gpu::adapters(),
+            under_wine: crate::wine::under_wine(),
             languages: crate::display::language_choices(&fnv_util::words::dirs(
                 std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).as_deref(),
                 EngineHome::user().map(|h| h.root).as_deref(),
@@ -3402,7 +3410,14 @@ impl App {
                         }
                         heading = Some(r.heading.clone());
                     }
-                    self.setting_row(ui, &r.key, &r.label, &r.note, r.kind.as_ref(), greyed.as_deref());
+                    // The ray-traced rows where the game's known-crash rule may refuse them
+                    // (#8367): a line under the note, the row not greyed.
+                    let note = match self.known_crash_hint(&r.key) {
+                        Some(hint) if r.note.is_empty() => hint,
+                        Some(hint) => format!("{}\n{hint}", r.note),
+                        None => r.note.clone(),
+                    };
+                    self.setting_row(ui, &r.key, &r.label, &note, r.kind.as_ref(), greyed.as_deref());
                 }
             }
         });
@@ -3989,6 +4004,19 @@ impl App {
     }
 
     /// The value of `key` as the page shows it now: an unsaved change, else the INI's.
+    /// The known-crash hint for row `key` (nvf_settings_layout `known_crash`, #8367): one of the
+    /// four ray-traced rows, on a Windows build not under Wine, the player's key not on, and the
+    /// card the game will use AMD's.
+    fn known_crash_hint(&self, key: &str) -> Option<String> {
+        use nvf_settings_layout::known_crash;
+        if !known_crash::ROWS.contains(&key) {
+            return None;
+        }
+        let key_on = self.current(known_crash::KEY).as_deref().and_then(nvf_settings_layout::parse_switch) == Some(true);
+        let choice = self.current(nvf_settings_layout::gpu::KEY).unwrap_or_default();
+        known_crash::hint_applies(cfg!(windows), self.under_wine, key_on, &self.gpus, &choice).then(known_crash::hint)
+    }
+
     fn current(&self, key: &str) -> Option<String> {
         self.edits.get(key).or_else(|| self.stored.get(key)).cloned()
     }
@@ -4094,6 +4122,8 @@ impl App {
         }
         self.mods = std::fs::read_to_string(home.plugins_file()).ok().map(|t| plugins::PluginList::parse(&t));
         self.mod_rows = load_mod_rows(&home);
+        let known: HashSet<String> = self.mod_rows.iter().map(|r| r.name.clone()).collect();
+        self.mod_selected.retain_known(&known);
         let listed = std::fs::read_to_string(home.root.join("mod-order.txt")).unwrap_or_default();
         for row in fnv_install::mod_order::read_mod_order(&listed) {
             if !row.separator && fnv_install::plugins::not_a_mod_folder(&row.name) && self.not_mods_logged.insert(row.name.to_ascii_lowercase()) {
@@ -4568,16 +4598,14 @@ impl App {
             ui.label(RichText::new("Winner").small().color(theme::p().winner));
             ui.label(RichText::new("beats").small().color(theme::p().weak)).on_hover_text("A lower mod in the list wins a loose file it shares with a higher one. Expand a line for the files.");
             ui.label(RichText::new("losers").small().color(theme::p().loser));
-            ui.checkbox(&mut self.conflicts_selected_only, "Selected mods only").on_hover_text("Only the mods selected in the list (Ctrl-click picks more than one).");
+            ui.checkbox(&mut self.conflicts_selected_only, "Selected mods only").on_hover_text("Only the mods selected in the list (Ctrl-click adds one, Shift-click picks a range).");
         });
         let order: Vec<&str> = self.mod_rows.iter().map(|r| r.name.as_str()).collect();
         let place = |m: &str| order.iter().position(|n| *n == m).unwrap_or(usize::MAX);
         let mut winners: Vec<&String> = self.clashes.iter().filter(|(_, notes)| notes.iter().any(|n| n.wins)).map(|(name, _)| name).collect();
         winners.sort_by_key(|m| place(m));
         let only: Option<HashSet<String>> = self.conflicts_selected_only.then(|| {
-            let mut picked = self.mod_selected.clone();
-            picked.extend(self.plugin_only_folder.clone());
-            picked
+            self.mod_selected.selected.clone()
         });
         let mut copied: Option<String> = None;
         egui::ScrollArea::both().id_salt("conflict-rows").auto_shrink([false, false]).show(ui, |ui| {
@@ -5658,8 +5686,8 @@ impl App {
                                 let label = ui.add(egui::Label::new(RichText::new(format!("— {name}")).color(colour)).truncate());
                                 label.on_hover_text("Separator. Not a mod. Double-click to rename it; drag it to move its group.");
                                 if group > 0 {
-                                    let text = if folded { format!("{group} folded") } else { format!("{group} mods") };
-                                    let why = if folded { "The mods under this separator are hidden. Click the triangle to show them." } else { "The mods under this separator." };
+                                    let text = if folded { format!("{group} collapsed") } else { format!("{group} mods") };
+                                    let why = if folded { "The mods under this separator are hidden. Click the arrow to expand it." } else { "The mods under this separator. Click the arrow to collapse it." };
                                     ui.label(RichText::new(text).small().color(theme::p().weak)).on_hover_text(why);
                                 }
                             } else {
@@ -5736,27 +5764,20 @@ impl App {
                 let resp = row.response;
                 let shared = self.shared_paths(&name);
                 let folded = self.mod_rows[i].collapsed;
+                let fold_all = (self.mod_rows.iter().any(|r| r.separator && !r.collapsed), self.mod_rows.iter().any(|r| r.separator && r.collapsed));
                 resp.container_context_menu(|ui| {
-                    Self::mod_row_menu(ui, on, i, n, !shared.is_empty(), locked, separator, folded, &shared, self.drag_undo.is_some(), &mut menu);
+                    Self::mod_row_menu(ui, on, i, n, !shared.is_empty(), locked, separator, folded, fold_all, self.plugin_only_folder.as_deref() == Some(name.as_str()), &shared, self.drag_undo.is_some(), &mut menu);
                 });
-                if resp.secondary_clicked() && !separator && !self.mod_selected.contains(&name) {
-                    self.mod_selected.clear();
-                    self.mod_selected.insert(name.clone());
+                if resp.secondary_clicked() && !separator {
+                    self.mod_selected.right_click(&name);
                 }
                 if separator && resp.double_clicked() {
                     menu = Some(ModAct::RenameSeparator(i));
                 }
                 if resp.clicked() && !separator {
-                    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                    if ctrl {
-                        if !self.mod_selected.insert(name.clone()) {
-                            self.mod_selected.remove(&name);
-                        }
-                    } else if self.plugin_only_folder.as_deref() == Some(name.as_str()) {
-                        self.plugin_only_folder = None;
-                    } else {
-                        self.plugin_only_folder = Some(name.clone());
-                    }
+                    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+                    let visible: Vec<&str> = (0..n).filter(|&j| !self.mod_rows[j].separator && self.mod_row_visible(j, &mod_find)).map(|j| self.mod_rows[j].name.as_str()).collect();
+                    self.mod_selected.click(crate::mod_select::ClickKind::from_modifiers(ctrl, shift), &name, &visible);
                 }
                 if resp.drag_started_by(egui::PointerButton::Primary) && mod_find.is_empty() && self.mod_filter == 0 && !locked {
                     self.mod_drag = Some(i);
@@ -7047,7 +7068,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mod_row_menu(ui: &mut egui::Ui, _on: bool, index: usize, count: usize, shared: bool, locked: bool, separator: bool, folded: bool, paths: &str, can_undo: bool, act: &mut Option<ModAct>) {
+    fn mod_row_menu(ui: &mut egui::Ui, _on: bool, index: usize, count: usize, shared: bool, locked: bool, separator: bool, folded: bool, fold_all: (bool, bool), filtering: bool, paths: &str, can_undo: bool, act: &mut Option<ModAct>) {
         if can_undo && ui.button("Undo last drag").clicked() {
             *act = Some(ModAct::Undo);
             ui.close();
@@ -7065,10 +7086,11 @@ impl App {
                 *act = Some(ModAct::MakeBelow(index));
                 ui.close();
             }
-            if ui.button(if folded { "Show group" } else { "Fold group" }).on_hover_text("Or click the triangle on the row.").clicked() {
+            if ui.button(if folded { "Expand separator" } else { "Collapse separator" }).on_hover_text("Or click the arrow on the row.").clicked() {
                 *act = Some(ModAct::Fold(index));
                 ui.close();
             }
+            Self::fold_all_items(ui, fold_all, act);
             if ui.button("Colour…").on_hover_text("This separator's own colour. Default is the page's gold.").clicked() {
                 *act = Some(ModAct::Colour(index));
                 ui.close();
@@ -7089,6 +7111,10 @@ impl App {
         }
         if ui.button("Disable selected").clicked() {
             *act = Some(ModAct::SetSelected(false));
+            ui.close();
+        }
+        if ui.button(if filtering { "Show all plugins" } else { "Show only its plugins" }).on_hover_text("Limits the Plugins tab to the plugins in this mod's folder.").clicked() {
+            *act = Some(ModAct::FilterPlugins(index));
             ui.close();
         }
         if ui.button("Rename mod…").clicked() {
@@ -7149,11 +7175,32 @@ impl App {
             *act = Some(ModAct::Separator(index, false));
             ui.close();
         }
+        ui.separator();
+        Self::fold_all_items(ui, fold_all, act);
+    }
+
+    /// The menu's "Collapse all separators" and "Expand all separators". `can` says whether
+    /// any separator is open (collapse) and whether any is collapsed (expand); an item that
+    /// would change nothing is greyed. Both act on the whole list, filtered-out rows too.
+    fn fold_all_items(ui: &mut egui::Ui, can: (bool, bool), act: &mut Option<ModAct>) {
+        if ui.add_enabled(can.0, egui::Button::new("Collapse all separators")).on_hover_text("Every separator in the list, also the ones a filter hides.").clicked() {
+            *act = Some(ModAct::FoldAll(true));
+            ui.close();
+        }
+        if ui.add_enabled(can.1, egui::Button::new("Expand all separators")).on_hover_text("Every separator in the list, also the ones a filter hides.").clicked() {
+            *act = Some(ModAct::FoldAll(false));
+            ui.close();
+        }
     }
 
     fn apply_mod_act(&mut self, act: ModAct) {
         match act {
             ModAct::Open(index) => self.open_mod_folder(index),
+            ModAct::FilterPlugins(index) => {
+                if let Some(name) = self.mod_rows.get(index).map(|r| r.name.clone()) {
+                    self.plugin_only_folder = if self.plugin_only_folder.as_deref() == Some(name.as_str()) { None } else { Some(name) };
+                }
+            }
             ModAct::Top(index) => self.move_mod_row(index, 0),
             ModAct::Bottom(index) => {
                 let last = self.mod_rows.len().saturating_sub(1);
@@ -7221,6 +7268,11 @@ impl App {
             ModAct::Fold(index) => {
                 if let Some(row) = self.mod_rows.get_mut(index).filter(|r| r.separator) {
                     row.collapsed = !row.collapsed;
+                    self.mods_dirty = true;
+                }
+            }
+            ModAct::FoldAll(collapsed) => {
+                if fold_all(&mut self.mod_rows, collapsed) {
                     self.mods_dirty = true;
                 }
             }
@@ -7384,6 +7436,7 @@ impl App {
                 let not_rewritten = self.rename_in_saved_lists(&home, &from, &to);
                 self.forget_mod_plugins(&from);
                 self.mod_rows[index].name = to.clone();
+                self.mod_selected.rename(&from, &to);
                 if self.plugin_only_folder.as_deref() == Some(from.as_str()) {
                     self.plugin_only_folder = Some(to.clone());
                 }
@@ -8289,7 +8342,7 @@ impl App {
     }
 
     fn remove_selected_mods(&mut self) {
-        let names = self.mod_selected.clone();
+        let names = self.mod_selected.selected.clone();
         let indexes: Vec<usize> = self.mod_rows.iter().enumerate().filter(|(_, r)| names.contains(&r.name)).map(|(i, _)| i).collect();
         for index in indexes.into_iter().rev() {
             self.recycle_mod_at(index);
@@ -10286,6 +10339,17 @@ fn folded_below(rows: &[ModRow], index: usize) -> bool {
     rows.get(index).is_some_and(|r| !r.separator) && rows[..index.min(rows.len())].iter().rev().find(|r| r.separator).is_some_and(|sep| sep.collapsed)
 }
 
+/// Collapses (`collapsed` true) or expands every separator in `rows`; mods are left as
+/// they are. Whether any separator changed.
+fn fold_all(rows: &mut [ModRow], collapsed: bool) -> bool {
+    let mut changed = false;
+    for row in rows.iter_mut().filter(|r| r.separator && r.collapsed != collapsed) {
+        row.collapsed = collapsed;
+        changed = true;
+    }
+    changed
+}
+
 /// `rows` with the separator at `from` and the mods under it moved to the gap before row
 /// `gap` (0 to `rows.len()`, both taken from the list as it is on the page). A drop inside
 /// its own group leaves the list as it is. Locked mods inside the group move with it: the
@@ -11384,6 +11448,29 @@ mod tests {
         assert!(!folded_below(&rows, 0));
         let shown = vec![sep("Top", false), ModRow::module("A", true), sep("Next", false), ModRow::module("C", true)];
         assert!(!folded_below(&shown, 3));
+    }
+
+    #[test]
+    fn collapse_and_expand_all_touch_only_separators() {
+        let sep = |name: &str, folded: bool| ModRow { name: name.into(), on: false, separator: true, locked: false, colour: None, collapsed: folded };
+        // No separators: nothing to do either way.
+        let mut mods = vec![ModRow::module("A", true), ModRow::module("B", false)];
+        let before = mods.clone();
+        assert!(!fold_all(&mut mods, true));
+        assert!(!fold_all(&mut mods, false));
+        assert_eq!(mods, before);
+        // Mixed: collapse all changes only the open separator, mods and order stay.
+        let mut rows = vec![sep("Top", false), ModRow::module("A", true), sep("Next", true), ModRow::module("C", false)];
+        let before = rows.clone();
+        assert!(fold_all(&mut rows, true));
+        assert!(rows.iter().filter(|r| r.separator).all(|r| r.collapsed));
+        assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.on, r.locked)).collect::<Vec<_>>(), before.iter().map(|r| (r.name.as_str(), r.on, r.locked)).collect::<Vec<_>>());
+        assert!(rows.iter().filter(|r| !r.separator).all(|r| !r.collapsed));
+        // Already all collapsed: no change. Expand all then opens every one.
+        assert!(!fold_all(&mut rows, true));
+        assert!(fold_all(&mut rows, false));
+        assert!(rows.iter().all(|r| !r.collapsed));
+        assert!(!fold_all(&mut rows, false));
     }
 
     #[test]
