@@ -612,6 +612,23 @@ pub fn enable_foliage_canopy(descriptor: &mut RenderPipelineDescriptor) {
 /// takes it by [`reads_rtgi_volume`].
 pub const RTGI_VOLUME_DEF: &str = "NVF_RTGI_VOLUME";
 
+// [design] Faithful keeps the original global layout and composed shader.
+// The other looks can use wet ground even without the contact-ray pass.
+const RTGI_WEATHER_DEF: &str = "NVF_RTGI_SURFACE_WEATHER";
+static RTGI_WEATHER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Fix the bounce look before specializing NIF or landscape pipelines.
+pub fn set_rtgi_surface_weather(enabled: bool) {
+    let _ = RTGI_WEATHER.set(enabled);
+}
+
+fn push_rtgi_defs(defs: &mut Vec<ShaderDefVal>) {
+    defs.push(RTGI_VOLUME_DEF.into());
+    if RTGI_WEATHER.get() == Some(&true) {
+        defs.push(RTGI_WEATHER_DEF.into());
+    }
+}
+
 /// Whether the main-pass pipeline of a NIF surface reads the probe volume of a view that has
 /// one ([`MeshPipelineKey::NVF_RTGI_VOLUME`]): every opaque or alpha-tested shape of the world,
 /// solid decals and actors among them. Told by the material and the blend bits, not by the
@@ -633,7 +650,7 @@ fn rtgi_volume_opt_in(descriptor: &mut RenderPipelineDescriptor, surface: &NifSu
         return;
     }
     if let Some(fragment) = descriptor.fragment.as_mut() {
-        fragment.shader_defs.push(RTGI_VOLUME_DEF.into());
+        push_rtgi_defs(&mut fragment.shader_defs);
     }
 }
 
@@ -668,7 +685,7 @@ pub fn rtgi_ground_opt_in(descriptor: &mut RenderPipelineDescriptor, mesh_key: M
         return;
     }
     if let Some(fragment) = descriptor.fragment.as_mut() {
-        fragment.shader_defs.push(RTGI_VOLUME_DEF.into());
+        push_rtgi_defs(&mut fragment.shader_defs);
     }
 }
 
@@ -865,7 +882,7 @@ fn blended_discard(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshPipe
 /// partly the landscape's: nif_surface_blend.rs).
 pub(crate) fn rtgi_volume_opt_out(descriptor: &mut RenderPipelineDescriptor) {
     if let Some(fragment) = descriptor.fragment.as_mut() {
-        fragment.shader_defs.retain(|d| *d != ShaderDefVal::from(RTGI_VOLUME_DEF));
+        fragment.shader_defs.retain(|d| *d != ShaderDefVal::from(RTGI_VOLUME_DEF) && *d != ShaderDefVal::from(RTGI_WEATHER_DEF));
     }
 }
 
