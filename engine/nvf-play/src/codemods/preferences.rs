@@ -212,4 +212,29 @@ mod launcher_tests {
         assert!(!ini.enabled("top-mod", "events"));
         assert!(!ini.enabled("other-mod", ""));
     }
+
+    /// The approval text is the game's `permissions()`; the launcher's twin
+    /// (nvf-launcher `codemods/needs/tests.rs`, `the_approval_is_written_in_the_games_order`)
+    /// holds its own to the same text.
+    #[test]
+    fn the_approval_is_written_in_the_games_order() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("codemods/twin-mod");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("mod.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+        std::fs::write(
+            folder.join("codemod.toml"),
+            concat!(
+                "id = \"twin-mod\"\nname = \"Twin\"\nversion = \"1.0.0\"\napi = \"0.1\"\n",
+                "component = \"mod.wasm\"\nfunction-prefix = \"Twin_\"\nauthors = [\"A\"]\n",
+                "license = \"MIT\"\ndescription = \"Twin\"\n",
+                "permissions = [\"save\", \"game.read\", \"events\"]\n",
+            ),
+        )
+        .unwrap();
+        let found =
+            fnv_codemod::discover_with_home(Some(home.path()), None, &Default::default()).unwrap();
+        let package = found.packages.get("twin-mod").expect("discovered");
+        assert_eq!(crate::codemods::permissions(package), "events, game.read, save");
+    }
 }
