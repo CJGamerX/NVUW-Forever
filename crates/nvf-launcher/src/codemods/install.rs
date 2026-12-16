@@ -1,4 +1,4 @@
-use super::*;
+use super::{needs, *};
 use fnv_install::{guard_write, ini_get, ini_pairs, ini_set, plugins, EngineHome, GameInstall};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -114,14 +114,45 @@ impl Receipt {
     }
 }
 
+/// Where an installed package lies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Origin {
+    /// In the home's `codemods/`, put there by the browser.
+    Browser,
+    /// In the home's `codemods/`, copied in by hand.
+    ByHand,
+    /// In `Data/NVForever/CodeMods`.
+    Data,
+    /// In an enabled mod of the Mods page.
+    Mod(String),
+}
+
+/// An installed package, as its own manifest describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Package {
+    pub(super) name: String,
+    pub(super) version: String,
+    pub(super) authors: Vec<String>,
+    pub(super) description: String,
+    pub(super) permissions: BTreeSet<String>,
+    pub(super) required: Vec<Requirement>,
+    pub(super) optional: Vec<Requirement>,
+    pub(super) after: Vec<String>,
+    pub(super) origin: Origin,
+    /// Why the game cannot take this package.
+    pub(super) broken: Option<String>,
+}
+
 pub(super) struct Local {
     pub(super) installed: BTreeMap<String, Option<Receipt>>,
-    /// The permissions each installed package's own manifest asks for.
-    pub(super) permissions: BTreeMap<String, BTreeSet<String>>,
-    versions: BTreeMap<String, String>,
-    enabled: BTreeSet<String>,
+    /// Each installed mod as the game finds it: a later layer's copy over `Data`'s, the
+    /// home's over both.
+    pub(super) packages: BTreeMap<String, Package>,
     plugins: BTreeSet<String>,
-    switches: String,
+    /// `codemods.ini` as text.
+    pub(super) switches: String,
+    /// NVForever.ini's switch for all code mods.
+    pub(super) all_on: bool,
 }
 
 impl Local {
@@ -132,50 +163,90 @@ impl Local {
     ) -> Result<Self, String> {
         let mut local = Self {
             installed: BTreeMap::new(),
-            permissions: BTreeMap::new(),
-            versions: BTreeMap::new(),
-            enabled: BTreeSet::new(),
+            packages: BTreeMap::new(),
             plugins: active_plugins,
             switches: switches(home).map_err(string)?,
+            all_on: needs::all_on(&ini_text(home).map_err(string)?),
         };
         if let Some(folder) = data.and_then(data_codemods) {
-            local.scan(&folder, false)?;
+            local.scan_layer(&folder, &Origin::Data)?;
         }
-        local.scan(&home.root.join("codemods"), true)?;
+        // Under Mod Organizer 2 the game uses none of the launcher's mods (#6738).
+        if !fnv_install::mo2::usvfs_loaded() {
+            let mods = home.mods();
+            for layer in plugins::mod_content_layers(&mods) {
+                let folder = match layer.parent() {
+                    Some(parent) if parent != mods => parent,
+                    _ => layer.as_path(),
+                };
+                let name = folder.file_name().unwrap_or_default().to_string_lossy();
+                if let Some(codemods) = data_codemods(&layer) {
+                    local.scan_layer(&codemods, &Origin::Mod(name.into_owned()))?;
+                }
+            }
+        }
+        local.scan_home(&home.root.join("codemods"))?;
         Ok(local)
     }
 
-    fn scan(&mut self, root: &Path, owned: bool) -> Result<(), String> {
+    fn add(&mut self, id: String, package: Package) {
+        // A copy the game cannot take leaves an earlier readable one in use.
+        if package.broken.is_some() && self.package(&id).is_some() {
+            return;
+        }
+        self.packages.insert(id, package);
+    }
+
+    /// A `NVForever/CodeMods` folder of `Data` or of a mod: what has a `codemod.toml`. The
+    /// game's file index folds names to lower case.
+    fn scan_layer(&mut self, root: &Path, origin: &Origin) -> Result<(), String> {
+        let Ok(entries) = fs::read_dir(root) else {
+            return Ok(());
+        };
+        for entry in entries {
+            let path = entry.map_err(string)?.path();
+            let Some(manifest) = fnv_install::child_ci(&path, "codemod.toml") else {
+                continue;
+            };
+            let id = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            let mut bytes = Vec::new();
+            let text = File::open(manifest)
+                .and_then(|file| file.take(MANIFEST + 1).read_to_end(&mut bytes))
+                .map_err(string);
+            let present = text.and_then(|size| {
+                if size as u64 > MANIFEST {
+                    return Err("codemod.toml is too large.".into());
+                }
+                parse_present(&bytes)
+            });
+            let package = package(&id, present, origin.clone());
+            self.installed.insert(id.clone(), None);
+            self.add(id, package);
+        }
+        Ok(())
+    }
+
+    /// The home's `codemods/`: every folder is a package to the game.
+    fn scan_home(&mut self, root: &Path) -> Result<(), String> {
         if !directory_exists(root).map_err(string)? {
             return Ok(());
         }
         for entry in fs::read_dir(root).map_err(string)? {
             let entry = entry.map_err(string)?;
             let id = entry.file_name().to_string_lossy().into_owned();
-            if !valid_id(&id) || !entry.file_type().map_err(string)?.is_dir() {
+            if id.starts_with('.') || !entry.file_type().map_err(string)?.is_dir() {
                 continue;
             }
             let path = entry.path();
-            if owned {
-                self.versions.remove(&id);
-                self.enabled.remove(&id);
-                self.permissions.remove(&id);
-            }
-            if let Some(present) = read_present(&path)
-                .ok()
-                .filter(|m| id == m.id && APIS.contains(&m.api.as_str()))
-            {
-                if switched_on(&self.switches, &id, &present.permissions) {
-                    self.enabled.insert(id.clone());
-                }
-                self.versions.insert(id.clone(), present.version);
-                self.permissions.insert(id.clone(), present.permissions);
-            }
-            if owned {
-                self.installed.insert(id, receipt(&path).unwrap_or(None));
+            let receipt = receipt(&path).unwrap_or(None);
+            let origin = if receipt.is_some() {
+                Origin::Browser
             } else {
-                self.installed.insert(id, None);
-            }
+                Origin::ByHand
+            };
+            let package = package(&id, read_present(&path), origin);
+            self.installed.insert(id.clone(), receipt);
+            self.add(id, package);
         }
         Ok(())
     }
@@ -184,9 +255,8 @@ impl Local {
         let mut warnings = Vec::new();
         for r in &release.requires {
             let found = self
-                .versions
-                .get(&r.id)
-                .and_then(|v| version::Version::parse(v));
+                .package(&r.id)
+                .and_then(|p| version::Version::parse(&p.version));
             let matches = found
                 .zip(version::Requirement::parse(&r.version))
                 .is_some_and(|(version, requirement)| requirement.matches(version));
@@ -195,7 +265,7 @@ impl Local {
                     "Required code mod missing or incompatible: {} ({})",
                     r.id, r.version
                 ));
-            } else if !self.enabled.contains(&r.id) {
+            } else if !self.is_on(&r.id) {
                 warnings.push(format!("Required code mod is disabled: {}", r.id));
             }
         }
@@ -208,19 +278,6 @@ impl Local {
         }
         warnings
     }
-}
-
-/// On for the game: switched on, with exactly its present permissions accepted. The last
-/// entry counts, as in the game's reader.
-fn switched_on(switches: &str, id: &str, permissions: &BTreeSet<String>) -> bool {
-    let last = |section| {
-        ini_pairs(switches, section)
-            .into_iter()
-            .rfind(|(key, _)| key == id)
-            .map(|(_, value)| value)
-    };
-    let wanted = permissions.iter().cloned().collect::<Vec<_>>().join(", ");
-    last("CodeMods").as_deref() == Some("1") && last("CodeModPermissions") == Some(wanted)
 }
 
 pub(super) fn game_install(ini: &str) -> Option<GameInstall> {
@@ -320,6 +377,7 @@ pub(super) fn install(
     release: &Release,
     previous: Option<&Receipt>,
     pin: bool,
+    may_change: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     prepare(repo, id, release)?;
     let sums = fetch(repo, repo.asset(&release.tag, SUMS), SUMS, MAX_METADATA)?;
@@ -331,6 +389,8 @@ pub(super) fn install(
         release.file(),
         release.size_bytes,
     )?;
+    // The game may have started during the download.
+    may_change()?;
     install_bytes(home, repo, id, release, previous, pin, &sums, &bytes)
 }
 
@@ -598,23 +658,94 @@ fn verify_owner(target: &Path, repo: &Repo, expected: Option<&Receipt>) -> Resul
     Ok(())
 }
 
-/// What the launcher needs of a mod already in the folder, however it got there (installed by
-/// hand, by a mod manager, a script mod): its ID, version, API and permissions. It takes a
-/// manifest with fields this build doesn't know, which only an install refuses.
+/// What the launcher needs of a mod already in a folder, however it got there (installed by
+/// hand, by a mod manager, a script mod). It takes a manifest with fields this build doesn't
+/// know, which only an install refuses.
 #[derive(Deserialize)]
 struct Present {
     id: String,
+    name: Option<String>,
     version: String,
     api: String,
     #[serde(default)]
+    authors: Vec<String>,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
     permissions: BTreeSet<String>,
+    #[serde(default)]
+    load: Load,
+    #[serde(default)]
+    dependencies: BTreeMap<String, Dependency>,
+}
+
+fn parse_present(bytes: &[u8]) -> Result<Present, String> {
+    fnv_util::parse_toml(std::str::from_utf8(bytes).map_err(string)?)
 }
 
 fn read_present(folder: &Path) -> Result<Present, String> {
     let bytes = read_local(&folder.join("codemod.toml"), MANIFEST)
         .map_err(string)?
         .ok_or("Missing codemod.toml.")?;
-    fnv_util::parse_toml(std::str::from_utf8(&bytes).map_err(string)?)
+    parse_present(&bytes)
+}
+
+/// The package of the folder named `id`, with why the game would refuse its manifest.
+fn package(id: &str, present: Result<Present, String>, origin: Origin) -> Package {
+    let broken = |why: String| Package {
+        name: id.to_owned(),
+        version: String::new(),
+        authors: Vec::new(),
+        description: String::new(),
+        permissions: BTreeSet::new(),
+        required: Vec::new(),
+        optional: Vec::new(),
+        after: Vec::new(),
+        origin: origin.clone(),
+        broken: Some(why),
+    };
+    let present = match present {
+        Ok(present) => present,
+        Err(error) => return broken(error),
+    };
+    let unknown = present
+        .permissions
+        .iter()
+        .find(|p| !PERMISSIONS.iter().any(|(known, _)| known == p));
+    if !valid_id(&present.id) || present.id != id {
+        return broken("The manifest's ID does not match its folder.".into());
+    }
+    if !APIS.contains(&present.api.as_str()) {
+        return broken(format!("Needs code-mod API {}, which this build lacks.", present.api));
+    }
+    if version::Version::parse(&present.version).is_none() {
+        return broken(format!("{:?} is not a version number.", present.version));
+    }
+    if let Some(permission) = unknown {
+        return broken(format!("Unknown permission: {permission}"));
+    }
+    let mut required = present.load.requires;
+    let mut optional = Vec::new();
+    for (id, spec) in present.dependencies {
+        let (version, is_optional) = match spec {
+            Dependency::Version(version) => (version, false),
+            Dependency::Detailed { version, optional } => (version, optional),
+        };
+        let list = if is_optional { &mut optional } else { &mut required };
+        list.push(Requirement { id, version });
+    }
+    Package {
+        name: present.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| id.to_owned()),
+        version: present.version,
+        authors: present.authors,
+        description: present.description,
+        permissions: present.permissions,
+        required,
+        optional,
+        after: present.load.after,
+        origin,
+        broken: None,
+    }
 }
 
 fn read_manifest(folder: &Path) -> Result<Manifest, String> {
@@ -653,7 +784,7 @@ fn store_receipt(folder: &Path, receipt: &Receipt) -> Result<(), String> {
     Ok(())
 }
 
-fn ini_text(home: &EngineHome) -> io::Result<String> {
+pub(super) fn ini_text(home: &EngineHome) -> io::Result<String> {
     let bytes = read_local(&home.config_file(), MAX_METADATA)?.unwrap_or_default();
     String::from_utf8(bytes).map_err(io::Error::other)
 }
@@ -684,6 +815,26 @@ pub(super) fn edit_switches(
         write_atomic(&home.root.join(SWITCHES), text.as_bytes()).map_err(string)?;
     }
     Ok(())
+}
+
+/// Store `codemods.ini`, under the caller's lock.
+pub(super) fn write_switches(home: &EngineHome, old: &str, text: &str) -> Result<(), String> {
+    if text.len() as u64 > MAX_SWITCHES {
+        return Err("Code-mod settings are too large.".into());
+    }
+    guard_write(&home.root, None).map_err(string)?;
+    if text != old {
+        write_atomic(&home.root.join(SWITCHES), text.as_bytes()).map_err(string)?;
+    }
+    Ok(())
+}
+
+pub(super) fn restore_switches(home: &EngineHome, old: &str) -> Result<(), String> {
+    write_atomic(&home.root.join(SWITCHES), old.as_bytes()).map_err(string)
+}
+
+pub(super) fn write_ini_text(home: &EngineHome, text: &str) -> Result<(), String> {
+    write_atomic(&home.config_file(), text.as_bytes()).map_err(string)
 }
 
 pub(super) fn disable(home: &EngineHome, id: &str) -> Result<(), String> {

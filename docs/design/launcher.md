@@ -191,7 +191,13 @@ Graphics, the launcher on High performance [design].
   third party's names `owner/repo`) and one status (Hotfix available, Update available, Changed
   without a new version, Installed x.y.z, Needs a newer NVForever, or none). An entry this build
   can't read is greyed and does not open.
-  **Installed** holds the installed mods, those no source lists included (not yet one copied in by hand that no source lists). A card (click, or Tab
+  **Installed** holds every installed mod, those no source lists included: also one copied into
+  the home's `codemods/` by hand, one in `Data/NVForever/CodeMods` and one in an enabled mod of
+  the Mods page, found as the game finds them (`src/codemods/install.rs` `Local`; the home copy
+  wins, a later mod over an earlier one over `Data`; none of the Mods page's under Mod Organizer
+  2). These take their name, version, authors and description from their own manifest, get on
+  and off only, and their card says where they are (Copied in by hand, From the Data folder,
+  From *mod*). One whose manifest the game could not take is greyed with the reason. A card (click, or Tab
   and Enter) puts the mod's details in the grid's place: the main button beside the name
   (Install, Update, Hotfix, or Rollback and pin), the source, description, permissions, requirements,
   changelog, older versions, pin and uninstall; **Back** returns to the same place in the grid.
@@ -221,10 +227,31 @@ Graphics, the launcher on High performance [design].
   it can be installed as it is now. When the installed version is an earlier one the source
   lists (`previous_versions`), the mod's details say so too and a higher number is still offered
   (its card then shows the hotfix or update). An install without a recorded hash compares nothing.
+  **On and off** (`src/codemods/needs.rs`, `view/toggle.rs`) [design]: a button on the card of
+  the Installed tab and in the details. It writes `codemods.ini` as the game does (switch `1`,
+  approval the sorted permissions joined by `", "`, or switch `0`) by the game's own reading
+  rules. Turning on a mod that needs others (`load.requires` and the dependencies that aren't
+  optional, at every level) or asks for a permission asks once, naming the ones that are off and
+  each one's permissions, with **Turn on all** and **Cancel**. A need that is missing, of another
+  version or part of a circle blocks it, and the card of a missing one opens from there when a
+  source lists it; optional ones are only named. NVForever.ini's switch for all code mods is
+  turned on with it when it is off, and the prompt says which mods come back with that. Turning
+  off or uninstalling a mod that others on need names them: **Turn off all** or **Cancel**, so no
+  mod stays on whose need is off. An update or rollback keeps a mod on unless the new version
+  asks for a permission not yet approved (it is then off, the page says so and offers **Review
+  and turn on**); one that no longer meets another's range turns that one off. A new install is
+  off. Each press writes `codemods.ini` once, keeping other lines; a write that fails changes
+  nothing. (An update also switches the mod off before its files are replaced, then on again.)
+  **While the game runs** (one this launcher started, a benchmark included), on and off,
+  install, update, rollback, uninstall and pin are greyed with a line saying why, and checked
+  again when the change is made (also after a download). In developer mode they stay usable, and
+  the line says to press the refresh key or "Refresh code mods" (F8) in the game.
   **Testing with made-up mods**: a launcher built with `--features dev-source` reads a source's
   files from `$NVF_LAUNCHER_CODEMODS_DIR/<owner>/<repo>/<file>` instead of GitHub; no release
   or CI build has the feature. For screenshots `NVF_LAUNCHER_PAGE=codemods`,
-  `codemods:installed`, `codemods:filters` or `codemods:details:<id>`.
+  `codemods:installed`, `codemods:filters`, `codemods:details:<id>`, `codemods:on:<id>` or
+  `codemods:off:<id>` (that button pressed on the Installed tab), each also after `running:`
+  (as if the game ran).
 - **Website / GitHub**: open nv-forever.com and the repository in the browser.
 - **Introduction** (#6624, `src/intro.rs`): a few short pages over the window on what
   NVForever adds and how each part is reached: the Vanilla and Enhanced looks, the settings

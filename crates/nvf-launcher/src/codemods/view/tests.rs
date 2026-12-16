@@ -199,6 +199,7 @@ fn installed(home: &EngineHome, id: &str, repo: &str, version: &str) {
         format!(r#"{{"repo":"{repo}","version":"{version}","pinned":false}}"#),
     )
     .unwrap();
+    manifest(home, id, version, &[]);
 }
 
 /// A window that stays open over frames, as scroll positions and focus need.
@@ -554,13 +555,16 @@ fn back_focuses_the_card_that_was_opened() {
 }
 
 #[test]
-fn installed_says_when_only_hand_copied_mods_are_installed() {
+fn installed_lists_a_hand_copied_mod_with_where_it_came_from() {
     let (_temp, home, mut browser) = developer_browser();
     std::fs::create_dir_all(home.root.join("codemods").join("by-hand")).unwrap();
+    manifest(&home, "by-hand", "1.0.0", &[]);
     browser.catalogs = vec![made_up("Community/CodeMods", 1, |_| {})];
     browser.tab = Tab::Installed;
     let words = Window::new().settle(&mut browser, &home);
-    assert!(shows(&words, store::HAND_COPIED), "{words:?}");
+    for text in ["by-hand", "Copied in by hand", "Off", "Turn on"] {
+        assert!(shows(&words, text), "{text} in {words:?}");
+    }
 
     browser.search = "nothing".into();
     assert_eq!(browser.empty_message(), "No code mods match these filters.");
@@ -1153,4 +1157,146 @@ fn changed_files_under_an_earlier_version_are_said_and_a_higher_one_is_still_off
     window.size = egui::vec2(900.0, 560.0);
     let words = window.settle(&mut browser, &home);
     assert!(shows(&words, "Changed without a new version"), "{words:?}");
+}
+
+// ---- Turning installed mods on and off (#8187) ----
+
+fn hand_mod(home: &EngineHome, id: &str, permissions: &[&str], extra: &str) {
+    let folder = home.root.join("codemods").join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("codemod.toml"),
+        format!("id = \"{id}\"\nversion = \"1.0.0\"\napi = \"0.1\"\npermissions = {permissions:?}\n{extra}\n"),
+    )
+    .unwrap();
+}
+
+/// `top-mod`, which needs `dep-mod`, on the Installed tab.
+fn switch_browser() -> (developer::TempHome, EngineHome, Browser, Window) {
+    let (temp, home, mut browser) = developer_browser();
+    hand_mod(&home, "dep-mod", &[], "");
+    hand_mod(&home, "top-mod", &["save"], "[load]\nrequires = [{id = \"dep-mod\", version = \"^1\"}]");
+    browser.tab = Tab::Installed;
+    let mut window = Window::new();
+    window.size = egui::vec2(1180.0, 760.0);
+    (temp, home, browser, window)
+}
+
+fn switches(home: &EngineHome) -> String {
+    std::fs::read_to_string(home.root.join("codemods.ini")).unwrap_or_default()
+}
+
+/// Press `top-mod`'s button (the second card's).
+fn press_on(window: &mut Window, browser: &mut Browser, home: &EngineHome) {
+    browser.asked = Some(("top-mod".into(), true));
+    window.settle(browser, home);
+}
+
+#[test]
+fn turning_on_asks_once_and_turns_on_what_is_needed() {
+    let (_temp, home, mut browser, mut window) = switch_browser();
+    let words = window.settle(&mut browser, &home);
+    assert_eq!(words.iter().filter(|(w, _)| w == "Turn on").count(), 2, "{words:?}");
+    press_on(&mut window, &mut browser, &home);
+    let words = window.settle(&mut browser, &home);
+    for text in [
+        "Turn on top-mod",
+        "It needs these code mods, which are off:",
+        "• dep-mod",
+        "top-mod may:",
+        "Keeps data in your saves (changes your game or saves)",
+        "Turn on all",
+        "Cancel",
+    ] {
+        assert!(shows(&words, text), "{text} in {words:?}");
+    }
+    assert_eq!(switches(&home), "");
+    window.click(&mut browser, &home, "Cancel");
+    assert!(browser.prompt.is_none() && switches(&home).is_empty());
+
+    press_on(&mut window, &mut browser, &home);
+    window.click(&mut browser, &home, "Turn on all");
+    let written = switches(&home);
+    assert!(written.contains("top-mod=1") && written.contains("dep-mod=1"), "{written}");
+    let words = window.settle(&mut browser, &home);
+    assert_eq!(words.iter().filter(|(w, _)| w == "Turn off").count(), 2, "{words:?}");
+
+    // Turning off the needed one names who needs it.
+    browser.asked = Some(("dep-mod".into(), false));
+    let words = window.settle(&mut browser, &home);
+    for text in ["Turn off dep-mod", "• top-mod", "Turn off all", "Cancel"] {
+        assert!(shows(&words, text), "{text} in {words:?}");
+    }
+    window.click(&mut browser, &home, "Turn off all");
+    let written = switches(&home);
+    assert!(written.contains("top-mod=0") && written.contains("dep-mod=0"), "{written}");
+}
+
+#[test]
+fn a_missing_need_blocks_and_opens_the_card_a_source_lists() {
+    let (_temp, home, mut browser, mut window) = switch_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 1, |_| {})];
+    hand_mod(&home, "top-mod", &[], "[load]\nrequires = [{id = \"mod-000\", version = \"^1\"}]");
+    press_on(&mut window, &mut browser, &home);
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, "Can't turn on top-mod"), "{words:?}");
+    assert!(shows(&words, "top-mod needs mod-000 (^1), which is not installed."));
+    window.click(&mut browser, &home, "Open its card");
+    assert!(browser.tab == Tab::Browse);
+    assert_eq!(browser.selected.as_ref().map(|(_, id)| id.as_str()), Some("mod-000"));
+}
+
+#[test]
+fn a_game_started_before_turn_on_all_changes_nothing() {
+    let (_temp, home, mut browser, mut window) = switch_browser();
+    press_on(&mut window, &mut browser, &home);
+    browser.set_running(true);
+    window.click(&mut browser, &home, "Turn on all");
+    assert_eq!(switches(&home), "");
+    // The write itself checks again.
+    let plan = browser.local.as_ref().unwrap().plan_on("top-mod").unwrap();
+    browser.turn_on(&home, "", &plan);
+    assert_eq!(switches(&home), "");
+    assert!(browser.note.as_ref().is_some_and(|(n, error)| *error && n == toggle::RUNNING));
+}
+
+#[test]
+fn a_running_game_greys_every_change_unless_developer_mode_is_on() {
+    let (_temp, home, mut browser, mut window) = switch_browser();
+    browser.set_running(true);
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, toggle::RUNNING), "{words:?}");
+    assert!(!browser.can_change());
+    window.click(&mut browser, &home, "Turn on");
+    assert!(browser.prompt.is_none() && switches(&home).is_empty());
+
+    developer::write(&home, &developer::Options { mode: true, seen: true, ..Default::default() }).unwrap();
+    browser.open();
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, toggle::RUNNING_DEVELOPER), "{words:?}");
+    assert!(browser.can_change());
+}
+
+#[test]
+fn uninstalling_a_needed_mod_turns_off_those_that_need_it() {
+    let (_temp, home, mut browser, _window) = switch_browser();
+    installed(&home, "dep-mod", "Community/CodeMods", "1.0.0");
+    std::fs::write(
+        home.root.join("codemods.ini"),
+        "[CodeMods]\ndep-mod=1\ntop-mod=1\n[CodeModPermissions]\ndep-mod=\ntop-mod=save\n",
+    )
+    .unwrap();
+    let receipt = Local::read(&home, BTreeSet::new(), None).unwrap().installed["dep-mod"].clone().unwrap();
+    let uninstall = || Action::Uninstall("dep-mod".into(), receipt.clone(), vec!["top-mod".into()]);
+
+    // Refused while the game runs, both when asked for and on the worker.
+    browser.set_running(true);
+    browser.run(home.clone(), egui::Context::default(), "", uninstall());
+    assert!(browser.operation.is_none() && switches(&home).contains("top-mod=1"));
+    let refused = apply(&home, "", uninstall(), &|| Err("running".into()));
+    assert!(refused.is_err() && home.root.join("codemods/dep-mod").exists());
+
+    apply(&home, "", uninstall(), &|| Ok(())).unwrap();
+    assert!(!home.root.join("codemods/dep-mod").exists());
+    assert!(switches(&home).contains("top-mod=0"), "{}", switches(&home));
 }

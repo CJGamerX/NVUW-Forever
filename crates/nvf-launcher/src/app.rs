@@ -1505,6 +1505,7 @@ impl App {
     fn running(&mut self) -> bool {
         let game = self.game_running();
         let bench = self.poll_benchmark();
+        self.code_mods.set_running(game || bench);
         game || bench
     }
 
@@ -1636,6 +1637,7 @@ impl App {
         match started {
             Ok(w) => {
                 self.child = Some(w);
+                self.code_mods.set_running(true);
                 // The game started: a picture decode cut short from here on is not the picture's
                 // fault (docs/design/install-layout.md, picture-loading).
                 if let Some(h) = &self.home {
@@ -2058,7 +2060,15 @@ impl eframe::App for App {
             Page::Home => self.home_page(ui),
             Page::Settings => self.settings_page(ui),
             Page::Mods => self.mods_page(ui),
-            Page::CodeMods => self.code_mods.page(ui, self.home.as_ref(), &self.ini_text),
+            Page::CodeMods => {
+                self.code_mods.page(ui, self.home.as_ref(), &self.ini_text);
+                // Read again for its text only: `reload_ini` would drop unsaved settings.
+                if self.code_mods.take_ini_changed() {
+                    if let Some(text) = self.ini_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+                        self.ini_text = text;
+                    }
+                }
+            }
             Page::Game => {
                 let w = ui.available_width();
                 egui::ScrollArea::vertical().id_salt("game-page").auto_shrink([false, false]).show(ui, |ui| {

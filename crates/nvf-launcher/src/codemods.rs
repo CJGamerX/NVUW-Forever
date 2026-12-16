@@ -2,6 +2,7 @@
 
 mod developer;
 mod install;
+mod needs;
 pub(crate) use developer::launch_args;
 pub(crate) use install::{has_package_manifests, lock as lock_home};
 mod version;

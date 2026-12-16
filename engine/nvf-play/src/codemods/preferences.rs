@@ -197,3 +197,19 @@ pub(super) fn validated_text(row: &ConfigKey, text: &str) -> Option<String> {
         }
     }
 }
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::Ini;
+
+    /// The text the launcher writes on turning mods on (nvf-launcher `codemods/needs/tests.rs`,
+    /// `WRITTEN`) is read as on and approved.
+    #[test]
+    fn what_the_launcher_writes_turns_the_mods_on() {
+        let ini = Ini("; kept\n[CodeMods]\nRefresh_Key=F9\nother-mod=1\ndep-mod=1\ntop-mod=1\n[dep-mod]\nspeed=2\n[CodeModPermissions]\ndep-mod=\ntop-mod=events, game.read\n".into());
+        assert!(ini.enabled("dep-mod", ""));
+        assert!(ini.enabled("top-mod", "events, game.read"));
+        assert!(!ini.enabled("top-mod", "events"));
+        assert!(!ini.enabled("other-mod", ""));
+    }
+}
