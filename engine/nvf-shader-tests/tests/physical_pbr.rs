@@ -639,10 +639,53 @@ fn every_world_material_compiles_with_physical_aerial_lut() {
     }
 }
 
+/// The composed text's top-level declarations, each with the attribute lines before it, sorted.
+/// The WESL compiler (wesl 0.6 `pass::compile`) loads the imported modules in the iteration
+/// order of a `HashMap` keyed by module path, and links their declarations in that load order,
+/// so two compositions of one shader may list the same declarations with whole modules in
+/// another order; the declarations themselves are the same.
+fn declarations(wgsl: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut attribute_pending = false;
+    for line in wgsl.lines() {
+        let top = line.chars().next().is_some_and(|c| !c.is_whitespace() && c != '}' && c != ')');
+        if (top && !attribute_pending) || out.is_empty() {
+            out.push(String::new());
+        }
+        let last = out.last_mut().unwrap();
+        last.push_str(line);
+        last.push('\n');
+        if top {
+            attribute_pending = line.starts_with('@') && !line.contains(" fn ") && !line.contains(" var") && !line.contains(";");
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Where two texts first differ: the line number, both lines and both lengths.
+fn first_difference(a: &str, b: &str) -> String {
+    let (la, lb): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+    let at = la.iter().zip(&lb).position(|(x, y)| x != y).unwrap_or(la.len().min(lb.len()));
+    format!(
+        "first difference at line {}: {:?} against {:?} ({} and {} lines, {} and {} bytes)",
+        at + 1,
+        la.get(at).copied().unwrap_or("<end>"),
+        lb.get(at).copied().unwrap_or("<end>"),
+        la.len(),
+        lb.len(),
+        a.len(),
+        b.len()
+    )
+}
+
 /// The air's description (nvforever physical_aerial/medium.rs, #6469) lives in the aerial
-/// uniform that `physical_aerial.wesl` declares. Display lighting's world shaders never read it:
-/// with that file replaced by a module of another shape, each composes to the same text, so
-/// Display lighting compiles the same shaders whatever the description holds.
+/// uniform that `physical_aerial.wesl` declares. Display lighting's world shaders never import
+/// that module (only the physical aerial hook, distant_lights.wesl under `NVF_PHYSICAL_PBR &&
+/// NVF_AERIAL_LUT` and the cloud trace do): with the file replaced by a module of another shape
+/// each composes to the same declarations (compared in sorted order: the WESL compiler may link
+/// whole modules in another order on each composition, see [`declarations`]), none of the
+/// uniform's fields or the stand-in's appears in the text, and binding 53 is not declared.
 #[test]
 fn display_world_shaders_do_not_read_the_air_medium() {
     const STAND_IN: &str = "// Not the aerial module: a stand-in of another shape (physical_pbr.rs test).\nstruct NvfPhysicalAerialUniform {\n    stand_in: vec4<f32>,\n}\n@group(0) @binding(53) var<uniform> nvf_aerial: NvfPhysicalAerialUniform;\n";
@@ -664,7 +707,22 @@ fn display_world_shaders_do_not_read_the_air_medium() {
             }
             let a = real.compile(shader, &defs);
             let b = stand_in.compile(shader, &defs);
-            assert!(a.wgsl == b.wgsl, "{shader} {defs:?}: Display lighting composes the aerial module");
+            let (da, db) = (declarations(&a.wgsl), declarations(&b.wgsl));
+            if da != db {
+                let i = da.iter().zip(&db).position(|(x, y)| x != y).unwrap_or(da.len().min(db.len()));
+                panic!(
+                    "{shader} {defs:?}: Display lighting composes other declarations with the aerial module replaced; {}; first differing declaration ({} and {} declarations): {:?} against {:?}",
+                    first_difference(&a.wgsl, &b.wgsl),
+                    da.len(),
+                    db.len(),
+                    da.get(i).map(|d| d.lines().next().unwrap_or("")),
+                    db.get(i).map(|d| d.lines().next().unwrap_or("")),
+                );
+            }
+            for name in ["weather_range", "air_haze", "air_mie", "air_beam", "air_sun"] {
+                assert!(!a.wgsl.contains(name), "{shader} {defs:?}: the aerial uniform's field {name} under Display lighting");
+            }
+            assert!(!b.wgsl.contains("stand_in"), "{shader} {defs:?}: the stand-in reached the composition");
             assert!(!binds(&a, 53), "{shader} {defs:?}: no aerial uniform under Display lighting");
         }
     }
