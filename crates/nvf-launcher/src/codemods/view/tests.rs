@@ -163,3 +163,328 @@ fn the_popup_refuses_f8_and_says_what_it_does() {
     assert!(says(&words, "F8 opens the panel"), "{words:?}");
     assert!(says(&words, "restarts all code mods"), "{words:?}");
 }
+
+// ---- The storefront (#8187) ----
+
+/// A catalog of made-up mods `mod-000`…, named "Made-up mod 000"…, from `repo`.
+fn made_up(repo: &str, count: usize, edit: impl FnOnce(&mut serde_json::Value)) -> (Repo, Result<Catalog, String>) {
+    let repo = Repo::try_from(repo.to_owned()).unwrap();
+    let mods: Vec<_> = (0..count)
+        .map(|i| {
+            serde_json::json!({
+                "id": format!("mod-{i:03}"), "name": format!("Made-up mod {i:03}"),
+                "version": "2.0.0", "api": "0.1", "component": "mod.wasm",
+                "function-prefix": "Test_", "description": "A fixture", "authors": ["Somebody"],
+                "license": "MIT", "permissions": ["config"], "tier": "visual",
+                "requires": [], "after": [], "plugins": [], "tag": "v2",
+                "download_url": repo.asset("v2", &format!("mod-{i:03}.zip")),
+                "sha256": "0".repeat(64), "size_bytes": 15, "changelog": "Second release"
+            })
+        })
+        .collect();
+    let mut index = serde_json::json!({
+        "schema_version": 1, "source_id": "made-up", "name": "Made up", "repo": repo.0,
+        "homepage": repo.url(), "generated_at": "2026-02-28T10:29:00Z", "mods": mods
+    });
+    edit(&mut index);
+    let catalog = Catalog::parse(&serde_json::to_vec(&index).unwrap(), &repo);
+    (repo.clone(), Ok(catalog.unwrap()))
+}
+
+fn installed(home: &EngineHome, id: &str, repo: &str, version: &str) {
+    let folder = home.root.join("codemods").join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join(".nvforever-source.json"),
+        format!(r#"{{"repo":"{repo}","version":"{version}","pinned":false}}"#),
+    )
+    .unwrap();
+}
+
+/// A window that stays open over frames, as scroll positions and focus need.
+struct Window {
+    ctx: egui::Context,
+    time: f64,
+    size: egui::Vec2,
+}
+
+impl Window {
+    fn new() -> Self {
+        Self {
+            ctx: egui::Context::default(),
+            time: 0.0,
+            size: egui::vec2(900.0, 560.0),
+        }
+    }
+
+    /// One frame with `events`: the words drawn inside the window, with their places.
+    fn frame(&mut self, browser: &mut Browser, home: &EngineHome, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+        self.time += 0.1;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let out = self.ctx.run_ui(input, |ui| browser.page(ui, Some(home), ""));
+        let mut words = Vec::new();
+        for clipped in &out.shapes {
+            placed_words(&clipped.shape, clipped.clip_rect, &mut words);
+        }
+        out.drop_without_applying_deltas();
+        words
+    }
+
+    fn settle(&mut self, browser: &mut Browser, home: &EngineHome) -> Vec<(String, egui::Pos2)> {
+        for _ in 0..30 {
+            self.frame(browser, home, Vec::new());
+        }
+        self.frame(browser, home, Vec::new())
+    }
+
+    fn click(&mut self, browser: &mut Browser, home: &EngineHome, text: &str) {
+        let words = self.settle(browser, home);
+        let pos = words
+            .iter()
+            .find(|(word, _)| word == text)
+            .unwrap_or_else(|| panic!("no {text:?} in {words:?}"))
+            .1;
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(browser, home, vec![egui::Event::PointerMoved(pos)]);
+        self.frame(browser, home, vec![button(true)]);
+        self.frame(browser, home, vec![button(false)]);
+        self.frame(browser, home, vec![egui::Event::PointerGone]);
+    }
+
+    fn key(&mut self, browser: &mut Browser, home: &EngineHome, key: egui::Key) {
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(browser, home, vec![event(true)]);
+        self.frame(browser, home, vec![event(false)]);
+        for _ in 0..30 {
+            self.frame(browser, home, Vec::new());
+        }
+    }
+}
+
+fn placed_words(shape: &egui::Shape, clip: egui::Rect, words: &mut Vec<(String, egui::Pos2)>) {
+    match shape {
+        egui::Shape::Text(text) => {
+            let center = text.visual_bounding_rect().center();
+            if clip.contains(center) {
+                words.push((text.galley.text().to_owned(), center));
+            }
+        }
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| placed_words(s, clip, words)),
+        _ => {}
+    }
+}
+
+fn shows(words: &[(String, egui::Pos2)], text: &str) -> bool {
+    words.iter().any(|(word, _)| word == text)
+}
+
+fn mod_names(words: &[(String, egui::Pos2)]) -> Vec<String> {
+    words
+        .iter()
+        .filter(|(word, _)| word.starts_with("Made-up mod "))
+        .map(|(word, _)| word.clone())
+        .collect()
+}
+
+#[test]
+fn back_keeps_the_scroll_position_the_search_and_the_filters() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 120, |_| {})];
+    browser.search = "made-up".into();
+    browser.tier_filter = Some(Tier::Visual);
+    let mut window = Window::new();
+    window.settle(&mut browser, &home);
+    let over = egui::pos2(450.0, 450.0);
+    window.frame(&mut browser, &home, vec![egui::Event::PointerMoved(over)]);
+    window.frame(
+        &mut browser,
+        &home,
+        vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -3000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let before = mod_names(&window.settle(&mut browser, &home));
+    assert!(!before.is_empty() && !before.contains(&"Made-up mod 000".to_owned()), "{before:?}");
+
+    let open = before.last().unwrap().clone();
+    window.click(&mut browser, &home, &open);
+    assert!(browser.selected.is_some(), "the card opens the details");
+    let details = window.settle(&mut browser, &home);
+    assert!(shows(&details, &open) && shows(&details, "Permissions") && shows(&details, "Install"));
+    assert_eq!(mod_names(&details).len(), 1, "the details replace the grid");
+
+    window.click(&mut browser, &home, "Back");
+    assert!(browser.selected.is_none());
+    assert_eq!(mod_names(&window.settle(&mut browser, &home)), before);
+    assert_eq!(browser.search, "made-up");
+    assert!(browser.tier_filter == Some(Tier::Visual));
+}
+
+#[test]
+fn only_the_rows_in_view_are_drawn_and_tab_and_enter_open_a_card() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 120, |_| {})];
+    let mut window = Window::new();
+    let names = mod_names(&window.settle(&mut browser, &home));
+    assert!((2..=8).contains(&names.len()), "{names:?}");
+    // Tab walks on past the rows in view, and Enter opens what it reached.
+    for _ in 0..40 {
+        window.key(&mut browser, &home, egui::Key::Tab);
+    }
+    window.key(&mut browser, &home, egui::Key::Enter);
+    let id = browser.selected.expect("Enter opens the card in focus").1;
+    assert!(id.as_str() > "mod-010", "{id}");
+}
+
+#[test]
+fn a_card_has_one_status() {
+    let (repo, catalog) = made_up("Community/CodeMods", 2, |index| {
+        index["mods"][1]["api"] = serde_json::json!("0.99");
+    });
+    let catalog = catalog.unwrap();
+    let (entry, newer) = (&catalog.mods[0], &catalog.mods[1]);
+    let receipt = |version: &str, pinned| Receipt {
+        repo: repo.clone(),
+        version: version.into(),
+        pinned,
+    };
+    let status = |entry, receipt: Option<&Receipt>| store::card_status(&repo, entry, receipt);
+    assert!(status(entry, None) == store::CardStatus::Nothing);
+    assert!(status(entry, Some(&receipt("1.0.0", false))) == store::CardStatus::UpdateAvailable);
+    assert!(status(entry, Some(&receipt("2.0.0", false))) == store::CardStatus::Installed("2.0.0".into()));
+    assert!(status(entry, Some(&receipt("1.0.0", true))) == store::CardStatus::Installed("1.0.0".into()));
+    assert!(status(newer, None) == store::CardStatus::NeedsNewer);
+    assert!(status(newer, Some(&receipt("1.0.0", false))) == store::CardStatus::Installed("1.0.0".into()));
+    let elsewhere = Receipt {
+        repo: Repo::try_from("Other/Source".to_owned()).unwrap(),
+        ..receipt("1.0.0", false)
+    };
+    assert!(status(entry, Some(&elsewhere)) == store::CardStatus::Nothing);
+}
+
+#[test]
+fn three_cards_across_and_two_in_the_smallest_window() {
+    // The page's width in the 900- and 1180-point windows: beside the side bar and margins.
+    assert_eq!(store::columns(658.0), 2);
+    assert_eq!(store::columns(938.0), 3);
+}
+
+#[test]
+fn an_entry_this_build_cannot_read_neither_opens_nor_installs() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 1, |index| {
+        index["mods"][0]["something-new"] = serde_json::json!(true);
+    })];
+    let mut window = Window::new();
+    window.click(&mut browser, &home, "mod-000");
+    window.click(&mut browser, &home, UNREADABLE);
+    window.key(&mut browser, &home, egui::Key::Tab);
+    assert!(browser.selected.is_none());
+    let words = window.settle(&mut browser, &home);
+    assert!(!shows(&words, "Install"), "{words:?}");
+}
+
+#[test]
+fn installed_lists_installed_mods_and_those_no_source_lists() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 3, |_| {})];
+    installed(&home, "mod-001", "Community/CodeMods", "1.0.0");
+    installed(&home, "gone-mod", "Other/Source", "0.1.0");
+    let mut window = Window::new();
+    window.size = egui::vec2(1180.0, 760.0);
+    let words = window.settle(&mut browser, &home);
+    assert_eq!(mod_names(&words).len(), 3);
+    assert!(!shows(&words, "gone-mod"), "Browse lists what sources offer");
+    assert!(shows(&words, "Update available"));
+
+    window.click(&mut browser, &home, "Installed");
+    let words = window.settle(&mut browser, &home);
+    assert_eq!(mod_names(&words), ["Made-up mod 001"]);
+    assert!(shows(&words, "gone-mod") && shows(&words, "Installed 0.1.0"), "{words:?}");
+    assert!(shows(&words, "Third-Party Source (Other/Source)"));
+
+    window.click(&mut browser, &home, "gone-mod");
+    let words = window.settle(&mut browser, &home);
+    for text in ["Back", "Pin installed version", "Uninstall…", "Installed version 0.1.0"] {
+        assert!(shows(&words, text), "{text} in {words:?}");
+    }
+}
+
+#[test]
+fn an_empty_grid_says_why() {
+    let (_temp, _home, mut browser) = developer_browser();
+    let (send, receive) = mpsc::channel();
+    browser.refresh = Some(receive);
+    assert_eq!(browser.empty_message(), "Checking sources…");
+    drop(send);
+    browser.refresh = None;
+    let repo = Repo::try_from("Community/CodeMods".to_owned()).unwrap();
+    browser.catalogs = vec![(repo, Err("GitHub returned HTTP 404".into()))];
+    assert_eq!(browser.empty_message(), "No source could be read. Open Sources for the reason, then press Refresh.");
+    browser.catalogs = vec![made_up("Community/CodeMods", 0, |_| {})];
+    assert_eq!(browser.empty_message(), "No code mods are listed yet.");
+    browser.catalogs = vec![made_up("Community/CodeMods", 1, |_| {})];
+    browser.search = "nothing".into();
+    assert_eq!(browser.empty_message(), "No code mods match these filters.");
+    browser.tab = Tab::Installed;
+    browser.search.clear();
+    assert_eq!(browser.empty_message(), "No code mods are installed.");
+}
+
+#[test]
+fn the_screenshot_aid_opens_a_tab_or_a_mods_details() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 2, |_| {})];
+    browser.aid("installed");
+    assert!(browser.tab == Tab::Installed);
+    browser.aid("details:mod-001");
+    Window::new().settle(&mut browser, &home);
+    assert_eq!(browser.selected.map(|(_, id)| id).as_deref(), Some("mod-001"));
+}
+
+/// An installed mod with no readable entry says why, not always that no source lists it.
+#[test]
+fn an_installed_mod_without_an_entry_says_why() {
+    let (_temp, home, mut browser) = developer_browser();
+    installed(&home, "mod-000", "Community/CodeMods", "1.0.0");
+    browser.tab = Tab::Installed;
+    let mut window = Window::new();
+
+    let (send, receive) = mpsc::channel();
+    browser.refresh = Some(receive);
+    assert!(shows(&window.settle(&mut browser, &home), "Its source is still being read."));
+    drop(send);
+
+    let repo = Repo::try_from("Community/CodeMods".to_owned()).unwrap();
+    browser.catalogs = vec![(repo, Err("GitHub returned HTTP 404".into()))];
+    assert!(shows(&window.settle(&mut browser, &home), "Its source could not be read."));
+
+    browser.catalogs = vec![made_up("Community/CodeMods", 1, |index| {
+        index["mods"][0]["something-new"] = serde_json::json!(true);
+    })];
+    assert!(shows(&window.settle(&mut browser, &home), UNREADABLE));
+
+    browser.catalogs = vec![made_up("Community/CodeMods", 0, |_| {})];
+    assert!(shows(&window.settle(&mut browser, &home), "No source lists this mod now."));
+}
