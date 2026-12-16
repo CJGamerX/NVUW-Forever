@@ -3236,16 +3236,24 @@ mod tests {
         v
     }
 
-    /// #8261's siblings: every screen derivative of the fragment's position in the NIF main
-    /// pass is taken of the camera-relative rebuild (bevy_pbr pbr_fragment.wesl
+    /// #8261's siblings: the screen derivatives of the fragment's position that nif_material.wesl
+    /// takes are taken of the camera-relative rebuild (bevy_pbr pbr_fragment.wesl
     /// `parallax_camera_relative_position`), not of the absolute f32 `in.world_position`, whose
     /// steps (0.0078 units at x ~ 70,000) are a large share of a close-up pixel's footprint:
     /// the hair strand direction, the iris shift, the mesh-to-terrain blend's steepness fade and
     /// gradients, the skin, leather and weave micro normal, the skin curvature's fallback, the
-    /// bounce volume's face and the soft fade's two facings. The rebuild is taken once, before
-    /// any discard, and only in the variants that take one of these derivatives: its gate is
-    /// exactly the union of theirs (every def combination is tried), so every other variant
-    /// composes the text it did.
+    /// bounce volume's face, the anti-tiled landscape's coordinate change and the soft fade's
+    /// two facings. The rebuild is taken once at nif_fragment's top, before any discard (the soft
+    /// fade's two in soft_fade, where its derivatives are), and only in the variants that take
+    /// one of these derivatives: its gate is exactly the union of theirs (every def combination
+    /// is tried), so every other variant composes the text it did.
+    ///
+    /// What it can catch: a `dpdx`/`dpdy`/`fwidth` of `in.world_position` or `world_pos` written
+    /// in nif_material.wesl, a fed site put back, a use of `camera_p` beyond the sites, a gate out
+    /// of step. What it cannot: a derivative taken inside another module's function of a value
+    /// made from the absolute position (a coordinate, say) that the NIF path calls. The two such
+    /// callees are checked by name here (`nvf_rtgi_face` is given `camera_p`; the landscape
+    /// footprint, `terrain_footprint_from_derivatives`, takes none); a new one is not.
     #[test]
     fn position_derivatives_are_camera_relative() {
         let shader = include_str!("nif_material.wesl").replace("\r\n", "\n");
@@ -3280,6 +3288,7 @@ mod tests {
             "let hair_dp_dy = dpdy(camera_p);",
             "let detail_dp_dx = dpdx(camera_p);",
             "let detail_dp_dy = dpdy(camera_p);",
+            "let terrain_fp = terrain_footprint_from_derivatives(in.world_position, dpdx(camera_p), dpdy(camera_p), nif_surface(in.instance_index).terrain.x, standard_material(in.instance_index).uv_transform);",
         ];
         // Taken where the other derivatives are: nif_fragment's top level, before the
         // visibility dither, every discard and every block; each site after it.
@@ -3296,7 +3305,7 @@ mod tests {
             assert_eq!(shader.matches(site).count(), 1, "{site}");
         }
         let code_uses: usize = shader.lines().filter(|l| !l.trim_start().starts_with("//")).map(|l| l.matches("camera_p").count()).sum();
-        assert_eq!(code_uses, 1 + 9 + 1, "camera_p: its one statement and the sites' uses (the iris shift's two in one), no other");
+        assert_eq!(code_uses, 1 + 10 + 2, "camera_p: its one statement and the sites' uses (the iris shift's and the footprint's two each), no other");
         // The soft fade's facings: the surface behind at the prepass depth, the shape's own at
         // its frag coord, both camera-relative.
         let soft = &shader[shader.find("fn soft_fade(").expect("soft_fade")..];
@@ -3316,7 +3325,7 @@ mod tests {
         let own_gate = gate_of(rebuild);
         let site_gates: Vec<String> = sites.iter().map(|&s| gate_of(s)).collect();
         let soft_gate = gate_of("let own = parallax_camera_relative_position(frag_coord);");
-        let defs = ["PREPASS_PIPELINE", "MESH_TERRAIN_BLEND", "NVF_RTGI_VOLUME", "NVF_SKIN_SSS", "NVF_EYE", "NVF_HAIR", "NVF_OUTFIT", "VERTEX_UVS_A", "VERTEX_UVS_B", "NVF_SOFT_FADE", "DEPTH_PREPASS"];
+        let defs = ["PREPASS_PIPELINE", "TERRAIN_ANTI_TILING", "MESH_TERRAIN_BLEND", "NVF_RTGI_VOLUME", "NVF_SKIN_SSS", "NVF_EYE", "NVF_HAIR", "NVF_OUTFIT", "VERTEX_UVS_A", "VERTEX_UVS_B", "NVF_SOFT_FADE", "DEPTH_PREPASS"];
         for bits in 0u32..1 << defs.len() {
             let on: Vec<&str> = defs.iter().enumerate().filter(|&(i, _)| bits & (1u32 << i) != 0).map(|(_, d)| *d).collect();
             let used = site_gates.iter().any(|g| gate_holds(g, &on));
@@ -3326,6 +3335,30 @@ mod tests {
         // None of the defs: no rebuild, no import (the default variants' text is unchanged;
         // nvf-shader-tests camera_relative_derivatives.rs composes it).
         assert!(!gate_holds(&import, &["VERTEX_UVS_A", "VERTEX_UVS_B", "DEPTH_PREPASS"]));
+        // The anti-tiled landscape: no coordinate made of the absolute position is
+        // differentiated on the NIF path. Its footprint's change is the linear part of the
+        // coordinate's affine map (no offset in `terrain_world_uv`; the transform at w = 0) applied
+        // to the rebuild's derivatives, and the function takes no derivative of its own;
+        // terrain.wesl keeps `terrain_footprint`.
+        assert!(shader.contains("@if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_footprint_from_derivatives, terrain_pbr_standard};"));
+        assert!(!shader.contains("terrain_footprint("), "the NIF path does not call the footprint that differentiates its coordinate");
+        let terrain_pbr = include_str!("terrain_pbr.wesl").replace("\r\n", "\n");
+        let from = terrain_pbr.split("fn terrain_footprint_from_derivatives(").nth(1).expect("the footprint from derivatives").split("\n}\n").next().unwrap();
+        for derivative in ["dpdx", "dpdy", "fwidth"] {
+            assert!(!from.contains(derivative), "{derivative}");
+        }
+        for line in [
+            "let uv = (uv_transform * vec3(terrain_world_uv(world.xyz, repeat), 1.0)).xy;",
+            "let duv_dx = (uv_transform * vec3(terrain_world_uv(dp_dx, repeat), 0.0)).xy;",
+            "let duv_dy = (uv_transform * vec3(terrain_world_uv(dp_dy, repeat), 0.0)).xy;",
+            "return TerrainFootprint(uv, duv_dx * mip_scale, duv_dy * mip_scale);",
+        ] {
+            assert!(from.contains(line), "{line}");
+        }
+        let plain = terrain_pbr.split("fn terrain_footprint(").nth(1).expect("terrain.wesl's footprint").split("\n}\n").next().unwrap();
+        assert!(plain.contains("let uv = (uv_transform * vec3(terrain_world_uv(world.xyz, repeat), 1.0)).xy;") && plain.contains("let mip_scale = exp2(view.mip_bias);"), "the same coordinate and bias as the plain footprint");
+        let sampling = include_str!("terrain_sampling.wesl").replace("\r\n", "\n");
+        assert!(sampling.contains("fn terrain_world_uv(world: vec3<f32>, repeat: f32) -> vec2<f32> {\n    return vec2<f32>(world.x, -world.z) / repeat;\n}"), "linear in the position: no offset");
         assert!(gate_holds("!A && (B || (C && !D))", &["B"]) && !gate_holds("!A && (B || (C && !D))", &["A", "B"]) && !gate_holds("(C && !D)", &["C", "D"]));
     }
 }

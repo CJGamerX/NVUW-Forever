@@ -67,7 +67,10 @@ v = w (m v)
 taken for the whole. The shader takes it from the uniform (`fit.z`), so whoever fills the uniform
 supplies it, for an empty texture too: with 0 a read without support divides by 0.
 
-G is the triangle's, from the world position's derivatives, taken before anything is discarded;
+G is the triangle's, from the screen derivatives of the position, taken before anything is
+discarded, of the camera-relative position on world axes (nif_material.wesl `camera_p`, #8261's
+siblings; the absolute f32 position's per-pixel differences far from the origin are a few f32
+steps close up) [design];
 where a triangle is too small to have one, n. The reads are of an explicit level, so they need no
 uniform control flow.
 

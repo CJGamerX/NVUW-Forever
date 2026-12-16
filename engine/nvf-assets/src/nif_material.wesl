@@ -79,7 +79,7 @@ import bevy_pbr::{
 };
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(PREPASS_COVERAGE) import nvf_assets::coverage::{edge_share, sample_mask};
-@if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_footprint, terrain_pbr_standard};
+@if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_footprint_from_derivatives, terrain_pbr_standard};
 @if(NVF_TERRAIN_MACRO && !PREPASS_PIPELINE) import nvf_assets::terrain_macro::terrain_macro_apply;
 
 @if(PREPASS_PIPELINE) import bevy_pbr::{
@@ -97,8 +97,8 @@ import bevy_pbr::{
 };
 // The fragment's camera-relative position (bevy_pbr pbr_fragment.wesl, #8261), only in the
 // variants that take screen derivatives of the position (`camera_p` in nif_fragment, and
-// soft_fade's two surfaces).
-@if(!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || NVF_RTGI_VOLUME || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A) || (NVF_SOFT_FADE && DEPTH_PREPASS))) import bevy_pbr::render::pbr_fragment::parallax_camera_relative_position;
+// soft_fade's two surfaces). Landscape anti-tiling runs in the main pass only.
+@if(TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || NVF_RTGI_VOLUME || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A) || (NVF_SOFT_FADE && DEPTH_PREPASS)))) import bevy_pbr::render::pbr_fragment::parallax_camera_relative_position;
 @if(!PREPASS_PIPELINE && BLEND_MULTIPLY && DISTANCE_FOG && NVF_PHYSICAL_PBR) import bevy_pbr::render::pbr_functions::apply_fog;
 // The thin surface buffer's writer (#6151; `nvf_surface_cube_weight` below).
 @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, nvf_surface_fog_share, MARK_VIEW_CUBE, MARK_PROBES};
@@ -965,13 +965,15 @@ fn nif_fragment(
     // [design, #8261's siblings] The fragment's position relative to the camera, on world
     // axes (bevy_pbr pbr_fragment.wesl `parallax_camera_relative_position`: the frag coord
     // and depth through the view's own inverse projection), for every screen derivative of
-    // the position below. The absolute f32 `in.world_position` steps 0.0078 units at x ~
+    // the position below, the anti-tiled landscape's coordinate change included (soft_fade
+    // rebuilds its own two, where its derivatives are taken). The absolute f32 `in.world_position` steps 0.0078 units at x ~
     // 70,000, against a few hundredths of a unit per pixel close up, so its per-pixel
     // differences came out in blocks of a pixel or two; the camera's position cancels in a
     // difference, so the derivatives mean what they did. Taken first, before any discard,
     // and only in the variants that take such a derivative.
-    @if(!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || NVF_RTGI_VOLUME || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A))) let camera_p = parallax_camera_relative_position(in.position);
-    // [design] Mesh terrain blend: the derivatives of the fragment's world position, for
+    @if(TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || NVF_RTGI_VOLUME || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A)))) let camera_p = parallax_camera_relative_position(in.position);
+    // [design] Mesh terrain blend: the derivatives of the fragment's position (camera-relative,
+    // above: the same world-axis change per pixel as the world position's), for
     // the face's geometric normal (the steepness fade, nif_surface_bindings.wesl
     // `mesh_terrain_face_up`), and of its game xy (Bevy (x, -z), the same differences
     // picked out) for the landscape layers' explicit-gradient reads, the colour level and
@@ -986,8 +988,10 @@ fn nif_fragment(
     // The probe volume's reads are moved off the surface along its geometric normal, taken
     // here for the same reason.
     @if(NVF_RTGI_VOLUME && !PREPASS_PIPELINE) nvf_rtgi_face(camera_p);
-    // Landscape anti-tiling's footprint, while every fragment of the quad still runs.
-    @if(TERRAIN_ANTI_TILING) let terrain_fp = terrain_footprint(in.world_position, nif_surface(in.instance_index).terrain.x, standard_material(in.instance_index).uv_transform);
+    // Landscape anti-tiling's footprint, while every fragment of the quad still runs: its
+    // coordinate's change across a pixel from the camera-relative position's (terrain_pbr.wesl
+    // `terrain_footprint_from_derivatives`), not from a coordinate made of the absolute one.
+    @if(TERRAIN_ANTI_TILING) let terrain_fp = terrain_footprint_from_derivatives(in.world_position, dpdx(camera_p), dpdy(camera_p), nif_surface(in.instance_index).terrain.x, standard_material(in.instance_index).uv_transform);
     // Pre-integrated skin curvature (NVF_SKIN_SSS). A skin mesh carries its own, per vertex,
     // in mm^-1 (UV_1 x, nvf-assets skin_curvature.rs); one without falls back to a
     // screen-space estimate, taken in uniform control flow before any discard
@@ -1439,7 +1443,8 @@ fn nif_fragment(
     @if(MESH_TERRAIN_BLEND && !PREPASS_PIPELINE) let terrain_unlit = mesh_terrain_unlit_view(mesh_terrain_view(in.instance_index));
     // [design] Round 10a: the lookup's inputs, with the game-xy derivatives captured at the
     // top of nif_fragment (before any discard), passed in for the lookup's branches; #2661
-    // review: the face's steepness from the world-position derivatives captured there.
+    // review: the face's steepness from the position derivatives captured there (of
+    // `camera_p`, #8261's siblings).
     @if(MESH_TERRAIN_BLEND && !PREPASS_PIPELINE) let terrain_inputs = MeshTerrainInputs(distance(view.world_position, in.world_position.xyz), terrain_dx, terrain_dy, view.mip_bias, mesh_terrain_shading(in.instance_index), mesh_terrain_face_up(terrain_wdx, terrain_wdy, pbr_input.world_normal));
     // [design] Reflections (NVF_PBR_REFLECT, below): the mesh's share of the reflection, 1
     // unless full mesh terrain shading moves the material towards the landscape's, and the

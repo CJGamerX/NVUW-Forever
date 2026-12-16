@@ -9,7 +9,8 @@
 //!   `position_derivatives_are_camera_relative` checks the gates over every def combination);
 //! - a variant that does takes the rebuild among `nif_fragment`'s own top-level statements
 //!   (uniform control flow, before any discard), or twice in `soft_fade` for the soft
-//!   intersections' two facings.
+//!   intersections' two facings; the anti-tiled landscape's coordinate change comes from the
+//!   rebuild's derivatives through terrain_pbr.wesl `terrain_footprint_from_derivatives`.
 //!
 //! The mesh-to-terrain blend variant (`MESH_TERRAIN_BLEND`) is composed by nvforever
 //! mesh_blend_shader_tests.rs, which has the blend's own bindings; the skin curvature's
@@ -45,6 +46,11 @@ fn before_the_rebuild(source: &str) -> String {
     );
     swap("    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) let own = parallax_camera_relative_position(frag_coord);\n", "");
     swap("let own_n = cross(dpdx(own), dpdy(own));", "let own_n = cross(dpdx(world_pos), dpdy(world_pos));");
+    swap("import nvf_assets::terrain_pbr::{terrain_footprint_from_derivatives, terrain_pbr_standard};", "import nvf_assets::terrain_pbr::{terrain_footprint, terrain_pbr_standard};");
+    swap(
+        "terrain_footprint_from_derivatives(in.world_position, dpdx(camera_p), dpdy(camera_p), nif_surface",
+        "terrain_footprint(in.world_position, nif_surface",
+    );
     // The import and the rebuild: whole lines.
     let mut kept: Vec<&str> = Vec::new();
     let mut cut = 0;
@@ -134,7 +140,10 @@ const UNCHANGED: [(u8, &[&str]); 10] = [
 
 /// The variants that take them: (compiler, defs, rebuilds at nif_fragment's top level, in
 /// soft_fade's).
-const CHANGED: [(u8, &[&str], usize, usize); 7] = [
+const CHANGED: [(u8, &[&str], usize, usize); 8] = [
+    // The landscape's own NIF materials with anti-tiling (nvf-assets terrain_sampling.rs
+    // `anti_tiling_defs`): the footprint from the rebuild's derivatives.
+    (0, &["TERRAIN_ANTI_TILING"], 1, 0),
     (1, &["NVF_RTGI_VOLUME"], 1, 0),
     (1, &["NVF_RTGI_VOLUME", "NVF_AMBIENT_OCCLUSION", "NVF_RT_SHADOWS"], 1, 0),
     (0, &SOFT, 0, 2),

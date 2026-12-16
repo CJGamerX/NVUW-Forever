@@ -1477,10 +1477,18 @@ Jacobian derivatives`:
   fallback (a mesh without `VERTEX_UVS_B`), the bounce volume's face normal (nvforever
   `rtgi_volume.wesl` `nvf_rtgi_face`, the side `nvf_rtgi_side` moves the read to), and the soft
   intersections' two facings (`soft_fade`: the shape's own at its frag coord, the surface
-  behind rebuilt at the prepass depth, in place of `position_ndc_to_world`). The rebuild is
-  taken once at the top of `nif_fragment`, before any discard, and only in the variants with
-  one of those sites, so every other variant composes the text it did (nvf-assets
+  behind rebuilt at the prepass depth, in place of `position_ndc_to_world`), and the anti-tiled
+  landscape's coordinate change (nvf-assets `terrain_pbr.wesl`
+  `terrain_footprint_from_derivatives`: the coordinate is affine in the position, so its change
+  per pixel is the map's linear part applied to the rebuild's derivatives; the coordinate itself
+  stays absolute, and terrain.wesl keeps `terrain_footprint`). The rebuild is taken once at the
+  top of `nif_fragment`, before any discard, for every site but the soft fade, whose two
+  rebuilds sit in `soft_fade` where its derivatives were always taken; and only in the variants
+  with one of those sites, so every other variant composes the text it did (nvf-assets
   `position_derivatives_are_camera_relative`, nvf-shader-tests `camera_relative_derivatives.rs`).
+  [hypothesis, as to drivers] `frag_coord.z` may carry the rasterizer's depth bias (the NIF
+  decals' and coincident shapes'); that bias is constant over a triangle, so it bends the rebuilt
+  surface, and with it the derivatives, far less than the f32 steps this fixes.
   [observed in code] Every view these materials draw in renders with the vertex stage's own
   `clip_from_world` (no NIF vertex shader of NVForever's; the first-person arms take their 55
   degrees by being scaled in the world, nvforever `player_body.rs` `arms_magnification`, and
