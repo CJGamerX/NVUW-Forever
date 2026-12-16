@@ -37,6 +37,8 @@ pub(crate) struct Browser {
     tab: Tab,
     /// The mod whose details replace the grid.
     selected: Option<(Repo, String)>,
+    /// The card Back returns the focus to, and whether it has asked for it.
+    back_to: Option<((Repo, String), bool)>,
     /// Screenshot aid: the mod whose details open once a source lists it.
     open_id: Option<String>,
     rollback: Option<String>,
@@ -261,6 +263,7 @@ impl Browser {
                 if ui.selectable_label(self.tab == tab, label).clicked() {
                     self.tab = tab;
                     self.selected = None;
+                    self.back_to = None;
                     self.rollback = None;
                 }
             }

@@ -6,6 +6,9 @@ use eframe::egui::{text::LayoutJob, Color32, FontId, Rect, Sense, Stroke, Stroke
 const CARD_HEIGHT: f32 = 206.0;
 const GAP: f32 = 8.0;
 const PICTURE_HEIGHT: f32 = 48.0;
+const NO_MATCH: &str = "No code mods match these filters.";
+pub(super) const HAND_COPIED: &str =
+    "The installed code mods were copied in by hand. They aren't listed here yet.";
 
 /// Cards across a grid `width` points wide: 3, or 2 in the smallest window.
 pub(super) fn columns(width: f32) -> usize {
@@ -44,6 +47,17 @@ enum Item<'a> {
     Unreadable(&'a Repo, &'a str),
     /// An installed mod that no source's catalog lists now.
     Orphan(&'a str, &'a Receipt),
+}
+
+impl<'a> Item<'a> {
+    /// The source and ID, which also name the card's widget.
+    fn key(&self) -> (&'a Repo, &'a str) {
+        match *self {
+            Item::Listed(repo, entry) => (repo, &entry.id),
+            Item::Unreadable(repo, id) => (repo, id),
+            Item::Orphan(id, receipt) => (&receipt.repo, id),
+        }
+    }
 }
 
 struct Card<'a> {
@@ -150,7 +164,7 @@ impl Browser {
                     .and_then(|l| l.installed.get(&entry.id))
                     .and_then(Option::as_ref);
                 Card {
-                    key: (repo, &entry.id),
+                    key: item.key(),
                     opens: true,
                     name: &entry.current.info.name,
                     authors: entry.current.info.authors.join(", "),
@@ -169,8 +183,8 @@ impl Browser {
                     },
                 }
             }
-            Item::Unreadable(repo, id) => Card {
-                key: (repo, id),
+            Item::Unreadable(_, id) => Card {
+                key: item.key(),
                 opens: false,
                 name: id,
                 authors: String::new(),
@@ -178,38 +192,41 @@ impl Browser {
                 status: None,
             },
             Item::Orphan(id, receipt) => Card {
-                key: (&receipt.repo, id),
+                key: item.key(),
                 opens: true,
                 name: id,
                 authors: String::new(),
-                description: self.why_unlisted(id, receipt),
+                description: self.why_unlisted(id, &receipt.repo),
                 status: Some((format!("Installed {}", receipt.version), weak)),
             },
         }
     }
 
-    /// Why an installed mod has no entry to take its name and description from.
-    fn why_unlisted(&self, id: &str, receipt: &Receipt) -> &'static str {
-        match self
-            .catalogs
-            .iter()
-            .find(|(repo, _)| receipt.repo.matches(repo))
-        {
+    /// Why a mod has no entry to take its name and description from.
+    fn why_unlisted(&self, id: &str, source: &Repo) -> &'static str {
+        match self.catalogs.iter().find(|(repo, _)| source.matches(repo)) {
             Some((_, Ok(catalog))) if catalog.unreadable.iter().any(|other| other == id) => {
                 UNREADABLE
             }
             Some((_, Err(_))) => "Its source could not be read.",
             None if self.refresh.is_some() => "Its source is still being read.",
-            _ => "No source lists this mod now.",
+            _ => "Its source no longer lists this mod.",
         }
     }
 
     /// Why the grid is empty.
     pub(super) fn empty_message(&self) -> &'static str {
-        const NO_MATCH: &str = "No code mods match these filters.";
         if self.tab == Tab::Installed {
-            return if self.local.as_ref().is_none_or(|l| l.installed.is_empty()) {
-                "No code mods are installed."
+            let Some(local) = self.local.as_ref().filter(|l| !l.installed.is_empty()) else {
+                return "No code mods are installed.";
+            };
+            let filtered = !self.search.trim().is_empty()
+                || self.state_filter != StatusFilter::All
+                || self.source_filter.is_some()
+                || self.tier_filter.is_some()
+                || self.permission_filter.is_some();
+            return if !filtered && local.installed.values().all(Option::is_none) {
+                HAND_COPIED
             } else {
                 NO_MATCH
             };
@@ -234,12 +251,21 @@ impl Browser {
 
     /// The cards, only the rows in view drawn. The scroll position is kept per tab.
     pub(super) fn grid(&mut self, ui: &mut egui::Ui) {
+        let mut back_to = self.back_to.take();
         let items = self.items();
         if items.is_empty() {
             ui.label(self.empty_message());
             return;
         }
         let mut open = None;
+        let back = back_to.as_ref().and_then(|((repo, id), _)| {
+            items
+                .iter()
+                .position(|item| item.key() == (repo, id.as_str()))
+        });
+        if back.is_none() {
+            back_to = None;
+        }
         egui::ScrollArea::vertical()
             .id_salt(("codemod-grid", self.tab == Tab::Installed))
             .auto_shrink([false, false])
@@ -253,20 +279,39 @@ impl Browser {
                 // One row more on each side, so Tab has a card to move on to.
                 let first = ((view.min.y / step).floor() as usize).saturating_sub(1);
                 let last = ((view.max.y / step).ceil() as usize + 1).min(rows);
-                for row in first..last {
+                // The card Back returns to is drawn wherever it is, to keep its focus.
+                let back_row = back.map(|i| i / across);
+                let above = back_row.filter(|row| *row < first);
+                let below = back_row.filter(|row| *row >= last);
+                for row in above.into_iter().chain(first..last).chain(below) {
                     for (column, item) in items.iter().skip(row * across).take(across).enumerate() {
                         let rect = Rect::from_min_size(
                             origin + egui::vec2(column as f32 * (width + GAP), row as f32 * step),
                             egui::vec2(width, CARD_HEIGHT),
                         );
                         let card = self.card(item);
-                        if draw_card(ui, rect, &card) {
+                        let response = draw_card(ui, rect, &card);
+                        if card.opens && response.clicked() {
                             open = Some((card.key.0.clone(), card.key.1.to_owned()));
+                        }
+                        if back == Some(row * across + column) {
+                            if let Some((_, asked)) = &mut back_to {
+                                if !*asked {
+                                    // After `draw_card`, so this focus does not scroll.
+                                    response.request_focus();
+                                    ui.ctx().request_repaint();
+                                    *asked = true;
+                                } else if !response.has_focus() {
+                                    back_to = None;
+                                }
+                            }
                         }
                     }
                 }
             });
+        self.back_to = back_to;
         if open.is_some() {
+            self.back_to = None;
             self.selected = open;
             self.rollback = None;
         }
@@ -276,7 +321,7 @@ impl Browser {
     pub(super) fn details(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let (repo, id) = self.selected.clone()?;
         if ui.button("Back").clicked() {
-            self.selected = None;
+            self.back_to = self.selected.take().map(|key| (key, false));
             self.rollback = None;
             ui.ctx().request_repaint();
             return None;
@@ -383,6 +428,9 @@ impl Browser {
             badge(ui, &repo);
             ui.hyperlink_to(&repo.0, repo.url());
         });
+        if entry.is_none() {
+            ui.label(self.why_unlisted(&id, &repo));
+        }
         if let Some(receipt) = owned {
             ui.label(format!(
                 "Installed version {}{}",
@@ -452,7 +500,7 @@ fn text(
     size: f32,
     color: Color32,
     rows: usize,
-) {
+) -> bool {
     let mut job = LayoutJob::simple(
         words.replace('\n', " "),
         FontId::proportional(size),
@@ -462,16 +510,19 @@ fn text(
     job.wrap.max_rows = rows;
     job.wrap.break_anywhere = rows == 1;
     let galley = painter.layout_job(job);
+    let cut = galley.elided;
     painter.galley(egui::pos2(area.left(), top), galley, color);
+    cut
 }
 
-/// One card. Returns whether it was opened, by a click or by Enter or Space in focus.
-fn draw_card(ui: &mut egui::Ui, rect: Rect, card: &Card<'_>) -> bool {
+/// One card. Its response is clicked by a click, or by Enter or Space in focus.
+fn draw_card(ui: &mut egui::Ui, rect: Rect, card: &Card<'_>) -> egui::Response {
     let (repo, id) = card.key;
     let sense = if card.opens {
         Sense::click()
     } else {
-        Sense::hover()
+        // Takes the focus, so Tab moves on past it to the cards not drawn yet.
+        Sense::focusable_noninteractive()
     };
     let response = ui.interact(rect, egui::Id::unique(("codemod-card", &repo.0, id)), sense);
     if response.gained_focus() {
@@ -479,7 +530,7 @@ fn draw_card(ui: &mut egui::Ui, rect: Rect, card: &Card<'_>) -> bool {
     }
     let p = theme::p();
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    let lit = card.opens && (response.hovered() || response.has_focus());
+    let lit = response.has_focus() || (card.opens && response.hovered());
     painter.rect(
         rect,
         p.radius(6),
@@ -515,12 +566,16 @@ fn draw_card(ui: &mut egui::Ui, rect: Rect, card: &Card<'_>) -> bool {
     text(&painter, area, top, card.description, 14.0, strong, 2);
     top += 38.0;
     let (badge, color) = badge_text(repo);
-    text(&painter, area, top, &badge, 13.0, color, 2);
+    let badge_cut = text(&painter, area, top, &badge, 13.0, color, 2);
     top += 34.0;
     if let Some((status, color)) = &card.status {
         text(&painter, area, top, status, 13.0, *color, 1);
     }
-    card.opens && response.clicked()
+    if badge_cut {
+        response.on_hover_text(&repo.0)
+    } else {
+        response
+    }
 }
 
 /// A source's badge: its words and their colour. A third party's always names `owner/repo`.
