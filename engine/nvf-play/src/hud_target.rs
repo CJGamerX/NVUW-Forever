@@ -36,7 +36,8 @@
 //!   Health and DT values are displayed with their health bar" [documented: GECK wiki
 //!   Entry Point]: the actor's health, full health and DT (its armour's and its own,
 //!   `crate::combat::target_armor`) on a line of their own under its name,
-//!   "Health 250  DT 15.0" ([`TargetHealth::anatomy_line`], our own form, #2984), centred,
+//!   "HP:250 DT:15.00" ([`TargetHealth::anatomy_line`]) [observed: screen-strings-observed.md,
+//!   "Gecko" over "HP:60 DT:0.00", `o40i_target5.049.gecko_3`], centred,
 //!   in the same red and font [observed: the place, colour and font on the owner's
 //!   screenshot 2026-10-24 of the original].
 
@@ -95,15 +96,14 @@ pub struct TargetHealth {
 }
 
 impl TargetHealth {
-    /// With Living Anatomy, the line under the name: "Health <health>  DT <dt>", the health
-    /// whole and the DT to one place [design: NVForever's own form, #2984; "Health" as the
-    /// perk's own description says it (LivingAnatomy 0x00146099 DESC), DT as the built-in
-    /// label of `sInventoryDamageThreshold`].
+    /// With Living Anatomy, the line under the name: "HP:<health> DT:<dt>", the health
+    /// whole and the DT to two places [observed: screen-strings-observed.md, "HP:60
+    /// DT:0.00" under a gecko's name, `o40i_target5.049.gecko_3`].
     pub fn anatomy_line(&self) -> Option<String> {
         // The player's tweak adds the DR, whole [design: docs/design/tweaks.md].
         self.anatomy.map(|(h, dt)| match self.anatomy_dr {
-            Some(dr) => format!("Health {:.0}  DT {:.1}  DR {:.0}", h.max(0.0), dt, dr),
-            None => format!("Health {:.0}  DT {:.1}", h.max(0.0), dt),
+            Some(dr) => format!("HP:{:.0} DT:{:.2} DR:{:.0}", h.max(0.0), dt, dr),
+            None => format!("HP:{:.0} DT:{:.2}", h.max(0.0), dt),
         })
     }
 }
@@ -153,11 +153,10 @@ pub fn fights_player(g: &fnv_game::Game, r: FormId) -> bool {
     g.awareness.get(r).and_then(|a| a.combat_target()).is_some_and(|(t, _)| t == FormId::PLAYER_REF) || g.coop_vitals.get(&r).is_some_and(|v| v.fighting)
 }
 
-/// Whether `r` is hostile for the bar's colour and the crosshair: fighting the player, or
-/// would attack it; on a co-op guest also the host's word that it is (`Game::coop_hostile`,
-/// as the compass and the prompt read it).
+/// The bar and crosshair count combat with this player, including their stand-in,
+/// or the hostility verdict visible to this player (the host's when supplied).
 pub fn hostile_to_player(g: &mut fnv_game::Game, r: FormId) -> bool {
-    fights_player(g, r) || g.coop_hostile.contains(&r) || g.would_attack(r, FormId::PLAYER_REF)
+    fights_player(g, r) || g.would_attack_player_in_view(r)
 }
 
 /// The player's hits a co-op guest relayed to the host (`CombatStats::relayed_on`) count as
@@ -378,14 +377,13 @@ fn aim(
     let (found, foe, anatomy) = with_world(rt, &mut sim, |rt| {
         let foe = aimed.is_some_and(|a| {
             let (r, g) = (FormId(a), &mut rt.game);
-            let fighting = fights_player(g, r);
             // The player's tweak: an unseen (Invisibility, Chameleon) foe does not give
             // itself away [design: docs/design/tweaks.md].
             let cloaked = hide_cloaked && {
                 let av = |g: &mut fnv_game::Game, v: u16| fnv_game::functions::actor_value_capped(g, r, v);
                 av(g, fnv_game::detection::INVISIBILITY) >= 1.0 || av(g, fnv_game::detection::CHAMELEON) >= 1.0
             };
-            !cloaked && !g.is_dead(r) && (fighting || g.coop_hostile.contains(&r) || g.would_attack(r, FormId::PLAYER_REF))
+            !cloaked && !g.is_dead(r) && hostile_to_player(g, r)
         });
         // In order ([`candidates`]).
         let away = |at: Option<[f32; 3]>| at.map_or(f32::INFINITY, |p| ((p[0] - eye[0]).powi(2) + (p[1] - eye[1]).powi(2) + (p[2] - eye[2]).powi(2)).sqrt());
@@ -419,7 +417,7 @@ fn aim(
             // bar's whole [design: docs/design/tweaks.md].
             let max = if g.tweaks.buffed_health_bars { max + fnv_game::functions::actor_value_temporary(g, r, fnv_game::actor_values::HEALTH).max(0.0) } else { max };
             let health = fnv_game::functions::actor_health(g, r).unwrap_or(max);
-            let hostile = hostile_to_player(g, r);
+            let hostile = fighting || g.would_attack_player_in_view(r);
             let case = Case {
                 hurt: health < max,
                 dead: false,
@@ -505,11 +503,11 @@ mod tests {
     #[test]
     fn living_anatomy_reads_as_the_original() {
         let t = |anatomy| TargetHealth { form_id: 1, name: "Deathclaw".into(), health: 1.0, hostile: true, anatomy, anatomy_dr: None, after: None };
-        assert_eq!(t(Some((250.0, 15.0))).anatomy_line().as_deref(), Some("Health 250  DT 15.0"));
-        assert_eq!(t(Some((-3.0, 0.5))).anatomy_line().as_deref(), Some("Health 0  DT 0.5"));
+        assert_eq!(t(Some((250.0, 15.0))).anatomy_line().as_deref(), Some("HP:250 DT:15.00"));
+        assert_eq!(t(Some((-3.0, 0.5))).anatomy_line().as_deref(), Some("HP:0 DT:0.50"));
         assert_eq!(t(None).anatomy_line(), None);
         let with_dr = TargetHealth { anatomy_dr: Some(20.4), ..t(Some((250.0, 15.0))) };
-        assert_eq!(with_dr.anatomy_line().as_deref(), Some("Health 250  DT 15.0  DR 20"), "the DR tweak");
+        assert_eq!(with_dr.anatomy_line().as_deref(), Some("HP:250 DT:15.00 DR:20"), "the DR tweak");
     }
 
     /// A co-op guest's enemy health bar reads what the host told of an actor's Health
@@ -601,10 +599,14 @@ mod tests {
         fn the_hosts_word_on_hostility_colours_the_bar() {
             let mut s = ScriptState::over_no_plugins();
             let g = &mut s.rt.as_mut().unwrap().game;
+            g.coop_guest = true;
+            g.coop_verdicts.insert(FOE);
             assert!(!hostile_to_player(g, FOE));
             g.coop_hostile.insert(FOE);
             assert!(hostile_to_player(g, FOE));
             g.coop_hostile.clear();
+            told(g, 60.0, false);
+            assert!(!hostile_to_player(g, FOE), "hurt alone does not override a neutral verdict");
             told(g, 60.0, true);
             assert!(hostile_to_player(g, FOE), "fighting this guest's player");
         }
