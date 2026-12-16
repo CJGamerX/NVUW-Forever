@@ -245,7 +245,7 @@ Graphics, the launcher on High performance [design].
   **While the game runs** (one this launcher started, a benchmark included), on and off,
   install, update, rollback, uninstall and pin are greyed with a line saying why, and checked
   again when the change is made (also after a download). In developer mode they stay usable, and
-  the line says to press the refresh key or "Refresh code mods" (F8) in the game.
+  the line says to press the refresh key, or "Refresh code mods" in the F8 panel, in the game.
   **Testing with made-up mods**: a launcher built with `--features dev-source` reads a source's
   files from `$NVF_LAUNCHER_CODEMODS_DIR/<owner>/<repo>/<file>` instead of GitHub; no release
   or CI build has the feature. For screenshots `NVF_LAUNCHER_PAGE=codemods`,

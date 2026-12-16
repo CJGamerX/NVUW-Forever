@@ -1300,3 +1300,44 @@ fn uninstalling_a_needed_mod_turns_off_those_that_need_it() {
     assert!(!home.root.join("codemods/dep-mod").exists());
     assert!(switches(&home).contains("top-mod=0"), "{}", switches(&home));
 }
+
+#[test]
+fn a_refused_install_leaves_the_copy_that_is_on_alone() {
+    let (_temp, home, browser, _window) = switch_browser();
+    let written = "[CodeMods]\ndep-mod=1\ntop-mod=1\n[CodeModPermissions]\ndep-mod=\ntop-mod=save\n";
+    std::fs::write(home.root.join("codemods.ini"), written).unwrap();
+    // An API this build lacks, so the install is refused before anything is downloaded.
+    let catalog = made_up("Community/CodeMods", 1, |i| {
+        i["mods"][0]["id"] = "dep-mod".into();
+        i["mods"][0]["api"] = "9.9".into();
+    });
+    let (repo, catalog) = (catalog.0, catalog.1.unwrap());
+    let action = Action::Install {
+        repo,
+        id: "dep-mod".into(),
+        release: Box::new(catalog.mods[0].current.clone()),
+        installed: None,
+        pin: false,
+    };
+    drop(browser);
+    let result = apply(&home, "", action, &|| Ok(()));
+    assert!(result.is_err());
+    assert_eq!(switches(&home), written);
+}
+
+#[test]
+fn the_details_of_a_hand_copied_mod_have_its_permissions_and_button() {
+    let (_temp, home, mut browser, mut window) = switch_browser();
+    browser.aid("details:top-mod");
+    window.settle(&mut browser, &home);
+    let words = window.settle(&mut browser, &home);
+    for text in [
+        "Copied in by hand",
+        "Keeps data in your saves (changes your game or saves)",
+        "Required code mods",
+        "dep-mod (^1)",
+        "Turn on",
+    ] {
+        assert!(shows(&words, text), "{text} in {words:?}");
+    }
+}

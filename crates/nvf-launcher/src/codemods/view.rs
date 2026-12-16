@@ -846,13 +846,18 @@ fn apply(
             pin,
         } => {
             let before = Local::read(home, BTreeSet::new(), data)?;
-            let keep = installed.is_some();
+            let updating = installed.is_some();
             let result =
                 install::install(home, &repo, &id, &release, installed.as_ref(), pin, may_change);
-            // Also after a failure, which may have switched the old version off: nothing
-            // stays on whose need is off.
+            // A failed install leaves what was there before, so it stays as it was: it can
+            // only have switched the mod off on the way.
+            let keep = updating || result.is_err();
+            if result.is_err() && install::switches_text(home)? == before.switches {
+                return result.map(|()| done(String::new()));
+            }
             let off = needs::keep_on(home, data, &before, &id, keep);
             result?;
+            let keep = updating;
             let version = &release.info.version;
             let name = &release.info.name;
             let off = off.map_err(|error| {

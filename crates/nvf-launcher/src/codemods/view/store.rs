@@ -565,6 +565,9 @@ impl Browser {
         if let Some((repo, _)) = found {
             self.selected = Some((repo.clone(), id.clone()));
             self.open_id = None;
+        } else if self.refresh.is_none() && self.by_others().any(|(other, _)| other == id) {
+            self.selected = Some((LOCAL.clone(), id.clone()));
+            self.open_id = None;
         }
     }
 

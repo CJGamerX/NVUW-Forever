@@ -15,7 +15,7 @@ pub(super) enum Prompt {
 /// The line while the game runs.
 pub(super) const RUNNING: &str =
     "The game is running, so code mods can't be changed until it closes.";
-pub(super) const RUNNING_DEVELOPER: &str = "The game is running: press your refresh key, or \"Refresh code mods\" (F8), in the game to apply changes made here.";
+pub(super) const RUNNING_DEVELOPER: &str = "The game is running: press your refresh key, or \"Refresh code mods\" in the F8 panel, to apply changes made here.";
 
 /// The game's data folder, for the mods installed in it.
 fn data(ini: &str) -> Option<std::path::PathBuf> {
