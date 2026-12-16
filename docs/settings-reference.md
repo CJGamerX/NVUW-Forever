@@ -3047,8 +3047,9 @@ graphics preset leaves the switch off. Enhanced turns it on.
   else about it changes (not its open state, its body or the simulation). A door
   with no bounds simply gets the fade, with no door motion. Under Fade and Fade, door
   opens a little the world waits from E until the black starts to clear, as behind a
-  loading screen, so nobody shoots you during the fade. Greyed while Seamless doors is
-  off. Not in the original [design, #8227].
+  loading screen, so nobody shoots you during the fade. Doors already in view when the
+  choice is switched to Fade, door opens a little swing from the next time their place
+  is loaded. Greyed while Seamless doors is off. Not in the original [design, #8227].
 - On NVF Features, Instant by default [design: owner 2026-12-15, #8227].
 - Registered in `engine/nvf-play/src/seamless.rs`
 

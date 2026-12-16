@@ -194,8 +194,9 @@ The **Door transition** row (`seamless-door-transition`, label "Door transition"
 Features › World Interaction, right after Seamless doors) chooses how a Cut or Held
 crossing is shown; it does not change Behind black travel, co-op (which keeps its
 loading screens) or fast travel. It is greyed, not hidden, while Seamless doors is
-off. Three values, a list; the first is the default, so nothing changes unless the
-player picks another [design, #8227]:
+off. Three values, a list; the first, Instant, is the default, so nothing changes unless
+the player picks another; the seamless-door scenarios keep their meaning [owner
+2026-12-15, #8234: the row allowed on NVF Features, default Instant]:
 
 - **Instant**: exactly as above. A cut swaps in the next frame with no black; a held
   black uses `FADE_OUT`/`FADE_IN` as today. [design, #8227]
