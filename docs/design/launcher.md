@@ -190,7 +190,7 @@ Graphics, the launcher on High performance [design].
   catalogs carry pictures), name, authors, two lines of description, the source badge (a
   third party's names `owner/repo`) and one status (Update available, Installed x.y.z, Needs a
   newer NVForever, or none). An entry this build can't read is greyed and does not open.
-  **Installed** holds the installed mods, those no source lists included. A card (click, or Tab
+  **Installed** holds the installed mods, those no source lists included (not yet one copied in by hand that no source lists). A card (click, or Tab
   and Enter) puts the mod's details in the grid's place: the main button beside the name
   (Install, Update, or Rollback and pin), the source, description, permissions, requirements,
   changelog, older versions, pin and uninstall; **Back** returns to the same place in the grid.
