@@ -26,7 +26,7 @@ mod intro;
 pub mod launch;
 #[cfg(feature = "desktop")]
 mod modlist;
-#[cfg(feature = "desktop")]
+#[cfg(all(test, feature = "desktop"))]
 mod mods_bench;
 #[cfg(any(feature = "mobile", test))]
 pub mod mobile;

@@ -5,21 +5,15 @@
 //! times the scan, conflict calculation, and per-frame row preparation stages, and cleans up on
 //! drop.
 
-#![allow(dead_code)]
-
-use std::collections::HashMap;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fnv_install::mod_order::{self, ModLine};
-use fnv_install::plugins;
+use fnv_install::EngineHome;
 
-use crate::app::{Clash, clash_notes, conflict_counts, mod_file_keys, top_level_names};
+use crate::app::{clash_notes, conflict_counts, load_mod_rows, scan_mod_folders, shared_paths_text};
 use crate::modlist;
-
-/// Side file of locked mods beside `mod-order.txt`, matching `HOME_LOCKS` in `app.rs`.
-const HOME_LOCKS: &str = "mod-locks.txt";
 
 /// Synthetic 24-byte `TES4` header stub (magic + zeroed header fields, zero masters) so
 /// `plugins_in_tree` finds realistic `.esp` entries without shipping any game data.
@@ -184,130 +178,34 @@ fn write_stub(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Mirrors `load_mod_rows` (`app.rs:2179-2219`) against `root` without touching any files.
-fn read_mod_rows(root: &Path) -> Vec<ModLine> {
-    let mods = root.join("mods");
-    let mut found = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&mods) {
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
-                continue;
-            };
-            if name.starts_with('.') || modlist::is_tool_dir(&name) {
-                continue;
-            }
-            found.push(name);
-        }
-    }
-    found.sort_by_key(|a| a.to_ascii_lowercase());
-    let text = std::fs::read_to_string(root.join("mod-order.txt")).unwrap_or_default();
-    let mut rows = mod_order::read_mod_order(&text);
-    let locks = std::fs::read_to_string(root.join(HOME_LOCKS)).unwrap_or_default();
-    mod_order::apply_side_file(&mut rows, &locks);
-    let mut order: Vec<ModLine> = Vec::new();
-    for row in rows {
-        if row.separator {
-            order.push(row);
-            continue;
-        }
-        if let Some(real) = found.iter().find(|n| n.eq_ignore_ascii_case(&row.name)) {
-            if !order.iter().any(|m| !m.separator && m.name.eq_ignore_ascii_case(real)) {
-                order.push(ModLine { name: real.clone(), ..row });
-            }
-        }
-    }
-    for name in found {
-        if !order.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
-            order.push(ModLine::module(name, true));
-        }
-    }
-    order
-}
-
-/// Mirrors `App::shared_paths` (`app.rs:6604-6616`).
-fn shared_paths_text(clashes: &HashMap<String, Vec<Clash>>, name: &str) -> String {
-    let Some(notes) = clashes.get(name) else {
-        return String::new();
-    };
-    let mut lines = Vec::new();
-    for note in notes {
-        let which = if note.wins { "used" } else { "skipped" };
-        for file in &note.files {
-            lines.push(format!("{file}\t{which}\t{}", note.other));
-        }
-    }
-    lines.sort();
-    lines.dedup();
-    lines.join("\n")
-}
-
 /// Measures the three Mods page data stages against an existing launcher home at `root`
 /// (read-only: never modifies `root`).
 pub(crate) fn measure_home(root: &Path) -> BenchReport {
-    let mods = root.join("mods");
-
-    // Stage 1a: read mod-order.txt and reconcile with mods/ folders.
+    // Stage 1a: read mod-order.txt and reconcile with mods/ folders (the app's own code).
+    let home = EngineHome::new(root.to_path_buf());
     let t0 = Instant::now();
-    let mod_rows = read_mod_rows(root);
+    let mod_rows = load_mod_rows(&home);
     let mod_order_read = t0.elapsed();
 
-    // Stage 1b: full folder scan mirroring App::refresh_plugin_notes (app.rs:3855-3900).
+    // Stage 1b: the folder scan of `App::refresh_plugin_notes` (the app's own code; the
+    // source lines of `mod-meta/<mod>/source.txt` are left out, as the synthetic home has none).
     let t1 = Instant::now();
-    let mut folder_counts: HashMap<String, usize> = HashMap::new();
-    let mut folder_types: HashMap<String, &'static str> = HashMap::new();
-    let mut mod_notes: HashMap<String, String> = HashMap::new();
-    let mut folder_files: HashMap<String, Vec<String>> = HashMap::new();
-    let mut plugin_home: HashMap<String, String> = HashMap::new();
-    let mut plugin_folders: HashMap<String, Vec<String>> = HashMap::new();
-    let mut total_files = 0usize;
-    let mut total_plugins = 0usize;
-    let mut notes_present = 0usize;
-
-    for row in &mod_rows {
-        if row.separator {
-            continue;
-        }
-        let folder = mods.join(&row.name);
-        let files = mod_file_keys(&folder);
-        let kind = if folder.is_symlink() {
-            "linked"
-        } else {
-            modlist::folder_type(&files, &top_level_names(&folder))
-        };
-        let note = std::fs::read_to_string(root.join("mod-meta").join(&row.name).join("note.txt")).unwrap_or_default();
-        let listed = plugins::plugins_in_tree(&folder);
-        total_files += files.len();
-        total_plugins += listed.len();
-        if !note.is_empty() {
-            notes_present += 1;
-        }
-        folder_counts.insert(row.name.clone(), listed.len());
-        folder_types.insert(row.name.clone(), kind);
-        mod_notes.insert(row.name.clone(), note);
-        folder_files.insert(row.name.clone(), files);
-        for (name, _) in listed {
-            let key = name.to_ascii_lowercase();
-            plugin_home.insert(key.clone(), row.name.clone());
-            if row.on {
-                plugin_folders.entry(key).or_default().push(row.name.clone());
-            }
-        }
-    }
+    let scan = scan_mod_folders(&home, &mod_rows, |_| None);
     let folder_scan = t1.elapsed();
     let stage1_scan_total = mod_order_read + folder_scan;
-    black_box((&folder_counts, &folder_types, &mod_notes, &plugin_home, &plugin_folders));
+    let folder_files = &scan.folder_files;
+    let total_files = folder_files.values().map(Vec::len).sum();
+    let total_plugins = scan.folder_counts.values().sum();
+    let notes_present = scan.mod_notes.values().filter(|n| !n.is_empty()).count();
+    black_box(&scan);
 
-    // Stage 2: clash_notes across all enabled mods (app.rs:2566-2600, 3902-3905).
+    // Stage 2: clash_notes across all enabled mods (`App::recompute_clashes`).
     let t2 = Instant::now();
     let clash_rows: Vec<(String, bool)> = mod_rows.iter().map(|r| (r.name.clone(), r.on)).collect();
-    let clashes = clash_notes(&clash_rows, &folder_files);
+    let clashes = clash_notes(&clash_rows, folder_files);
     let stage2_clash_notes = t2.elapsed();
 
-    // Stage 3: per-frame row preparation across all visible rows (mirroring app.rs:5225-5328).
+    // Stage 3: the per-row work `mods_page` does each frame for every row.
     let t3_kind = Instant::now();
     for row in &mod_rows {
         if row.separator {
@@ -380,18 +278,14 @@ pub(crate) fn measure_home(root: &Path) -> BenchReport {
     }
 }
 
-/// RAII temporary folder cleaned up on drop. Uses `~/nvf-nvme/` when present so large synthetic
-/// homes stay off `/home`, falling back to `std::env::temp_dir()`.
+/// RAII temporary folder in `std::env::temp_dir()`, removed on drop.
 struct TempBenchDir {
     path: PathBuf,
 }
 
 impl TempBenchDir {
     fn new(tag: &str) -> Result<Self, String> {
-        let base = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("nvf-nvme"))
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(std::env::temp_dir);
+        let base = std::env::temp_dir();
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
