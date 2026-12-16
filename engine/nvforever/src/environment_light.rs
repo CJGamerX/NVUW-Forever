@@ -1,16 +1,18 @@
 //! The views' environment light (#6467 slice 1; docs/design/graphics-enhanced.md §3.29)
 //! [design]: which (diffuse, specular) pair of cubes Bevy's `EnvironmentMapLight` holds on each
-//! view and light probe, and at what intensity. NVForever's own rendering: the original draws
-//! no image-based light and no ambient reflection (docs/design/layer3.md); nothing here
-//! describes it.
+//! view and light probe, and at what intensity. This module is the component's one writer: no
+//! other code inserts, changes or removes it on a view or probe. NVForever's own rendering:
+//! the original draws no image-based light and no ambient reflection (docs/design/layer3.md);
+//! nothing here describes it.
 //!
 //! - **The table** ([`table`]): for a view, by the run's lighting, the view's kind, the run's
 //!   rows and whether the mount has a reflecting set ([`Key`]), the pairs it may hold in order
 //!   of preference; the first one available in the frame is the one given, and an empty row
-//!   means no light. The rows are what the writers of the light did between them before this
-//!   module (physical_ibl.rs `update_physical_ibl`, nvf_assets reflection_cube.rs
+//!   means no light. The rows are what the five writers of the light before this module did
+//!   between them (physical_ibl.rs `update_physical_ibl`, nvf_assets reflection_cube.rs
 //!   `attach_lights`, reflection_sky.rs's removal of an inherited light, scene_cube.rs's binds
-//!   and fall-backs), written down as data, so slice 1 changes no picture:
+//!   and fall-backs, and through `attach_lights` the room probes'), written down as data, so
+//!   slice 1 changes no picture:
 //!   - with the display-value lighting the world camera holds the synthetic cube (black
 //!     diffuse, the cube's specular) where reflections are on ([`Key::on`]), the scene capture
 //!     in its place where the scene cube is installed, and nothing otherwise; a room probe
@@ -56,7 +58,6 @@
 //!   `environment light: <view> <entity>: diffuse <d>, specular <s>, intensity <v> (was ...)`
 //!   at each change of a view's pair (info for the world camera, debug for the others, a lens
 //!   being made at every raise); `environment light summary: ...` at exit.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use bevy::light::EnvironmentMapLight;
 use bevy::prelude::*;
@@ -115,7 +116,10 @@ pub(crate) struct Key {
     pub view: ViewKind,
     pub rows: Rows,
     /// The mount has an authored set with an `_orm` (nvf_assets
-    /// `authored::mount_has_reflecting_sets`), fixed at the start.
+    /// `authored::mount_has_reflecting_sets`), fixed at the start. Asked only under Physical
+    /// lighting (main.rs): with the display-value lighting it is taken as true, since every
+    /// pair the table gives there holds the synthetic cube or a capture bound in its place,
+    /// and reflection_sky.rs makes that cube only where the mount has such a set (`decide`).
     pub reflecting_sets: bool,
 }
 
