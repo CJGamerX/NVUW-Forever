@@ -306,13 +306,14 @@ fn a_failed_gate_is_told_once() {
     let mut app = writer_app(Lighting::Display, true, false, failed);
     world_camera(&mut app);
     app.update();
-    assert!(!app.world().resource::<EnvironmentLight>().gate_told, "no cube yet");
+    assert_eq!(app.world().resource::<EnvironmentLight>().gate_told, 0, "no cube yet");
     let camera = world_camera(&mut app);
     let cube = filled_cube(&mut app);
     app.world_mut().entity_mut(camera).insert(cube);
-    app.update();
-    app.update();
-    assert!(app.world().resource::<EnvironmentLight>().gate_told);
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(app.world().resource::<EnvironmentLight>().gate_told, 1, "told once in three frames");
 }
 
 /// The scene capture (#6035): bound, the world camera holds the shown cube beside the synthetic

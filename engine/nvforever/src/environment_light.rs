@@ -2,9 +2,10 @@
 //! [design]: which (diffuse, specular) pair of cubes Bevy's `EnvironmentMapLight` holds on each
 //! view and light probe, and at what intensity. This module is the component's one writer: no
 //! other code inserts, changes or removes it on a view or probe (the source test
-//! `no_other_file_writes_the_light` reads every file of nvforever and nvf_assets for it; a
-//! clone of a light read elsewhere and inserted is the one write it cannot see; Bevy's own
-//! insert on scene_cube.rs's filter entities is in vendor/, and they are no view). NVForever's
+//! `no_other_file_writes_the_light` reads every file of nvforever and nvf_assets for it; what
+//! it cannot see is listed in its notes, a clone of a light read elsewhere and inserted
+//! foremost; Bevy's own insert on scene_cube.rs's filter entities is in vendor/, and they are
+//! no view). NVForever's
 //! own rendering: the original draws no image-based light and no ambient reflection
 //! (docs/design/layer3.md); nothing here describes it.
 //!
@@ -41,7 +42,12 @@
 //!     (`ReflectionCube::ready`), or the cube shown on the view before ([`EnvironmentLight`]'s
 //!     latch, kept until the view's cube is another or the view goes): a view keeps its cube
 //!     through a refill, and a fall-back from the scene capture shows the synthetic cube
-//!     whether or not its refill is written, as before;
+//!     whether or not its refill is written, as before. Deliberately as main: the latch is set
+//!     when the capture is shown too, on the cube the view holds then, which may not be
+//!     uploaded yet (a cube replaced under a bound capture), and a fall-back then shows that
+//!     cube, as main's scene_cube.rs `drive` did by inserting `ReflectionCube::light()` at its
+//!     blend-failure and room-change fall-backs whatever the cube's state. So a view never draws
+//!     with an empty cube on its first attach; after a capture it holds no more than main did;
 //!   - the scene capture: the view has a cube and the capture is bound on it
 //!     ([`CapturedLight`], scene_cube.rs).
 //! - **Writing** ([`write_lights`], the one system that inserts, changes or removes the
@@ -400,7 +406,8 @@ pub(crate) struct EnvironmentLight {
     /// Each cube's generation last seen while it was not fading.
     generations: HashMap<Entity, u64>,
     sky_logged: bool,
-    gate_told: bool,
+    /// How often the gate's failure was told (once at most).
+    gate_told: u32,
     counts: Counts,
 }
 
@@ -567,8 +574,8 @@ pub(crate) fn write_lights(
             info!("physical PBR: the sky's image-based light is attached to a world camera");
         }
     }
-    if gate == GateState::Failed && any_cube && !state.gate_told {
-        state.gate_told = true;
+    if gate == GateState::Failed && any_cube && state.gate_told == 0 {
+        state.gate_told += 1;
         error!("reflection cube: the reflection gate is not installed; no cube is attached in this run");
     }
     state.shown.retain(|e, _| live.contains(e));

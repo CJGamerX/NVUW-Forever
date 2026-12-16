@@ -839,7 +839,7 @@ code does today. Nothing here changes a picture, and nothing is [observed] yet.
   of attaching them and nvf_assets `reflection_cube.rs` no longer attaches a cube. The lines
   the scenarios above expect keep their words; no picture changes. The paired line
   `reflection cube: attached to ... paired with physical diffuse IBL` is now logged at every
-  pairing, still not expected by the scenarios.
+  pairing of a view that already had a light, still not expected by the scenarios.
 
 ### The captured scene (Reflections on authored materials: Scene, #6035)
 

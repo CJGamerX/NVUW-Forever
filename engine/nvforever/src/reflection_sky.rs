@@ -1181,7 +1181,7 @@ pub struct ReflectionSky {
 }
 
 /// The room marker the capture bound on the world camera is anchored to, none while no capture
-/// is bound or it is anchored otherwise: written by scene_cube.rs (`publish_room`, PostUpdate),
+/// is bound or it is anchored otherwise: written by scene_cube.rs (`publish`, PostUpdate),
 /// so [`produce`] reads the previous frame's ([`wanted_probes`]).
 #[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShownCaptureRoom(pub Option<u32>);

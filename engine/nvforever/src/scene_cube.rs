@@ -1125,7 +1125,7 @@ fn publish(state: Res<SceneCube>, room: Option<ResMut<crate::reflection_sky::Sho
         room.set_if_neq(crate::reflection_sky::ShownCaptureRoom(state.bound.and(state.shown.room())));
     }
     if let Some(mut captured) = captured {
-        captured.set_if_neq(CapturedLight { bound: state.bound.map(|e| (e, state.shown_cube.clone())), refresh: state.refresh });
+        captured.set_if_neq(CapturedLight { bound: state.bound.map(|e| (e, state.shown_cube.clone())), refresh: state.refreshes.iter().sum() });
     }
 }
 
@@ -1589,6 +1589,10 @@ mod tests {
         state.shown.finish(0.0, 1).expect("shown");
         let shown_cube = Assets::<Image>::default().add(Image::default());
         state.shown_cube = shown_cube.clone();
+        // Three captures started, two finished: the finished ones are published, as the scene
+        // cube's summary counts them.
+        state.refresh = 3;
+        state.refreshes[0] = 2;
         app.insert_resource(state).init_resource::<ShownCaptureRoom>().init_resource::<CapturedLight>().add_systems(Update, publish);
         app.update();
         assert_eq!(*app.world().resource::<ShownCaptureRoom>(), ShownCaptureRoom(None), "not bound: the synthetic cube, nobody left out");
@@ -1597,6 +1601,7 @@ mod tests {
         app.update();
         assert_eq!(*app.world().resource::<ShownCaptureRoom>(), ShownCaptureRoom(Some(7)));
         assert_eq!(app.world().resource::<CapturedLight>().bound, Some((Entity::PLACEHOLDER, shown_cube)), "the bound capture, for environment_light.rs");
+        assert_eq!(app.world().resource::<CapturedLight>().refresh, 2, "the finished refreshes, not the started ones");
         app.world_mut().resource_mut::<SceneCube>().bound = None;
         app.update();
         assert_eq!(*app.world().resource::<ShownCaptureRoom>(), ShownCaptureRoom(None), "a fall-back to the synthetic cube");

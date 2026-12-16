@@ -6670,8 +6670,9 @@ never get a light.
   captured light stayed.
 - **Log**: the lines of before keep their words: `reflection cube: attached to ... (generation
   n, intensity v)` when a view without a light gets the synthetic pair, `...; paired with physical
-  diffuse IBL)` when the synthetic specular takes the sky's (now logged at every such pairing:
-  it was logged only when the PostUpdate writer happened to see the upload first), `physical PBR:
+  diffuse IBL)` when the synthetic specular takes the sky's (now logged at every such pairing of
+  a view that already had a light: it was logged only when the PostUpdate writer happened to see
+  the upload first), `physical PBR:
   the sky's image-based light is attached to a world camera` once, the gate's error once. New:
   `environment light: <view> <entity>: diffuse <d>, specular <s>, intensity <v> (was ...)` at each
   change of a view's pair (info on the world camera, debug on the others) and `environment light
