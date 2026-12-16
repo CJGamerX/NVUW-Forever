@@ -742,8 +742,8 @@ struct SunSkyRatio {
 ///   :2558) and the surface returns `albedo · Fd · N·L · colour · E`, with `Fd` about Lambert's
 ///   1/π (render/pbr_lighting.wesl `Fd_Burley`, :514; `directional_light`, :846). Per albedo
 ///   and per `light_unit`: `colour · E · y / (π · light_unit)`.
-/// - Sky: the environment map's intensity is `light_unit()` (`update_physical_ibl`, at the
-///   default preset), the diffuse cube sample is multiplied by it (light_probe/
+/// - Sky: the environment map's intensity is `light_unit()` (environment_light.rs `intensity`,
+///   at the default preset), the diffuse cube sample is multiplied by it (light_probe/
 ///   environment_map.wesl :260-264) and the surface returns `kD · irradiance`
 ///   (environment_map.wesl :380-383), with no 1/π: the cube holds irradiance / π, which is
 ///   what `convolve_diffuse` computes (a cosine-weighted average, with the 0.85 diffuse
@@ -1627,6 +1627,35 @@ mod tests {
         // Re-extracting unchanged `sent` does not re-queue a write.
         upload.receive(&state);
         assert!(!upload.pending);
+    }
+
+    /// Review of #6124, end to end since #6467 slice 1: the visual preset's scale reaches the
+    /// published `SkyLight` (environment_light.rs bounds it per view): a dimming preset's
+    /// `sky × ambient` (0.8 × 0.75) and a brightening one's (sky 2), raw.
+    #[test]
+    fn the_published_sky_light_carries_the_presets_scale() {
+        use crate::tone_presets::{LightingPreset, LightingSlot, TonePreset, TonePresets};
+        let dimming = LightingSlot { sky: 0.8, ambient: 0.75, ..LightingSlot::default() };
+        let brightening = LightingSlot { sky: 2.0, ..LightingSlot::default() };
+        for (slot, want) in [(dimming, 0.6), (brightening, 2.0)] {
+            let preset = TonePreset {
+                name: "IBL Scale Test".into(),
+                lighting: LightingPreset { day: slot, sunset: slot, night: slot, interior: slot },
+                ..TonePreset::default_preset()
+            };
+            let mut world = World::new();
+            world.insert_resource(SkyState::default());
+            world.insert_resource(Assets::<Image>::default());
+            world.insert_resource(PhysicalIblState::default());
+            world.insert_resource(TonePresets { presets: vec![preset], active: "IBL Scale Test".into(), ..TonePresets::default() });
+            world.init_resource::<SkyLight>();
+            let mut schedule = Schedule::default();
+            schedule.add_systems(update_physical_ibl);
+            schedule.run(&mut world);
+            let published = world.resource::<SkyLight>();
+            assert!(published.cubes.is_some());
+            assert!((published.scale - want).abs() < 1e-5, "{} vs {want}", published.scale);
+        }
     }
 
     #[test]

@@ -6637,7 +6637,9 @@ changes no picture: the table is what the writers did between them.
 | both | any other entity with a cube (the reflection field's camera A) | any | synthetic |
 
 [1] Reflections on authored materials not Off, Authored materials on and an authored set with
-an `_orm` in the mount (reflection_sky.rs `run_switch`). [2] Only before the sky's first rebuild,
+an `_orm` in the mount (reflection_sky.rs `run_switch`). Under the display-value lighting the
+mount is not asked at the start (main.rs): the synthetic cube every display row needs exists only
+where the mount has such a set (reflection_sky.rs `decide`), so the result is the same. [2] Only before the sky's first rebuild,
 which the first frame makes. Minigame, menu, minimap and extra cameras are not in the table and
 never get a light.
 
@@ -6657,8 +6659,15 @@ never get a light.
   Update and PostUpdate also landed before extraction, so the frame a change shows is main's.
   Three cases were already decided by the render thread or by system order and can now come
   a frame apart from before: the GPU upload landing between Update and PostUpdate (the pairing is
-  now always seen in PostUpdate), a scope lens made in Update (now lit on the frame it is made),
-  and a replaced camera or cube (noticed in the same frame; tests only).
+  now always seen in PostUpdate); any view spawned in Update under Physical lighting, now lit on
+  the frame it is spawned (a scope's lens, a respawned world camera); and a replaced camera or
+  cube (noticed in the same frame; tests only). The line `physical PBR: the sky's image-based
+  light is attached to a world camera` now comes from the first frame's PostUpdate.
+- **Where it differs from before, in states the game does not reach**: a light from an unrelated
+  source on a view the table knows is replaced (before, it stayed); a cube on the water mirror or
+  a scope's lens under Physical lighting is not paired; and if the scene cube's blend pipeline
+  fails on the frame the world camera's cube vanishes, the camera has no light, where before the
+  captured light stayed.
 - **Log**: the lines of before keep their words: `reflection cube: attached to ... (generation
   n, intensity v)` when a view without a light gets the synthetic pair, `...; paired with physical
   diffuse IBL)` when the synthetic specular takes the sky's (now logged at every such pairing:

@@ -1587,15 +1587,20 @@ mod tests {
         let mut state = SceneCube::new(Mode::Moved, Arc::new(Shared::default()));
         state.shown.start(0.0, 1, false, Anchor::Room(BoxSource::Marker(7)));
         state.shown.finish(0.0, 1).expect("shown");
-        app.insert_resource(state).init_resource::<ShownCaptureRoom>().add_systems(Update, publish);
+        let shown_cube = Assets::<Image>::default().add(Image::default());
+        state.shown_cube = shown_cube.clone();
+        app.insert_resource(state).init_resource::<ShownCaptureRoom>().init_resource::<CapturedLight>().add_systems(Update, publish);
         app.update();
         assert_eq!(*app.world().resource::<ShownCaptureRoom>(), ShownCaptureRoom(None), "not bound: the synthetic cube, nobody left out");
+        assert_eq!(app.world().resource::<CapturedLight>().bound, None);
         app.world_mut().resource_mut::<SceneCube>().bound = Some(Entity::PLACEHOLDER);
         app.update();
         assert_eq!(*app.world().resource::<ShownCaptureRoom>(), ShownCaptureRoom(Some(7)));
+        assert_eq!(app.world().resource::<CapturedLight>().bound, Some((Entity::PLACEHOLDER, shown_cube)), "the bound capture, for environment_light.rs");
         app.world_mut().resource_mut::<SceneCube>().bound = None;
         app.update();
         assert_eq!(*app.world().resource::<ShownCaptureRoom>(), ShownCaptureRoom(None), "a fall-back to the synthetic cube");
+        assert_eq!(app.world().resource::<CapturedLight>().bound, None, "a fall-back: environment_light.rs shows the synthetic cube");
     }
 
     #[test]

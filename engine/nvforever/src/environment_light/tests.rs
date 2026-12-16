@@ -607,8 +607,11 @@ fn app_physical_watched() -> App {
 
 // The one writer (module notes): no other source file of nvforever or nvf_assets constructs
 // Bevy's `EnvironmentMapLight`, takes it mutably or removes it. Read as text (the precedent of
-// mesh_blend_shader_tests.rs), tests included, `//` comments left out. Known gap: inserting a
-// clone of a light read elsewhere is not seen.
+// mesh_blend_shader_tests.rs), tests included, `//` comments left out. An import renamed with
+// `as` fails it (writes through the alias would not be seen). Blind spots: a clone of a light
+// read elsewhere and inserted; `<EnvironmentMapLight as Default>::default()`; whole-entity
+// writes (`EntityMut`, `clear()`, a despawn); crates other than nvforever and nvf_assets; a `//`
+// inside a string literal, which cuts the rest of its line.
 
 const LIGHT: &str = "EnvironmentMapLight";
 
@@ -632,6 +635,10 @@ fn light_writes(source: &str) -> Vec<(usize, &'static str)> {
             found.push((line, "constructed"));
             continue;
         }
+        if after.starts_with("as ") {
+            found.push((line, "renamed"));
+            continue;
+        }
         // What comes before, without white space (`&'static mut ` is `&'staticmut`).
         let mut from = at.saturating_sub(160);
         while !text.is_char_boundary(from) {
@@ -647,7 +654,7 @@ fn light_writes(source: &str) -> Vec<(usize, &'static str)> {
         let open_tuple = |call: &str| before.rfind(call).is_some_and(|p| !before[p..].contains(')'));
         let how = if before.ends_with("Mut<") || before.ends_with("&mut") || lifetime_then("Mut<'", ",") || lifetime_then("&'", "mut") || before.ends_with("get_mut::<") {
             Some("taken mutably")
-        } else if before.ends_with("remove::<") || before.ends_with("take::<") || open_tuple("remove::<(") || open_tuple("take::<(") {
+        } else if before.ends_with("remove::<") || before.ends_with("take::<") || before.ends_with("remove_with_requires::<") || open_tuple("remove::<(") || open_tuple("take::<(") {
             Some("removed")
         } else {
             None
@@ -701,6 +708,9 @@ fn the_source_check_tells_writes_from_reads() {
         ("commands.entity(e).insert(EnvironmentMapLight::default());", "constructed"),
         ("insert(EnvironmentMapLight {\n    intensity: 1.0,\n    ..default()\n})", "constructed"),
         ("fn light(&self) -> EnvironmentMapLight {", "constructed"),
+        ("use bevy::light::EnvironmentMapLight as Light;", "renamed"),
+        ("use bevy::light::{EnvironmentMapLight as Light, LightProbe};", "renamed"),
+        ("commands.entity(e).remove_with_requires::<EnvironmentMapLight>();", "removed"),
     ] {
         assert_eq!(light_writes(forbidden), [(1, how)], "{forbidden}");
     }
