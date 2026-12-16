@@ -232,7 +232,8 @@ pub(crate) fn update_physical_aerial(
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
     cams: Query<(&GlobalTransform, &Projection, Option<&DistanceFog>), With<FlyCam>>,
     mut out: ResMut<MainPhysicalAerial>,
-    mut logged: Local<Option<medium::PhysicalAir>>,
+    real: Res<Time<bevy::time::Real>>,
+    mut logged: Local<Option<(medium::PhysicalAir, f64)>>,
 ) {
     let Some(sky) = sky else {
         out.active = false;
@@ -272,10 +273,11 @@ pub(crate) fn update_physical_aerial(
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let preset = medium::sky_preset(presets.as_deref(), in_studio, &sky);
     let air = medium::PhysicalAir::from_sky(&sky, extinction, fog.color.to_linear().alpha, mean_cover, preset);
-    // Once when first written, then whenever a term has moved more than 5 %.
-    if logged.as_ref().is_none_or(|last| air.moved_from(last)) {
+    // Once when first written, then on a real change, at most every 2 s of wall time.
+    let secs = real.elapsed_secs_f64();
+    if air.line_due(logged.as_ref(), secs) {
         info!("{}", air.log_line());
-        *logged = Some(air);
+        *logged = Some((air, secs));
     }
 
     out.active = true;
@@ -516,7 +518,10 @@ mod tests {
         let gate = build.find("if !nvf_assets::authored::physical_pbr() {\n            return;\n        }").expect("the Display lighting return");
         let writer = build.find("update_physical_aerial").expect("the writer's registration");
         assert!(gate < writer, "the air's writer is registered after the Display lighting return");
-        assert_eq!(build.matches("medium::").count(), 0, "nothing of the description registered elsewhere");
+        // The plugin registers nothing else of the description (its other `medium::` is the
+        // trace pass's, `crate::medium::medium_trace_pass`).
+        assert_eq!(build.matches("PhysicalAir").count(), 0, "nothing of the description registered elsewhere");
+        assert_eq!(build.matches("update_physical_aerial").count(), 1, "the writer registered once");
         let body = &src[src.find("pub(crate) fn update_physical_aerial(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert_eq!(body.matches("medium::PhysicalAir::from_sky(").count(), 1, "the one place the air is filled");

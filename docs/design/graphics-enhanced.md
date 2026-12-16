@@ -5954,12 +5954,14 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
   and its weight, km per unit, the look-faded mist, the land's haze colour (above), the
   preset's sky terms, the table's Mie terms (scattering by the clearness between
   `MIE_HAZY` and `MIE_CLEAR`, extinction 1.11 times it, the Cornette-Shanks g
-  `mix(0.68 + 0.10 c, 0.35, overcast)`, the direct sun's share `1 - 0.7 (overcast +
-  0.5 rain)`, all computed on the CPU since this slice) and the clouds' own air
+  `mix(0.68 + 0.10 c, 0.35, overcast)`, the direct sun's share `1 - 0.7 clamp(overcast +
+  0.5 rain, 0, 1)`, all computed on the CPU since this slice) and the clouds' own air
   (`CloudAir`). In this slice every value is the one its reader took before, so the picture
   does not change; the land's haze colour and the clouds' differ, as they did, and a later
   slice makes them one. Its log line, `air medium: haze land (…) clouds (…), Mie …`, is
-  written when it is first filled and when a term moves more than 5 %.
+  written when it is first filled, then on a real change (the overcast, the rain and g by
+  more than 0.05, the other terms by more than 10 % above a floor), at most every 2 s of
+  wall time.
   The clouds' own air (cloud_archetype_march.wesl, read through `ArchAir`, which
   medium_trace.wesl builds from the uniform):
   - *Far haze* (LAB `farhaze`, `lab8.w`, at most 0.85): an archetype cloud hit farther than
@@ -6183,7 +6185,7 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
 | `AIR_FLOOR_SHARE`, `AIR_FLOOR_START`, `AIR_FLOOR_FULL`, `AIR_FLOOR_RISE_START`, `AIR_FLOOR_RISE_END` (physical_aerial_lut.wesl) | 0.6; 30,000, 80,000; 8,000, 20,000 units | [design, #6073] |
 | `TWILIGHT_AIR_SHARE`, `TWILIGHT_AIR_DIM` (physical_aerial_lut.wesl) | 0.8, 0.9 | [design, #6073] |
 | the air's description (physical_aerial/medium.rs `PhysicalAir`): the fog law, clearness and weight, km per unit, mist, land haze colour, preset terms | as `update_physical_aerial` wrote them before (sky.rs, the camera's `DistanceFog`, `effective_km_per_unit`, `mist_params`) | [design, #6469 slice 1a] moved, not changed: a table test packs the old body's uniform bit for bit |
-| the table's Mie terms (`PhysicalAir`: `mie_scattering_km`, `mie_extinction_km`, `g`, `direct_sun`; uniform `air_mie`) | `mix(MIE_HAZY, MIE_CLEAR, clearness)`; × 1.11 (`MIE_EXTINCTION_PER_SCATTERING`); `mix(0.68 + 0.10 clearness, 0.35, overcast)`; `1 − 0.70 (overcast + 0.5 rain)` | [design, #6073] the LUT shader's arithmetic, on the CPU since #6469 |
+| the table's Mie terms (`PhysicalAir`: `mie_scattering_km`, `mie_extinction_km`, `g`, `direct_sun`; uniform `air_mie`) | `mix(MIE_HAZY, MIE_CLEAR, clearness)`; × 1.11 (`MIE_EXTINCTION_PER_SCATTERING`); `mix(0.68 + 0.10 clearness, 0.35, overcast)`; `1 − 0.70 · clamp(overcast + 0.5 rain, 0, 1)` | [design, #6073] the LUT shader's arithmetic, on the CPU since #6469 |
 | the clouds' haze colour (`CloudAir::haze_rgb`; uniform `air_haze.rgb`) | cloud_archetypes.rs `archetype_sky_horizon`, the value the cloud uniform's `sky_horizon` carries | [design, #6469] |
 | `BEAM_SIGMA_PER_UNIT`, `BEAM_SCALE_HEIGHT`, `BEAM_TAU_CAP`, `BEAM_PHASE_CAP` (medium.rs; uniform `air_beam`), `BEAM_G` (`air_haze.w`) | 1.15·10⁻⁶ per unit, 28,000 units, 0.14, 9; 0.72 | [design] the sunbeams below the deck, the march's former literals |
 | the beams' light (`CloudAir::beam_sun`; uniform `air_sun`) | none (`w` 0): the clouds' sun colour, times 1.15 in the march | [design] |

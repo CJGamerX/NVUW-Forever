@@ -106,6 +106,9 @@ pub(crate) struct PhysicalAir {
     pub(crate) clouds: CloudAir,
 }
 
+/// The fewest wall-clock seconds between two of the air's log lines.
+pub(crate) const AIR_LINE_MIN_SECS: f64 = 2.0;
+
 /// WGSL's `mix` as its specification writes it, `a * (1 - t) + b * t`.
 fn wgsl_mix(a: f32, b: f32, t: f32) -> f32 {
     a * (1.0 - t) + b * t
@@ -159,7 +162,7 @@ impl PhysicalAir {
             km_per_unit: effective_km_per_unit(far),
             mie_scattering_km,
             mie_extinction_km: mie_scattering_km * MIE_EXTINCTION_PER_SCATTERING,
-            g: wgsl_mix(0.68 + 0.10 * c, 0.35, overcast),
+            g: wgsl_mix(crate::atmo_luts::mie_g(c), 0.35, overcast),
             direct_sun: 1.0 - 0.70 * (overcast + 0.5 * rain).clamp(0.0, 1.0),
             mist,
             haze_rgb: Vec3::from_array(sky.physical_horizon_color()),
@@ -179,26 +182,35 @@ impl PhysicalAir {
         )
     }
 
-    /// Whether a term of the log's line has moved more than 5 % from `last` (of the larger of
-    /// the two values, at least a small floor, so a colour near black or a mist near none does
-    /// not log every frame).
+    /// Whether a term of the log's line has really changed since `last`: the 0..1 terms (the
+    /// overcast, the rain, the table's g) by more than 0.05, as the cloud amount's line steps
+    /// (cloud_archetypes.rs `LoggedTerms::due`); the others by more than 10 % of the larger
+    /// value, held at least at a floor (0.05 for a haze channel, 0.005 per km for the Mie
+    /// scattering, 0.01 per km for the mist, the clear-air scale for km per unit), so a
+    /// colour near black or a mist near none does not log.
     pub(crate) fn moved_from(&self, last: &Self) -> bool {
         let (a, b) = (self, last);
-        let pairs = [
-            (a.haze_rgb.x, b.haze_rgb.x, 1e-3),
-            (a.haze_rgb.y, b.haze_rgb.y, 1e-3),
-            (a.haze_rgb.z, b.haze_rgb.z, 1e-3),
-            (a.clouds.haze_rgb.x, b.clouds.haze_rgb.x, 1e-3),
-            (a.clouds.haze_rgb.y, b.clouds.haze_rgb.y, 1e-3),
-            (a.clouds.haze_rgb.z, b.clouds.haze_rgb.z, 1e-3),
-            (a.mie_scattering_km, b.mie_scattering_km, 1e-5),
-            (a.g, b.g, 1e-3),
-            (a.km_per_unit, b.km_per_unit, 1e-7),
-            (a.mist.x, b.mist.x, 1e-2),
-            (a.mist.y, b.mist.y, 1e-2),
-            (a.mist.z, b.mist.z, 1e-3),
+        let absolute = [(a.mist.x, b.mist.x), (a.mist.y, b.mist.y), (a.g, b.g)];
+        let relative = [
+            (a.haze_rgb.x, b.haze_rgb.x, 0.05),
+            (a.haze_rgb.y, b.haze_rgb.y, 0.05),
+            (a.haze_rgb.z, b.haze_rgb.z, 0.05),
+            (a.clouds.haze_rgb.x, b.clouds.haze_rgb.x, 0.05),
+            (a.clouds.haze_rgb.y, b.clouds.haze_rgb.y, 0.05),
+            (a.clouds.haze_rgb.z, b.clouds.haze_rgb.z, 0.05),
+            (a.mie_scattering_km, b.mie_scattering_km, 0.005),
+            (a.km_per_unit, b.km_per_unit, super::AERIAL_KM_PER_UNIT),
+            (a.mist.z, b.mist.z, 0.01),
         ];
-        pairs.iter().any(|&(x, y, floor)| (x - y).abs() > 0.05 * x.abs().max(y.abs()).max(floor))
+        absolute.iter().any(|&(x, y)| (x - y).abs() > 0.05)
+            || relative.iter().any(|&(x, y, floor)| (x - y).abs() > 0.10 * x.abs().max(y.abs()).max(floor))
+    }
+
+    /// Whether the log's line is due at `secs` (wall-clock seconds): always for the first
+    /// description; after that only on a real change ([`Self::moved_from`] the last line's) and
+    /// no sooner than [`AIR_LINE_MIN_SECS`] after the last line.
+    pub(crate) fn line_due(&self, last: Option<&(Self, f64)>, secs: f64) -> bool {
+        last.is_none_or(|(air, at)| secs - at >= AIR_LINE_MIN_SECS && self.moved_from(air))
     }
 
     /// The aerial uniform for the main view's matrices.
@@ -370,10 +382,12 @@ mod tests {
         );
     }
 
-    /// The log's line names both haze colours and the Mie terms; it is written again only once a
-    /// term has moved more than 5 %.
+    /// The log's line names both haze colours and the Mie terms. It is written when the air is
+    /// first described, then only on a real change (0.05 on a 0..1 term, 10 % above a floor on
+    /// the others) and no sooner than 2 s after the last line: rain rising over a weather fade
+    /// gives a line a 0.05 step at most, not one a frame.
     #[test]
-    fn the_air_is_logged_when_it_moves_more_than_five_percent() {
+    fn the_air_is_logged_on_a_real_change_at_most_every_two_seconds() {
         let s = sky(17.5, weather(1, 1, false, false, [-10.0, 200_000.0, -10.0, 150_000.0, 0.6, 0.6]));
         let air = PhysicalAir::from_sky(&s, Vec3::new(-10.0, 200_000.0, 0.6), 1.0, 0.29, Vec2::ONE);
         let line = air.log_line();
@@ -381,16 +395,73 @@ mod tests {
         for part in [") clouds (", "), Mie ", " per km g ", ", km per unit ", ", mist "] {
             assert!(line.contains(part), "{line}: {part}");
         }
+        assert!(air.line_due(None, 0.0), "the first description");
         assert!(!air.moved_from(&air));
-        let mut near = air;
-        near.clouds.haze_rgb *= 1.04;
-        assert!(!air.moved_from(&near), "4 %: no line");
-        let mut far = air;
-        far.clouds.haze_rgb.y *= 1.06;
-        assert!(air.moved_from(&far), "6 %: a line");
+        // The 0..1 terms by an absolute 0.05.
+        let mut rain = air;
+        rain.mist.y += 0.04;
+        assert!(!rain.moved_from(&air), "rain up 0.04: no line");
+        rain.mist.y += 0.02;
+        assert!(rain.moved_from(&air), "rain up 0.06: a line");
+        // The colours by 10 % of the larger value, at least 0.05.
+        let mut bright = air;
+        bright.clouds.haze_rgb = Vec3::splat(0.8);
+        let mut brighter = bright;
+        brighter.clouds.haze_rgb *= 1.08;
+        assert!(!brighter.moved_from(&bright), "8 %: no line");
+        brighter.clouds.haze_rgb *= 1.05;
+        assert!(brighter.moved_from(&bright), "13 %: a line");
+        let mut dark = air;
+        dark.haze_rgb = Vec3::splat(0.002);
+        let mut darker = dark;
+        darker.haze_rgb = Vec3::splat(0.004);
+        assert!(!darker.moved_from(&dark), "a doubling near black is under the floor");
         let mut mie = air;
-        mie.mie_scattering_km *= 1.2;
-        assert!(air.moved_from(&mie));
+        mie.mie_scattering_km *= 1.5;
+        assert!(mie.moved_from(&air), "Mie up half");
+        // At most one line every 2 s of wall time, however fast the air moves.
+        let last = (air, 10.0);
+        assert!(!rain.line_due(Some(&last), 11.9), "a real change 1.9 s after the last line waits");
+        assert!(rain.line_due(Some(&last), 12.0));
+        assert!(!air.line_due(Some(&last), 60.0), "no change: no line");
+        // A rain fade from 0 to 1 over 30 s of frames at 60 fps logs a line every 0.05 step at
+        // most: about 20, not 1,800.
+        let (mut logged, mut lines) = ((air, 0.0), 0);
+        for frame in 0..=1800u32 {
+            let secs = f64::from(frame) / 60.0;
+            let mut now = air;
+            now.mist.y = frame as f32 / 1800.0;
+            if now.line_due(Some(&logged), secs) {
+                logged = (now, secs);
+                lines += 1;
+            }
+        }
+        assert!((10..=20).contains(&lines), "{lines} lines over the fade");
+    }
+
+    /// The table's Mie terms are atmo_luts.rs's own (`mie_scattering`, `mie_extinction`,
+    /// `mie_g`) over the clearness: g calls `mie_g` (the same bits); the scattering keeps the
+    /// shader's `mix` arithmetic, which may differ from atmo_luts.rs's `H + (C - H) c` in the
+    /// last bits, so it and the extinction are held to within 2 and 3 units in the last place
+    /// (the most a sweep of 100,001 clearness values found between the two forms in f32).
+    #[test]
+    fn the_mie_terms_follow_atmo_luts() {
+        let ulps = |a: f32, b: f32| (a.to_bits() as i64 - b.to_bits() as i64).unsigned_abs();
+        for i in 0..=20 {
+            let c = i as f32 / 20.0;
+            let s = mie_scattering_km(c);
+            assert!(ulps(s, crate::atmo_luts::mie_scattering(c)) <= 2, "clearness {c}: {s} against {}", crate::atmo_luts::mie_scattering(c));
+            let e = s * MIE_EXTINCTION_PER_SCATTERING;
+            assert!(ulps(e, crate::atmo_luts::mie_extinction(c)) <= 3, "clearness {c}: extinction");
+            assert_eq!(wgsl_mix(crate::atmo_luts::mie_g(c), 0.35, 0.0), 0.68 + 0.10 * c, "clearness {c}: g with no overcast");
+        }
+        for (hour, class, rainy, cover) in [(12.0, 1, false, 0.29), (14.0, 2, false, 0.88), (10.0, 4, true, 0.92)] {
+            let s = sky(hour, weather(1, class, rainy, class != 1, [500.0, 60_000.0, 500.0, 50_000.0, 0.7, 0.7]));
+            let air = PhysicalAir::from_sky(&s, Vec3::new(500.0, 60_000.0, 0.7), 1.0, cover, Vec2::ONE);
+            let o = air.mist.x.clamp(0.0, 1.0);
+            assert_eq!(air.g, wgsl_mix(crate::atmo_luts::mie_g(air.clearness), 0.35, o), "class {class}");
+            assert!(ulps(air.mie_scattering_km, crate::atmo_luts::mie_scattering(air.clearness)) <= 2, "class {class}");
+        }
     }
 
     /// The table's Mie terms, against the shader's old arithmetic written out: the ends of the
