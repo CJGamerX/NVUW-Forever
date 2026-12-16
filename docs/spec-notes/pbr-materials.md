@@ -973,7 +973,7 @@ start that asked for it and has none says why in one line, `scene cube: off (...
   [documented: `engine/vendor/bevy_pbr/src/light_probe/environment_map.wesl`]. With the
   capture installed (`run_mode`; main.rs hands that to the reflection sky) and bound on the
   world camera, the room marker the shown capture is anchored to gets no probe
-  (`scene_cube.rs` `Shown::room`, published after each `drive` by `publish_room` as
+  (`scene_cube.rs` `Shown::room`, published after each `drive` by `publish` as
   `ShownCaptureRoom`), so that room shows its capture; every other near room keeps its
   probe of its own box, the eye's own too, so a room seen through a portal still reflects
   its own room, as with Sky and room. Up to 7 such probes then (the 8 nearest rooms less the
