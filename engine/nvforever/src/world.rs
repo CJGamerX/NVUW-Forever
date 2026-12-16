@@ -3140,7 +3140,7 @@ pub fn spawn_model(
             // it (doors.rs). No `Doors` registration, no stats door count; at
             // rest until then. The rest is the root's own transform, as
             // `spawn_nodes` roots it above.
-            commands.entity(root).insert(crate::doors::AjarLeaf::new(r, Transform::from_matrix(Mat4::from(rt))));
+            commands.entity(root).insert(crate::doors::AjarLeaf::new(r, Transform::from_matrix(Mat4::from(rt)), model.handle));
         }
         // Its particle systems and add-on nodes emit from its own nodes.
         if model.particles {
@@ -3204,7 +3204,7 @@ pub fn spawn_model(
     // [design, #8227; the owner, 2026-12-15].
     let ajar_holder = if ajar_leaf && !scenery {
         let holder = commands.spawn((Transform::from_matrix(Mat4::from(rt)), Visibility::Inherited, RefVisual(r), ChildOf(parent))).id();
-        commands.entity(holder).insert(crate::doors::AjarLeaf::new(r, Transform::from_matrix(Mat4::from(rt))));
+        commands.entity(holder).insert(crate::doors::AjarLeaf::new(r, Transform::from_matrix(Mat4::from(rt)), model.handle));
         Some(holder)
     } else {
         None

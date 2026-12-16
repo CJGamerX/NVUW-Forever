@@ -158,11 +158,14 @@ pub struct AjarLeaf {
     shown: Option<f32>,
     /// This crossing's log line has gone out.
     announced: bool,
+    /// The model's handle ([`nvf_assets::model::PreparedModel::handle`]), in the
+    /// root's own space: the hinge is the frame edge away from it.
+    handle: Option<Vec3>,
 }
 
 impl AjarLeaf {
-    pub fn new(form_id: u32, rest: Transform) -> AjarLeaf {
-        AjarLeaf { form_id, rest, shown: None, announced: false }
+    pub fn new(form_id: u32, rest: Transform, handle: Option<Vec3>) -> AjarLeaf {
+        AjarLeaf { form_id, rest, shown: None, announced: false, handle }
     }
 }
 
@@ -268,8 +271,16 @@ pub fn ajar_leaf_pose(staged: Option<Res<Staged>>, time: Res<Time<Real>>, mut le
         }
         let want_swing = match (here, frame, parent.and_then(|p| parents.get(p.parent()).ok())) {
             (Some(a), Some(f), parent_global) => {
-                let origin = parent_global.map_or(leaf.rest.translation, |g| g.affine().transform_point3(leaf.rest.translation));
-                let (hinge, free) = leaf_hinge_free_at(&f, origin);
+                let world = |p: Vec3| parent_global.map_or(p, |g| g.affine().transform_point3(p));
+                let (hinge, free) = match leaf.handle {
+                    // The handle's edge is the free one [owner 2026-12-15: the
+                    // schoolhouse's outer door, its origin at the leaf's middle].
+                    Some(h) => {
+                        let (near_handle, away) = leaf_hinge_free_at(&f, world(leaf.rest.transform_point(h)));
+                        (away, near_handle)
+                    }
+                    None => leaf_hinge_free_at(&f, world(leaf.rest.translation)),
+                };
                 Some((hinge, leaf_sign_for(&f, hinge, free) * leaf_angle(a.progress)))
             }
             _ => None,
