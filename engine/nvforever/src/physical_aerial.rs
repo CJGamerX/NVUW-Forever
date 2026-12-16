@@ -40,7 +40,7 @@ use bevy::shader::Shader;
 use fnv_world::sky::smoothstep;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-mod medium;
+pub(crate) mod medium;
 
 /// Frustum aerial LUT dimensions (`32 × 16 × 32` `Rgba16Float`, 128 KiB VRAM).
 pub const AERIAL_LUT_X: u32 = 32;
@@ -72,7 +72,8 @@ pub fn shader_in_place() -> bool {
 }
 
 /// Uniform uploaded for both the compute pass (`physical_aerial_lut.wesl`) and fragment/cloud
-/// readers (`physical_aerial.wesl`, `medium_trace.wesl`). Layout: 224 bytes (std140).
+/// readers (`physical_aerial.wesl`, `medium_trace.wesl`). Layout: 288 bytes (std140). Filled from
+/// the air's description ([`medium::PhysicalAir::uniform`]).
 #[derive(Clone, Copy, Debug, Default, ShaderType)]
 pub struct PhysicalAerialUniform {
     pub world_from_clip: Mat4,
@@ -92,6 +93,19 @@ pub struct PhysicalAerialUniform {
     /// The LUT shader grades the air's light by them as sky.rs grades the fog colour it replaces
     /// (`apply_sky_color_preset`); the transmittance is left as it is.
     pub preset: Vec4,
+    // The air's description (physical_aerial/medium.rs `PhysicalAir`, #6469), appended so the
+    // fields above keep their offsets (distant_lights.wesl reads them).
+    /// rgb: the clouds' haze colour (cloud_archetypes.rs `archetype_sky_horizon`, before the
+    /// preset's grade), w: the sunbeams' Henyey-Greenstein g.
+    pub air_haze: Vec4,
+    /// The aerial table's Mie terms: x scattering per km, y extinction per km, z the
+    /// Cornette-Shanks g, w the direct sun's share.
+    pub air_mie: Vec4,
+    /// The sunbeams below the cloud deck: x extinction per game unit, y scale height (game
+    /// units), z optical depth cap, w phase cap.
+    pub air_beam: Vec4,
+    /// rgb: the beams' light when w is 1; w 0: the clouds' own sun colour (`vc_arch.sun_color`).
+    pub air_sun: Vec4,
 }
 
 /// The main world's side of the LUT: `active` outdoors under Physical lighting with the
@@ -486,8 +500,36 @@ mod tests {
     use bevy::render::render_resource::ShaderSize;
 
     #[test]
-    fn uniform_layout_is_224_bytes() {
-        assert_eq!(PhysicalAerialUniform::SHADER_SIZE.get(), 2 * 64 + 6 * 16);
+    fn uniform_layout_is_288_bytes() {
+        assert_eq!(PhysicalAerialUniform::SHADER_SIZE.get(), 2 * 64 + 10 * 16);
+    }
+
+    /// The uniform's fields in a struct's text, one `name: type` a line, comments left out.
+    fn struct_fields(text: &str, header: &str) -> Vec<String> {
+        let text = text.replace('\r', "");
+        let start = text.find(header).unwrap_or_else(|| panic!("{header}")) + header.len();
+        let body = &text[start..start + text[start..].find("\n}").unwrap()];
+        body.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#["))
+            .map(|l| l.trim_start_matches("pub ").split(':').next().unwrap().trim().to_string())
+            .collect()
+    }
+
+    /// The three WESL copies of the uniform list the Rust struct's fields in its order, so the
+    /// fields appended for the air's description (#6469) land at the same offsets everywhere.
+    #[test]
+    fn the_wesl_copies_list_the_uniforms_fields_in_order() {
+        let rust = struct_fields(include_str!("physical_aerial.rs"), "pub struct PhysicalAerialUniform {");
+        assert_eq!(rust.len(), 12, "{rust:?}");
+        assert_eq!(rust[8..], ["air_haze", "air_mie", "air_beam", "air_sun"], "appended at the end");
+        for (name, text, header) in [
+            ("physical_aerial.wesl", include_str!("physical_aerial.wesl"), "struct NvfPhysicalAerialUniform {"),
+            ("physical_aerial_lut.wesl", include_str!("physical_aerial_lut.wesl"), "struct PhysicalAerialUniform {"),
+            ("medium_trace.wesl", include_str!("medium_trace.wesl"), "struct NvfCloudAerial {"),
+        ] {
+            assert_eq!(struct_fields(text, header), rust, "{name}");
+        }
     }
 
     #[test]

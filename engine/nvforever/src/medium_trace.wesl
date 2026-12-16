@@ -53,6 +53,14 @@ struct NvfCloudAerial {
     weather_range: vec4<f32>,
     mist: vec4<f32>,
     preset: vec4<f32>,
+    // The air's description (physical_aerial.rs `PhysicalAerialUniform`, #6469): rgb the clouds'
+    // haze colour, w the sunbeams' g; the aerial table's Mie terms (not read here); the sunbeams'
+    // extinction per unit, scale height, optical depth cap and phase cap; their light (w 1) or
+    // the clouds' sun colour (w 0). Handed to the march as `ArchAir`.
+    air_haze: vec4<f32>,
+    air_mie: vec4<f32>,
+    air_beam: vec4<f32>,
+    air_sun: vec4<f32>,
 }
 @if(NVF_AERIAL_LUT)
 @group(1) @binding(0) var<uniform> nvf_aerial: NvfCloudAerial;

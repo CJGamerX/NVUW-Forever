@@ -790,9 +790,13 @@ mod tests {
         // Mie scattering: hazy at clearness 0, clear at 1.
         assert_eq!(mie_scattering(0.0), MIE_HAZY);
         assert!((mie_scattering(1.0) - MIE_CLEAR).abs() < 1e-9);
-        for (name, body) in [("sky.wesl", sky_fn), ("physical_aerial_lut.wesl", aerial_fn)] {
-            assert_eq!(numbers(span(body, "letbeta_m_s=mix(", ";")), [MIE_HAZY, MIE_CLEAR], "{name}: Mie ends");
-        }
+        assert_eq!(numbers(span(sky_fn, "letbeta_m_s=mix(", ";")), [MIE_HAZY, MIE_CLEAR], "sky.wesl: Mie ends");
+        // The aerial table takes its Mie scattering from the air's description, written on the
+        // CPU (physical_aerial/medium.rs, #6469) with the same ends.
+        assert!(aerial_fn.contains("letbeta_m_s=aerial.air_mie.x;"), "physical_aerial_lut.wesl reads the CPU's Mie scattering");
+        assert!(!aerial_fn.contains("letbeta_m_s=mix("), "no copy of the ends left in physical_aerial_lut.wesl");
+        assert_eq!(crate::physical_aerial::medium::mie_scattering_km(0.0), MIE_HAZY);
+        assert_eq!(crate::physical_aerial::medium::mie_scattering_km(1.0), MIE_CLEAR);
 
         // The Earth's shadow band, once in each shader's transmittance lookup.
         for (name, text) in [("sky.wesl", &sky), ("physical_aerial_lut.wesl", &aerial)] {

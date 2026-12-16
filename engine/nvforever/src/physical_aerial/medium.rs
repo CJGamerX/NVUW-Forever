@@ -179,6 +179,15 @@ impl PhysicalAir {
             weather_range: Vec4::new(self.law.far, self.law.power, ATMO_H0, 1.0),
             mist: self.mist,
             preset: self.preset.extend(0.0).extend(0.0),
+            air_haze: self.clouds.haze_rgb.extend(self.clouds.beam_g),
+            air_mie: Vec4::new(self.mie_scattering_km, self.mie_extinction_km, self.g, self.direct_sun),
+            air_beam: Vec4::new(
+                self.clouds.beam_sigma_per_unit,
+                self.clouds.beam_scale_height,
+                self.clouds.beam_tau_cap,
+                self.clouds.beam_phase_cap,
+            ),
+            air_sun: self.clouds.beam_sun.map_or(Vec4::ZERO, |s| s.extend(1.0)),
         }
     }
 }
@@ -314,6 +323,11 @@ mod tests {
             assert_eq!(old_fields(&new), old_fields(&old), "{name}: {new:?} against {old:?}");
             assert_eq!(bits(air.clouds.haze_rgb), bits(old_archetype_horizon(&sky)), "{name}: the clouds' haze");
             assert_eq!(air.clouds, CloudAir::today(air.clouds.haze_rgb), "{name}");
+            // The appended fields carry the description as the shaders read them.
+            assert_eq!(new.air_haze, air.clouds.haze_rgb.extend(BEAM_G), "{name}");
+            assert_eq!(new.air_mie, Vec4::new(air.mie_scattering_km, air.mie_extinction_km, air.g, air.direct_sun), "{name}");
+            assert_eq!(new.air_beam, Vec4::new(BEAM_SIGMA_PER_UNIT, BEAM_SCALE_HEIGHT, BEAM_TAU_CAP, BEAM_PHASE_CAP), "{name}");
+            assert_eq!(new.air_sun, Vec4::ZERO, "{name}: the clouds' own sun colour");
         }
         let today = CloudAir::today(Vec3::ONE);
         assert_eq!(
