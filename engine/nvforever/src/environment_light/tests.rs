@@ -604,3 +604,128 @@ fn app_physical_watched() -> App {
     publish_sky(&mut app, 1.0);
     app
 }
+
+// The one writer (module notes): no other source file of nvforever or nvf_assets constructs
+// Bevy's `EnvironmentMapLight`, takes it mutably or removes it. Read as text (the precedent of
+// mesh_blend_shader_tests.rs), tests included, `//` comments left out. Known gap: inserting a
+// clone of a light read elsewhere is not seen.
+
+const LIGHT: &str = "EnvironmentMapLight";
+
+fn is_ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Where `source` writes the light: (line, how). A name that only ends or begins with it
+/// (`GeneratedEnvironmentMapLight`, `AtmosphereEnvironmentMapLight`) is another component.
+fn light_writes(source: &str) -> Vec<(usize, &'static str)> {
+    let text: String = source.lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices(LIGHT) {
+        let end = at + LIGHT.len();
+        if text[..at].chars().next_back().is_some_and(is_ident) || text[end..].chars().next().is_some_and(is_ident) {
+            continue;
+        }
+        let line = text[..at].matches('\n').count() + 1;
+        let after = text[end..].trim_start();
+        if after.starts_with('{') || after.starts_with("::") {
+            found.push((line, "constructed"));
+            continue;
+        }
+        // What comes before, without white space (`&'static mut ` is `&'staticmut`).
+        let mut from = at.saturating_sub(160);
+        while !text.is_char_boundary(from) {
+            from -= 1;
+        }
+        let before: String = text[from..at].chars().filter(|c| !c.is_whitespace()).collect();
+        let lifetime_then = |open: &str, close: &str| {
+            before.rfind(open).is_some_and(|p| {
+                let rest = &before[p + open.len()..];
+                rest.len() > close.len() && rest.ends_with(close) && rest[..rest.len() - close.len()].chars().all(is_ident)
+            })
+        };
+        let open_tuple = |call: &str| before.rfind(call).is_some_and(|p| !before[p..].contains(')'));
+        let how = if before.ends_with("Mut<") || before.ends_with("&mut") || lifetime_then("Mut<'", ",") || lifetime_then("&'", "mut") || before.ends_with("get_mut::<") {
+            Some("taken mutably")
+        } else if before.ends_with("remove::<") || before.ends_with("take::<") || open_tuple("remove::<(") || open_tuple("take::<(") {
+            Some("removed")
+        } else {
+            None
+        };
+        if let Some(how) = how {
+            found.push((line, how));
+        }
+    }
+    found
+}
+
+/// Every `.rs` file under `dir`, recursively.
+fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn the_source_check_tells_writes_from_reads() {
+    for allowed in [
+        "use bevy::light::{EnvironmentMapLight, GeneratedEnvironmentMapLight};",
+        "use bevy::light::EnvironmentMapLight;",
+        "Query<(Entity, Option<&EnvironmentMapLight>)>",
+        "Option<&'static EnvironmentMapLight>",
+        "Query<Ref<EnvironmentMapLight>>",
+        "Has<EnvironmentMapLight>",
+        "world.entity(e).contains::<EnvironmentMapLight>()",
+        "commands.entity(e).insert(GeneratedEnvironmentMapLight { intensity: 1.0, ..default() });",
+        "commands.entity(e).remove::<GeneratedEnvironmentMapLight>();",
+        "AtmosphereEnvironmentMapLight::default()",
+        "// EnvironmentMapLight { in a comment }",
+        "let x = 1; // commands.entity(e).remove::<EnvironmentMapLight>();",
+    ] {
+        assert!(light_writes(allowed).is_empty(), "{allowed}: {:?}", light_writes(allowed));
+    }
+    for (forbidden, how) in [
+        ("Query<Option<Mut<EnvironmentMapLight>>>", "taken mutably"),
+        ("Option<Mut<'static, EnvironmentMapLight>>", "taken mutably"),
+        ("Query<Option<&mut EnvironmentMapLight>>", "taken mutably"),
+        ("Option<&'static mut EnvironmentMapLight>", "taken mutably"),
+        ("world.get_mut::<EnvironmentMapLight>(e)", "taken mutably"),
+        ("commands.entity(e).remove::<EnvironmentMapLight>();", "removed"),
+        ("commands.entity(e).remove::<(Skybox, EnvironmentMapLight)>();", "removed"),
+        ("world.entity_mut(e).take::<EnvironmentMapLight>();", "removed"),
+        ("commands.entity(e).insert(EnvironmentMapLight::default());", "constructed"),
+        ("insert(EnvironmentMapLight {\n    intensity: 1.0,\n    ..default()\n})", "constructed"),
+        ("fn light(&self) -> EnvironmentMapLight {", "constructed"),
+    ] {
+        assert_eq!(light_writes(forbidden), [(1, how)], "{forbidden}");
+    }
+    assert_eq!(light_writes("a\nb\n    remove::<EnvironmentMapLight>()"), [(3, "removed")], "the line is counted");
+}
+
+/// Every source file of nvforever and nvf_assets but this module's: none writes the light.
+#[test]
+fn no_other_file_writes_the_light() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let own = manifest.join("src").join("environment_light");
+    let mut files = Vec::new();
+    for root in [manifest.join("src"), manifest.join("../nvf-assets/src")] {
+        rust_files(&root, &mut files);
+    }
+    assert!(files.len() > 100, "the sources were found: {}", files.len());
+    let mut writes = Vec::new();
+    for file in files {
+        if file.starts_with(&own) || file == own.with_extension("rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&file).unwrap();
+        for (line, how) in light_writes(&source) {
+            writes.push(format!("{}:{line}: {how}", file.display()));
+        }
+    }
+    assert!(writes.is_empty(), "only environment_light.rs writes Bevy's EnvironmentMapLight (module notes):\n{}", writes.join("\n"));
+}

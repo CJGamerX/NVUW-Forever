@@ -1,9 +1,12 @@
 //! The views' environment light (#6467 slice 1; docs/design/graphics-enhanced.md §3.29)
 //! [design]: which (diffuse, specular) pair of cubes Bevy's `EnvironmentMapLight` holds on each
 //! view and light probe, and at what intensity. This module is the component's one writer: no
-//! other code inserts, changes or removes it on a view or probe. NVForever's own rendering:
-//! the original draws no image-based light and no ambient reflection (docs/design/layer3.md);
-//! nothing here describes it.
+//! other code inserts, changes or removes it on a view or probe (the source test
+//! `no_other_file_writes_the_light` reads every file of nvforever and nvf_assets for it; a
+//! clone of a light read elsewhere and inserted is the one write it cannot see; Bevy's own
+//! insert on scene_cube.rs's filter entities is in vendor/, and they are no view). NVForever's
+//! own rendering: the original draws no image-based light and no ambient reflection
+//! (docs/design/layer3.md); nothing here describes it.
 //!
 //! - **The table** ([`table`]): for a view, by the run's lighting, the view's kind, the run's
 //!   rows and whether the mount has a reflecting set ([`Key`]), the pairs it may hold in order
