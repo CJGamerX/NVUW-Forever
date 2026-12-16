@@ -157,7 +157,7 @@ motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4
   unreadable file leaves installed packages off. The launcher reads the same file and
   writes it: on and off with the mods needed (#8187, launcher.md, **Code Mods**), off when it
   installs or removes a mod, and kept as it was over an update or rollback unless the new
-  version asks for more. The explicit developer
+  version asks for more or needs a mod that is not on. The explicit developer
   `--codemod` override still applies.
 - [design, M3b] On/off choices apply when the next game session starts through Load or
   New Game. Editing an enabled mod's config in an existing session updates the running

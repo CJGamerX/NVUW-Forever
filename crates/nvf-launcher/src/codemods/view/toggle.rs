@@ -15,6 +15,9 @@ pub(super) enum Prompt {
 /// The line while the game runs.
 pub(super) const RUNNING: &str =
     "The game is running, so code mods can't be changed until it closes.";
+/// Developer mode is ticked now, but the game that runs was started without it.
+pub(super) const RUNNING_WITHOUT: &str =
+    "The game was started without Developer mode, so code mods can't be changed until it closes.";
 pub(super) const RUNNING_DEVELOPER: &str = "The game is running: press your refresh key, or \"Refresh code mods\" in the F8 panel, to apply changes made here.";
 
 /// The game's data folder, for the mods installed in it.
@@ -22,10 +25,23 @@ fn data(ini: &str) -> Option<std::path::PathBuf> {
     install::game_install(ini).map(|game| game.data)
 }
 
-/// Run `change` unless the game has started meanwhile and developer mode is off.
-pub(super) fn unless_running(running: &AtomicBool, developer: bool) -> Result<(), String> {
-    if running.load(Ordering::Relaxed) && !developer {
-        Err(RUNNING.into())
+/// Why a running game locks the page; `ticked`: the Developer mode box as it is now.
+pub(super) fn why_locked(ticked: bool) -> &'static str {
+    if ticked {
+        RUNNING_WITHOUT
+    } else {
+        RUNNING
+    }
+}
+
+/// Fails while a game runs that was started without Developer mode.
+pub(super) fn unless_running(
+    running: &AtomicBool,
+    developer_game: bool,
+    ticked: bool,
+) -> Result<(), String> {
+    if running.load(Ordering::Relaxed) && !developer_game {
+        Err(why_locked(ticked).into())
     } else {
         Ok(())
     }
@@ -35,6 +51,19 @@ impl Browser {
     /// Told by the launcher: whether a game or benchmark it started runs.
     pub(crate) fn set_running(&self, running: bool) {
         self.running.store(running, Ordering::Relaxed);
+        if !running {
+            self.started_developer.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Told by the launcher as it starts a game: whether with Developer mode.
+    pub(crate) fn set_started_developer(&self, developer: bool) {
+        self.started_developer.store(developer, Ordering::Relaxed);
+    }
+
+    /// The game that runs can refresh code mods.
+    pub(super) fn developer_game(&self) -> bool {
+        self.started_developer.load(Ordering::Relaxed) || (self.aid_running && self.developer.mode)
     }
 
     /// Whether NVForever.ini was written since the last call.
@@ -48,7 +77,7 @@ impl Browser {
 
     /// Whether the mods can be changed now.
     pub(super) fn can_change(&self) -> bool {
-        self.operation.is_none() && (!self.game_running() || self.developer.mode)
+        self.operation.is_none() && (!self.game_running() || self.developer_game())
     }
 
     /// Act on a card's or the details' on/off button, or on a prompt asked for by the aid.
@@ -75,7 +104,7 @@ impl Browser {
     }
 
     pub(super) fn turn_on(&mut self, home: &EngineHome, ini: &str, plan: &TurnOn) {
-        let result = unless_running(&self.running, self.developer.mode)
+        let result = unless_running(&self.running, self.developer_game(), self.developer.mode)
             .and_then(|()| needs::turn_on(home, data(ini).as_deref(), plan));
         self.ini_changed |= result.is_ok() && plan.all_off;
         if result.is_ok() && self.review.as_deref() == Some(plan.id.as_str()) {
@@ -85,7 +114,7 @@ impl Browser {
     }
 
     fn turn_off(&mut self, home: &EngineHome, ini: &str, id: &str, dependents: &[String]) {
-        let result = unless_running(&self.running, self.developer.mode)
+        let result = unless_running(&self.running, self.developer_game(), self.developer.mode)
             .and_then(|()| needs::turn_off(home, data(ini).as_deref(), id, dependents));
         self.switched(result);
     }
@@ -120,10 +149,13 @@ impl Browser {
         let mut open = None;
         let response = egui::Modal::new(egui::Id::unique("codemod-switch")).show(ctx, |ui| {
             ui.set_max_width(420.0);
-            let height = (ui.ctx().content_rect().height() - 180.0).max(120.0);
+            // The window's height, less the heading, the buttons and the frame.
+            let height = (ui.ctx().content_rect().height() - 120.0).max(120.0);
             let label = match &prompt {
                 Prompt::On(plan) => {
                     ui.heading(format!("Turn on {}", local.name(&plan.id)));
+                    // A bar that stays while there is more below.
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
                     egui::ScrollArea::vertical()
                         .id_salt("codemod-switch-list")
                         .max_height(height)
@@ -133,7 +165,10 @@ impl Browser {
                 Prompt::Blocked(id, blocked) => {
                     ui.heading(format!("Can't turn on {}", local.name(id)));
                     ui.label(blocked_words(local, blocked));
-                    if let Blocked::Missing { id, .. } | Blocked::Version { id, .. } = blocked {
+                    if let Blocked::Missing { id, .. }
+                    | Blocked::Version { id, .. }
+                    | Blocked::Unusable { id, .. } = blocked
+                    {
                         if let Some(key) = self.listing(id) {
                             if ui.button("Open its card").clicked() {
                                 open = Some(key);
@@ -218,6 +253,11 @@ fn blocked_words(local: &Local, blocked: &Blocked) -> String {
         ),
         Blocked::Version { by, id, version, installed } => format!(
             "{} needs {} {version}; version {installed} is installed.",
+            local.name(by),
+            local.name(id)
+        ),
+        Blocked::Unusable { by, id, why } => format!(
+            "{} needs {}, which is installed but cannot run: {why}",
             local.name(by),
             local.name(id)
         ),

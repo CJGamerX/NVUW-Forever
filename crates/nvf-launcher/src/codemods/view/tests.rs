@@ -1270,11 +1270,23 @@ fn a_running_game_greys_every_change_unless_developer_mode_is_on() {
     window.click(&mut browser, &home, "Turn on");
     assert!(browser.prompt.is_none() && switches(&home).is_empty());
 
+    // Ticking the box now changes nothing for the game that runs.
     developer::write(&home, &developer::Options { mode: true, seen: true, ..Default::default() }).unwrap();
     browser.open();
     let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, toggle::RUNNING_WITHOUT), "{words:?}");
+    assert!(!browser.can_change());
+
+    // A game started with Developer mode, whatever the box says later.
+    browser.set_started_developer(true);
+    let words = window.settle(&mut browser, &home);
     assert!(shows(&words, toggle::RUNNING_DEVELOPER), "{words:?}");
     assert!(browser.can_change());
+
+    // The next game starts without it unless said.
+    browser.set_running(false);
+    browser.set_running(true);
+    assert!(!browser.can_change());
 }
 
 #[test]
@@ -1339,5 +1351,192 @@ fn the_details_of_a_hand_copied_mod_have_its_permissions_and_button() {
         "Turn on",
     ] {
         assert!(shows(&words, text), "{text} in {words:?}");
+    }
+}
+
+#[test]
+fn an_enabled_on_off_button_switches_without_opening_the_card() {
+    let (_temp, home, mut browser, mut window) = switch_browser();
+    // On a card: the first is `dep-mod`'s, which needs no prompt.
+    window.click(&mut browser, &home, "Turn on");
+    assert!(browser.selected.is_none(), "the card must not open");
+    assert!(switches(&home).contains("dep-mod=1"), "{}", switches(&home));
+
+    browser.aid("details:top-mod");
+    window.settle(&mut browser, &home);
+    window.click(&mut browser, &home, "Turn on");
+    assert!(browser.prompt.is_some());
+    assert_eq!(browser.selected.as_ref().map(|(_, id)| id.as_str()), Some("top-mod"));
+}
+
+/// `top-mod` on, needing `dep-mod`, which needs `gone`: both read On and cannot run.
+fn on_without_its_need(home: &EngineHome) -> Local {
+    hand_mod(home, "dep-mod", &[], "[load]\nrequires = [{id = \"gone\", version = \"^1\"}]");
+    std::fs::write(
+        home.root.join("codemods.ini"),
+        "[CodeMods]\ndep-mod=1\ntop-mod=1\n[CodeModPermissions]\ndep-mod=\ntop-mod=save\n",
+    )
+    .unwrap();
+    let before = Local::read(home, BTreeSet::new(), None).unwrap();
+    // As the install's first write leaves them.
+    install::disable_all(home, &["top-mod", "dep-mod"]).unwrap();
+    before
+}
+
+fn info() -> ManifestInfo {
+    made_up("Community/CodeMods", 1, |_| {}).1.unwrap().mods[0].current.info.clone()
+}
+
+#[test]
+fn an_install_that_replaced_nothing_puts_the_switches_back() {
+    let (_temp, home, _browser, _window) = switch_browser();
+    let before = on_without_its_need(&home);
+    let failed = after_install(&home, None, &before, "dep-mod", &info(), true, Err("rename".into()));
+    assert_eq!(failed.err().as_deref(), Some("rename"));
+    let written = switches(&home);
+    assert!(written.contains("dep-mod=1") && written.contains("top-mod=1"), "{written}");
+}
+
+#[test]
+fn a_second_write_that_fails_leaves_all_off_and_names_them() {
+    let (_temp, home, _browser, _window) = switch_browser();
+    let before = on_without_its_need(&home);
+    hand_mod(&home, "dep-mod", &[], "");
+    let busy = install::lock(&home).unwrap();
+    let error = after_install(&home, None, &before, "dep-mod", &info(), true, Ok(())).err().unwrap();
+    drop(busy);
+    assert!(error.contains("these are left off: top-mod, dep-mod:"), "{error}");
+    let written = switches(&home);
+    assert!(written.contains("dep-mod=0") && written.contains("top-mod=0"), "{written}");
+}
+
+/// Updates through a local source, with no network.
+#[cfg(feature = "dev-source")]
+mod local_update {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    const REPO: &str = "Community/CodeMods";
+
+    struct Source {
+        root: std::path::PathBuf,
+        _env: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Source {
+        fn drop(&mut self) {
+            std::env::remove_var("NVF_LAUNCHER_CODEMODS_DIR");
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// `mod-000` 2.0.0 with `permissions`, as a source offers it.
+    fn source(permissions: &[&str]) -> (Source, Catalog) {
+        let env = DEV_SOURCE_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let toml = format!(
+            "id = \"mod-000\"\nname = \"Made-up mod 000\"\nversion = \"2.0.0\"\napi = \"0.1\"\n\
+             component = \"mod.wasm\"\nfunction-prefix = \"Test_\"\ndescription = \"A fixture\"\n\
+             authors = [\"Somebody\"]\nlicense = \"MIT\"\npermissions = {permissions:?}\n"
+        );
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in [("codemod.toml", toml.as_bytes()), ("mod.wasm", &b"\0asm\x0d\0\x01\0"[..])] {
+            archive.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            archive.write_all(bytes).unwrap();
+        }
+        let bytes = archive.finish().unwrap().into_inner();
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let catalog = made_up(REPO, 1, |index| {
+            index["mods"][0]["permissions"] = serde_json::json!(permissions);
+            index["mods"][0]["sha256"] = serde_json::json!(sha256);
+            index["mods"][0]["size_bytes"] = serde_json::json!(bytes.len());
+        })
+        .1
+        .unwrap();
+        let root = std::env::temp_dir().join(format!("nvf-codemod-update-{}", uuid::Uuid::new_v4()));
+        let folder = root.join("Community").join("CodeMods");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("mod-000.zip"), &bytes).unwrap();
+        std::fs::write(folder.join("SHA256SUMS.txt"), format!("{sha256}  mod-000.zip\n")).unwrap();
+        std::env::set_var("NVF_LAUNCHER_CODEMODS_DIR", &root);
+        (Source { root, _env: env }, catalog)
+    }
+
+    /// `mod-000` 1.0.0 from that source and `top-mod`, which needs it, both on.
+    fn both_on() -> (developer::TempHome, EngineHome, Browser, Window, Receipt) {
+        let (temp, home, mut browser) = developer_browser();
+        installed(&home, "mod-000", REPO, "1.0.0");
+        manifest(&home, "mod-000", "1.0.0", &["config"]);
+        hand_mod(&home, "top-mod", &[], "[load]\nrequires = [{id = \"mod-000\", version = \">=1\"}]");
+        std::fs::write(
+            home.root.join("codemods.ini"),
+            "[CodeMods]\nmod-000=1\ntop-mod=1\n[CodeModPermissions]\nmod-000=config\ntop-mod=\n",
+        )
+        .unwrap();
+        browser.tab = Tab::Installed;
+        let receipt = Local::read(&home, BTreeSet::new(), None).unwrap().installed["mod-000"].clone().unwrap();
+        let mut window = Window::new();
+        window.size = egui::vec2(1180.0, 760.0);
+        (temp, home, browser, window, receipt)
+    }
+
+    fn update(catalog: &Catalog, receipt: Receipt) -> Action {
+        Action::Install {
+            repo: Repo::try_from(REPO.to_owned()).unwrap(),
+            id: "mod-000".into(),
+            release: Box::new(catalog.mods[0].current.clone()),
+            installed: Some(receipt),
+            pin: false,
+        }
+    }
+
+    fn version(home: &EngineHome) -> String {
+        Local::read(home, BTreeSet::new(), None).unwrap().package("mod-000").unwrap().version.clone()
+    }
+
+    #[test]
+    fn a_game_started_during_the_download_changes_nothing() {
+        let (_source, catalog) = source(&["config"]);
+        let (_temp, home, _browser, _window, receipt) = both_on();
+        let written = switches(&home);
+        let result = apply(&home, "", update(&catalog, receipt), &|| Err(toggle::RUNNING.into()));
+        assert_eq!(result.err().as_deref(), Some(toggle::RUNNING));
+        assert_eq!(version(&home), "1.0.0");
+        assert_eq!(switches(&home), written);
+    }
+
+    #[test]
+    fn an_update_keeps_a_mod_and_what_needs_it_on() {
+        let (_source, catalog) = source(&["config"]);
+        let (_temp, home, _browser, _window, receipt) = both_on();
+        let done = apply(&home, "", update(&catalog, receipt), &|| Ok(())).unwrap();
+        assert_eq!(done.note, "Installed Made-up mod 000 2.0.0.");
+        assert_eq!(done.review, None);
+        assert_eq!(version(&home), "2.0.0");
+        let local = Local::read(&home, BTreeSet::new(), None).unwrap();
+        assert!(local.is_on("mod-000") && local.is_on("top-mod"), "{}", switches(&home));
+    }
+
+    #[test]
+    fn an_update_asking_more_offers_to_review_and_turn_on() {
+        let (_source, catalog) = source(&["config", "save"]);
+        let (_temp, home, mut browser, mut window, receipt) = both_on();
+        browser.run(home.clone(), egui::Context::default(), "", update(&catalog, receipt));
+        while browser.operation.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            window.frame(&mut browser, &home, Vec::new());
+        }
+        let words = window.settle(&mut browser, &home);
+        assert!(shows(&words, "Review and turn on"), "{words:?}");
+        let written = switches(&home);
+        assert!(written.contains("mod-000=0") && written.contains("top-mod=0"), "{written}");
+
+        window.click(&mut browser, &home, "Review and turn on");
+        let words = window.settle(&mut browser, &home);
+        assert!(shows(&words, "Turn on Made-up mod 000"), "{words:?}");
+        assert!(shows(&words, "Keeps data in your saves (changes your game or saves)"), "{words:?}");
+        window.click(&mut browser, &home, "Turn on all");
+        assert!(switches(&home).contains("mod-000=1"), "{}", switches(&home));
+        assert!(!shows(&window.settle(&mut browser, &home), "Review and turn on"));
     }
 }

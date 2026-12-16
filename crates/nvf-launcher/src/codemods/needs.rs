@@ -117,6 +117,8 @@ fn with_all_on(ini: &str) -> String {
 pub(super) enum Blocked {
     Missing { by: String, id: String, version: String },
     Version { by: String, id: String, version: String, installed: String },
+    /// A needed mod that is installed but that the game cannot take.
+    Unusable { by: String, id: String, why: String },
     Cycle(Vec<String>),
     Broken(String),
 }
@@ -188,26 +190,13 @@ impl Local {
     /// The members of `set` that are part of a dependency or ordering cycle.
     fn cycle(&self, set: &BTreeSet<String>) -> Vec<String> {
         set.iter()
-            .filter(|id| {
-                let mut stack = self.edges(id, set);
-                let mut seen = BTreeSet::new();
-                while let Some(dep) = stack.pop() {
-                    if dep == id.as_str() {
-                        return true;
-                    }
-                    if seen.insert(dep) {
-                        stack.extend(self.edges(dep, set));
-                    }
-                }
-                false
-            })
+            .filter(|id| self.leads_to(id, id, set))
             .cloned()
             .collect()
     }
 
-    /// The mods of `set` whose needs are all in `set`, in a version that will do, outside any
-    /// cycle: what the game would run.
-    fn runnable(&self, mut set: BTreeSet<String>) -> BTreeSet<String> {
+    /// The mods of `set` whose needs are all in `set`, in a version that will do.
+    fn met(&self, mut set: BTreeSet<String>) -> BTreeSet<String> {
         loop {
             let unmet = set.iter().find(|id| {
                 self.package(id).is_none_or(|package| {
@@ -217,10 +206,30 @@ impl Local {
                     })
                 })
             });
-            if let Some(id) = unmet.cloned() {
-                set.remove(&id);
-                continue;
+            let Some(id) = unmet.cloned() else { return set };
+            set.remove(&id);
+        }
+    }
+
+    /// Whether `from` leads to `to` over the edges among `set`.
+    fn leads_to(&self, from: &str, to: &str, set: &BTreeSet<String>) -> bool {
+        let mut stack = self.edges(from, set);
+        let mut seen = BTreeSet::new();
+        while let Some(dep) = stack.pop() {
+            if dep == to {
+                return true;
             }
+            if seen.insert(dep) {
+                stack.extend(self.edges(dep, set));
+            }
+        }
+        false
+    }
+
+    /// The mods of `set` with their needs met and outside any cycle: what the game would run.
+    fn runnable(&self, mut set: BTreeSet<String>) -> BTreeSet<String> {
+        loop {
+            set = self.met(set);
             let cyclic = self.cycle(&set);
             if cyclic.is_empty() {
                 return set;
@@ -246,9 +255,17 @@ impl Local {
         self.visit(id, &mut Vec::new(), &mut order)?;
         let mut set = self.on_set();
         set.extend(order.iter().cloned());
-        let cyclic = self.cycle(&set);
-        if cyclic.iter().any(|c| order.contains(c)) {
-            return Err(Blocked::Cycle(cyclic));
+        // As the game: mods with an unmet need are dropped before circles are looked for.
+        let run = self.met(set.clone());
+        let cyclic = self.cycle(&run);
+        if let Some(one) = cyclic.iter().find(|c| order.contains(c)) {
+            // Only the circle through that one.
+            let circle = cyclic
+                .iter()
+                .filter(|m| self.leads_to(one, m, &run) && self.leads_to(m, one, &run))
+                .cloned()
+                .collect();
+            return Err(Blocked::Cycle(circle));
         }
         let optional: BTreeSet<String> = order
             .iter()
@@ -305,6 +322,13 @@ impl Local {
         path.push(id.to_owned());
         for r in &package.required {
             let Some(found) = self.package(&r.id) else {
+                if let Some(why) = self.packages.get(&r.id).and_then(|p| p.broken.clone()) {
+                    return Err(Blocked::Unusable {
+                        by: id.to_owned(),
+                        id: r.id.clone(),
+                        why,
+                    });
+                }
                 return Err(Blocked::Missing {
                     by: id.to_owned(),
                     id: r.id.clone(),
@@ -432,10 +456,33 @@ pub(super) struct TurnedOff {
     pub(super) mods: Vec<String>,
 }
 
-/// After `updated` was installed or replaced (which left it off): the mods that ran
-/// `before` stay on, unless their needs are no longer met. `updated` itself comes back when
-/// `keep` (an update or rollback, not a new install) and its version asks for no permission
-/// that is not yet approved.
+/// What an update of `id` takes down: `id` itself when it reads On, last, after the mods on
+/// that need it.
+pub(super) fn taken_down(before: &Local, id: &str) -> Vec<String> {
+    if !before.is_on(id) {
+        return Vec::new();
+    }
+    let mut down = before.dependents(id);
+    down.push(id.to_owned());
+    down
+}
+
+/// Switch `down` on again, after an install that failed with nothing replaced.
+pub(super) fn put_back(home: &EngineHome, down: &[String]) -> Result<(), String> {
+    write(
+        home,
+        |ini| {
+            down.iter()
+                .fold(ini.to_owned(), |text, id| set(&text, ENABLED, id, "1"))
+        },
+        false,
+    )
+}
+
+/// After `updated` was installed or replaced, which left it and the mods needing it off:
+/// those that read On `before` are switched on again where their needs are met. `updated`
+/// itself only when `keep` (an update or rollback, not a new install) and its version asks
+/// for no permission that is not yet approved.
 pub(super) fn keep_on(
     home: &EngineHome,
     data: Option<&std::path::Path>,
@@ -443,8 +490,8 @@ pub(super) fn keep_on(
     updated: &str,
     keep: bool,
 ) -> Result<TurnedOff, String> {
-    let was = before.runnable(before.on_set());
-    if !was.contains(updated) {
+    let down: BTreeSet<String> = taken_down(before, updated).into_iter().collect();
+    if down.is_empty() {
         return Ok(TurnedOff::default());
     }
     let after = Local::read(home, BTreeSet::new(), data)?;
@@ -457,7 +504,8 @@ pub(super) fn keep_on(
         && after
             .package(updated)
             .is_some_and(|p| p.permissions.iter().any(|p| !approved.contains(p.as_str())));
-    let mut wanted = was.clone();
+    let mut wanted = after.on_set();
+    wanted.extend(down.iter().cloned());
     if asks_more || !keep {
         wanted.remove(updated);
     }
@@ -465,7 +513,7 @@ pub(super) fn keep_on(
     write(
         home,
         |ini| {
-            was.iter().fold(ini.to_owned(), |text, id| {
+            down.iter().fold(ini.to_owned(), |text, id| {
                 if !kept.contains(id) {
                     set(&text, ENABLED, id, "0")
                 } else if id == updated {
@@ -473,7 +521,7 @@ pub(super) fn keep_on(
                     let text = set(&text, ENABLED, id, "1");
                     set(&text, APPROVED, id, &approval(permissions))
                 } else {
-                    text
+                    set(&text, ENABLED, id, "1")
                 }
             })
         },
@@ -481,7 +529,7 @@ pub(super) fn keep_on(
     )?;
     Ok(TurnedOff {
         asks_more,
-        mods: was.difference(&kept).cloned().collect(),
+        mods: down.difference(&kept).cloned().collect(),
     })
 }
 

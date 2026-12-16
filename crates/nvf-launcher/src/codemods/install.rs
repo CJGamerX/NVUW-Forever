@@ -166,31 +166,31 @@ impl Local {
             packages: BTreeMap::new(),
             plugins: active_plugins,
             switches: switches(home).map_err(string)?,
-            all_on: needs::all_on(&ini_text(home).map_err(string)?),
+            // As the rest of the launcher reads it: a file that cannot be read is empty.
+            all_on: needs::all_on(&ini_text(home).unwrap_or_default()),
         };
         if let Some(folder) = data.and_then(data_codemods) {
             local.scan_layer(&folder, &Origin::Data)?;
         }
-        // Under Mod Organizer 2 the game uses none of the launcher's mods (#6738).
-        if !fnv_install::mo2::usvfs_loaded() {
-            let mods = home.mods();
-            for layer in plugins::mod_content_layers(&mods) {
-                let folder = match layer.parent() {
-                    Some(parent) if parent != mods => parent,
-                    _ => layer.as_path(),
-                };
-                let name = folder.file_name().unwrap_or_default().to_string_lossy();
-                if let Some(codemods) = data_codemods(&layer) {
-                    local.scan_layer(&codemods, &Origin::Mod(name.into_owned()))?;
-                }
+        // Under Mod Organizer 2 as well: this launcher's Play passes these to the game.
+        let mods = home.mods();
+        for layer in plugins::mod_content_layers(&mods) {
+            let folder = match layer.parent() {
+                Some(parent) if parent != mods => parent,
+                _ => layer.as_path(),
+            };
+            let name = folder.file_name().unwrap_or_default().to_string_lossy();
+            if let Some(codemods) = data_codemods(&layer) {
+                local.scan_layer(&codemods, &Origin::Mod(name.into_owned()))?;
             }
         }
         local.scan_home(&home.root.join("codemods"))?;
         Ok(local)
     }
 
+    /// The home's copy over a layer's: a copy the game cannot take leaves an earlier readable
+    /// one in use. Between layers the later file replaces the earlier, readable or not.
     fn add(&mut self, id: String, package: Package) {
-        // A copy the game cannot take leaves an earlier readable one in use.
         if package.broken.is_some() && self.package(&id).is_some() {
             return;
         }
@@ -221,7 +221,7 @@ impl Local {
             });
             let package = package(&id, present, origin.clone());
             self.installed.insert(id.clone(), None);
-            self.add(id, package);
+            self.packages.insert(id, package);
         }
         Ok(())
     }
@@ -370,6 +370,7 @@ pub(super) fn active_plugins(
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn install(
     home: &EngineHome,
     repo: &Repo,
@@ -377,6 +378,7 @@ pub(super) fn install(
     release: &Release,
     previous: Option<&Receipt>,
     pin: bool,
+    needing: &[String],
     may_change: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     prepare(repo, id, release)?;
@@ -391,7 +393,7 @@ pub(super) fn install(
     )?;
     // The game may have started during the download.
     may_change()?;
-    install_bytes(home, repo, id, release, previous, pin, &sums, &bytes)
+    install_bytes(home, repo, id, release, previous, pin, needing, &sums, &bytes)
 }
 
 fn prepare(repo: &Repo, id: &str, release: &Release) -> Result<(), String> {
@@ -415,6 +417,8 @@ fn install_bytes(
     release: &Release,
     previous: Option<&Receipt>,
     pin: bool,
+    // The mods that are on and need this one: switched off with it.
+    needing: &[String],
     sums: &[u8],
     bytes: &[u8],
 ) -> Result<(), String> {
@@ -526,7 +530,8 @@ fn install_bytes(
         // A manual package can appear while the archive is being unpacked.
         refuse_data_collision(game.as_ref(), id)?;
         // Disable before exposing any new bytes, including updates and rollback.
-        disable(home, id)?;
+        let off: Vec<&str> = needing.iter().map(String::as_str).chain([id]).collect();
+        disable_all(home, &off)?;
         if previous.is_some() {
             fs::rename(&target, &backup).map_err(string)?;
         }
@@ -784,9 +789,13 @@ fn store_receipt(folder: &Path, receipt: &Receipt) -> Result<(), String> {
     Ok(())
 }
 
+/// NVForever.ini as the rest of the launcher reads it (`launch::write_ini`): through a link,
+/// of any size.
 pub(super) fn ini_text(home: &EngineHome) -> io::Result<String> {
-    let bytes = read_local(&home.config_file(), MAX_METADATA)?.unwrap_or_default();
-    String::from_utf8(bytes).map_err(io::Error::other)
+    match fs::read_to_string(home.config_file()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        text => text,
+    }
 }
 
 fn switches(home: &EngineHome) -> io::Result<String> {
@@ -834,21 +843,31 @@ pub(super) fn restore_switches(home: &EngineHome, old: &str) -> Result<(), Strin
 }
 
 pub(super) fn write_ini_text(home: &EngineHome, text: &str) -> Result<(), String> {
-    write_atomic(&home.config_file(), text.as_bytes()).map_err(string)
+    let path = home.config_file();
+    guard_write(&path, None).map_err(string)?;
+    fnv_install::write_whole(&path, text.as_bytes()).map_err(string)
 }
 
 pub(super) fn disable(home: &EngineHome, id: &str) -> Result<(), String> {
+    disable_all(home, &[id])
+}
+
+/// Switch `ids` off in one write.
+pub(super) fn disable_all(home: &EngineHome, ids: &[&str]) -> Result<(), String> {
     let ini = switches(home).map_err(string)?;
-    let disabled = ini_set(&ini, "CodeMods", id, "0");
-    // ini_set replaces the first occurrence. Refuse ambiguous hand-edited settings.
-    if ini_pairs(&disabled, "CodeMods")
-        .iter()
-        .any(|(key, value)| key.eq_ignore_ascii_case(id) && value != "0")
-        || ini_get(&disabled, "CodeMods", id).as_deref() != Some("0")
-    {
-        return Err(
-            "Resolve duplicate code-mod settings in codemods.ini before installing.".into(),
-        );
+    let mut disabled = ini.clone();
+    for id in ids {
+        disabled = ini_set(&disabled, "CodeMods", id, "0");
+        // ini_set replaces the first occurrence. Refuse ambiguous hand-edited settings.
+        if ini_pairs(&disabled, "CodeMods")
+            .iter()
+            .any(|(key, value)| key.eq_ignore_ascii_case(id) && value != "0")
+            || ini_get(&disabled, "CodeMods", id).as_deref() != Some("0")
+        {
+            return Err(
+                "Resolve duplicate code-mod settings in codemods.ini before installing.".into(),
+            );
+        }
     }
     if disabled != ini {
         write_atomic(&home.root.join(SWITCHES), disabled.as_bytes()).map_err(string)?;

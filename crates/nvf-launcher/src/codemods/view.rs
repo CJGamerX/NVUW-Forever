@@ -31,6 +31,8 @@ pub(crate) struct Browser {
     operation: Option<Receiver<Result<Done, String>>>,
     /// A game or benchmark the launcher started runs; shared with the worker thread.
     running: Arc<AtomicBool>,
+    /// That game was started with Developer mode, so it can refresh code mods.
+    started_developer: Arc<AtomicBool>,
     /// Screenshot aid: as if the game ran.
     aid_running: bool,
     /// The on/off button pressed this frame: the mod and whether to turn it on.
@@ -381,10 +383,10 @@ impl Browser {
         }
 
         if self.game_running() {
-            let words = if self.developer.mode {
+            let words = if self.developer_game() {
                 toggle::RUNNING_DEVELOPER
             } else {
-                toggle::RUNNING
+                toggle::why_locked(self.developer.mode)
             };
             ui.colored_label(theme::p().gold, words);
         }
@@ -806,9 +808,9 @@ impl Browser {
     }
 
     fn run(&mut self, home: EngineHome, ctx: egui::Context, ini: &str, action: Action) {
-        let developer = self.developer.mode;
+        let ticked = self.developer.mode;
         // Checked when the change is made, not only when its button was drawn.
-        if let Err(error) = toggle::unless_running(&self.running, developer) {
+        if let Err(error) = toggle::unless_running(&self.running, self.developer_game(), ticked) {
             self.note = Some((error, true));
             return;
         }
@@ -817,14 +819,68 @@ impl Browser {
         self.note = None;
         self.review = None;
         let running = Arc::clone(&self.running);
+        let started = Arc::clone(&self.started_developer);
+        let aid = self.aid_running && ticked;
         let ini = ini.to_owned();
         std::thread::spawn(move || {
-            let may_change = || toggle::unless_running(&running, developer);
+            // Read when asked: a game may have started during the download.
+            let may_change = || {
+                toggle::unless_running(&running, aid || started.load(Ordering::Relaxed), ticked)
+            };
             let result = apply(&home, &ini, action, &may_change);
             let _ = send.send(result);
             ctx.request_repaint();
         });
     }
+}
+
+/// Switch on again what an install or update of `id` switched off, and say how it went.
+fn after_install(
+    home: &EngineHome,
+    data: Option<&std::path::Path>,
+    before: &Local,
+    id: &str,
+    info: &ManifestInfo,
+    updating: bool,
+    result: Result<(), String>,
+) -> Result<Done, String> {
+    let down = needs::taken_down(before, id);
+    let names = || {
+        let names: Vec<_> = down.iter().map(|id| before.name(id)).collect();
+        names.join(", ")
+    };
+    if let Err(error) = result {
+        // With the package as it was, only the switches have to go back.
+        if !down.is_empty()
+            && install::switches_text(home)? != before.switches
+            && Local::read(home, BTreeSet::new(), data)?.packages.get(id) == before.packages.get(id)
+        {
+            needs::put_back(home, &down)
+                .map_err(|e| format!("{error} These are left off: {}: {e}", names()))?;
+        }
+        return Err(error);
+    }
+    let (name, version) = (&info.name, &info.version);
+    let off = needs::keep_on(home, data, before, id, updating).map_err(|error| {
+        format!("Installed {name} {version}, but these are left off: {}: {error}", names())
+    })?;
+    let mut note = format!("Installed {name} {version}.");
+    if !updating {
+        note.push_str(" It is off: turn it on when you are ready.");
+    } else if off.asks_more {
+        note.push_str(" It asks for new permissions, so it was turned off.");
+    } else if off.mods.iter().any(|m| m == id) {
+        note.push_str(" What it needs is not met, so it was turned off.");
+    }
+    let others: Vec<_> = off.mods.iter().filter(|m| *m != id).cloned().collect();
+    if !others.is_empty() {
+        note.push_str(&format!(" Turned off as they need it: {}.", others.join(", ")));
+    }
+    let review = updating && off.mods.iter().any(|m| m == id);
+    Ok(Done {
+        note,
+        review: review.then(|| id.to_owned()),
+    })
 }
 
 /// One change to the installed mods, on the worker thread.
@@ -847,41 +903,17 @@ fn apply(
         } => {
             let before = Local::read(home, BTreeSet::new(), data)?;
             let updating = installed.is_some();
-            let result =
-                install::install(home, &repo, &id, &release, installed.as_ref(), pin, may_change);
-            // A failed install leaves what was there before, so it stays as it was: it can
-            // only have switched the mod off on the way.
-            let keep = updating || result.is_err();
-            if result.is_err() && install::switches_text(home)? == before.switches {
-                return result.map(|()| done(String::new()));
-            }
-            let off = needs::keep_on(home, data, &before, &id, keep);
-            result?;
-            let keep = updating;
-            let version = &release.info.version;
-            let name = &release.info.name;
-            let off = off.map_err(|error| {
-                format!("Installed {name} {version}, but it is left off: {error}")
-            })?;
-            let mut note = format!("Installed {name} {version}.");
-            if !keep {
-                note.push_str(" It is off: turn it on when you are ready.");
-            } else if off.asks_more {
-                note.push_str(" It asks for new permissions, so it was turned off.");
-            } else if off.mods.contains(&id) {
-                note.push_str(" What it needs is not met, so it was turned off.");
-            }
-            let others: Vec<_> = off.mods.iter().filter(|m| **m != id).cloned().collect();
-            if !others.is_empty() {
-                note.push_str(&format!(
-                    " Turned off as they need it: {}.",
-                    others.join(", ")
-                ));
-            }
-            Ok(Done {
-                note,
-                review: off.asks_more.then_some(id),
-            })
+            let result = install::install(
+                home,
+                &repo,
+                &id,
+                &release,
+                installed.as_ref(),
+                pin,
+                &needs::taken_down(&before, &id),
+                may_change,
+            );
+            after_install(home, data, &before, &id, &release.info, updating, result)
         }
         Action::Pin(id, expected, pinned) => {
             may_change()?;

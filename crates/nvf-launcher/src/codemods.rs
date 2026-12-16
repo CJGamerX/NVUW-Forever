@@ -864,6 +864,10 @@ fn redirect(repo: &Repo, from: &str, to: &str, file: &str) -> Result<String, Str
     }
 }
 
+/// Held by each test that sets `NVF_LAUNCHER_CODEMODS_DIR`, which the whole process sees.
+#[cfg(all(test, feature = "dev-source"))]
+static DEV_SOURCE_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Developer builds only (the `dev-source` feature, for testing the page with made-up mods):
 /// with `NVF_LAUNCHER_CODEMODS_DIR=<folder>` set, a source's files are read from
 /// `<folder>/<owner>/<repo>/<file>` instead of GitHub. Whoever sets it chooses what gets

@@ -333,3 +333,124 @@ fn a_new_install_over_a_copy_that_was_on_is_left_off_with_those_needing_it() {
     assert_eq!(off.mods, strings(&["base-mod", "top-mod"]));
     assert!(running_ids(&home).is_empty());
 }
+
+#[test]
+fn a_broken_later_layer_copy_wins_as_in_the_game_but_not_a_broken_home_copy() {
+    let (_temp, home) = home();
+    let data = home.root.join("game-data");
+    let in_data = |id: &str| data.join("NVForever/CodeMods").join(id);
+    let in_mod = |name: &str, id: &str| home.mods().join(name).join("NVForever/CodeMods").join(id);
+    let good = |id: &str| toml(id, "1.0.0", &[], "");
+    // Data, then a mod of the Mods page.
+    put(in_data("data-mod"), &good("data-mod"));
+    put(in_mod("A", "data-mod"), "not toml at all [");
+    // A mod, then a later one.
+    put(in_mod("A", "mod-mod"), &good("mod-mod"));
+    put(in_mod("B", "mod-mod"), "not toml at all [");
+    // A layer, then the home.
+    put(in_mod("A", "home-mod"), &good("home-mod"));
+    put(home.root.join("codemods/home-mod"), "not toml at all [");
+
+    let local = Local::read(&home, BTreeSet::new(), Some(&data)).unwrap();
+    for id in ["data-mod", "mod-mod"] {
+        assert!(local.packages[id].broken.is_some(), "{id}");
+        assert!(local.plan_on(id).is_err(), "{id}");
+    }
+    assert_eq!(local.package("home-mod").map(|p| p.origin.clone()), Some(Origin::Mod("A".into())));
+}
+
+fn loading(home: &EngineHome, id: &str, extra: &str) {
+    put(home.root.join("codemods").join(id), &toml(id, "1.0.0", &[], extra));
+}
+
+#[test]
+fn only_a_circle_among_the_mods_that_can_run_blocks() {
+    let (_temp, home) = home();
+    loading(&home, "a-mod", "[load]\nafter = [\"b-mod\"]\nrequires = [{id = \"gone\", version = \"^1\"}]");
+    loading(&home, "b-mod", "[load]\nafter = [\"a-mod\"]");
+    // A circle between other mods that are on is none of b-mod's business.
+    loading(&home, "c-mod", "[load]\nafter = [\"d-mod\"]");
+    loading(&home, "d-mod", "[load]\nafter = [\"c-mod\"]");
+    fs::write(
+        home.root.join("codemods.ini"),
+        "[CodeMods]\na-mod=1\nc-mod=1\nd-mod=1\n[CodeModPermissions]\na-mod=\nc-mod=\nd-mod=\n",
+    )
+    .unwrap();
+    assert!(read(&home).plan_on("b-mod").is_ok());
+
+    hand(&home, "gone", &[], &[]);
+    on(&home, "gone");
+    assert_eq!(read(&home).plan_on("b-mod"), Err(Blocked::Cycle(strings(&["a-mod", "b-mod"]))));
+}
+
+#[test]
+fn a_link_or_a_huge_settings_file_does_not_empty_the_list() {
+    let (_temp, home) = home();
+    hand(&home, "new-mod", &[], &[]);
+    fs::write(home.config_file(), format!("[CodeMods]\nEnabled=0\n;{}\n", "a".repeat(2 << 20))).unwrap();
+    let local = read(&home);
+    assert!(!local.all_on && local.package("new-mod").is_some());
+    #[cfg(unix)]
+    {
+        fs::rename(home.config_file(), home.root.join("real.ini")).unwrap();
+        std::os::unix::fs::symlink(home.root.join("real.ini"), home.config_file()).unwrap();
+        assert!(!read(&home).all_on);
+    }
+}
+
+/// `top-mod` needs `base-mod`, which needs `gone`: the first two read On and cannot run.
+fn on_without_its_need() -> (TempHome, EngineHome, Local) {
+    let (temp, home) = home();
+    hand(&home, "base-mod", &["save"], &[("gone", "^1")]);
+    hand(&home, "top-mod", &[], &[("base-mod", "^1")]);
+    fs::write(
+        home.root.join("codemods.ini"),
+        "[CodeMods]\nbase-mod=1\ntop-mod=1\n[CodeModPermissions]\nbase-mod=save\ntop-mod=\n",
+    )
+    .unwrap();
+    let before = read(&home);
+    install::disable(&home, "base-mod").unwrap();
+    install::disable(&home, "top-mod").unwrap();
+    (temp, home, before)
+}
+
+#[test]
+fn an_update_remembers_the_switch_even_when_the_mod_could_not_run() {
+    let (_temp, home, before) = on_without_its_need();
+    // The new version drops the need.
+    put(home.root.join("codemods/base-mod"), &toml("base-mod", "1.2.0", &["save"], ""));
+    let off = keep_on(&home, None, &before, "base-mod", true).unwrap();
+    assert_eq!(off, TurnedOff::default());
+    assert_eq!(running_ids(&home), strings(&["base-mod", "top-mod"]));
+
+    let (_temp, home, before) = on_without_its_need();
+    // The new version still has it: off, and said.
+    let off = keep_on(&home, None, &before, "base-mod", true).unwrap();
+    assert_eq!(off.mods, strings(&["base-mod", "top-mod"]));
+    assert!(running_ids(&home).is_empty());
+}
+
+#[test]
+fn a_broken_need_is_said_with_its_own_reason() {
+    let (_temp, home) = home();
+    hand(&home, "top-mod", &[], &[("base-mod", "^1")]);
+    put(home.root.join("codemods/base-mod"), &toml("base-mod", "1.0.0", &["new.thing"], ""));
+    assert_eq!(
+        read(&home).plan_on("top-mod"),
+        Err(Blocked::Unusable {
+            by: "top-mod".into(),
+            id: "base-mod".into(),
+            why: "Unknown permission: new.thing".into(),
+        })
+    );
+}
+
+/// nvf-play's `codemods/preferences.rs` holds the game's `permissions()` to this same text.
+#[test]
+fn the_approval_is_written_in_the_games_order() {
+    let (_temp, home) = home();
+    hand(&home, "twin-mod", &["save", "game.read", "events"], &[]);
+    let local = read(&home);
+    let permissions = &local.package("twin-mod").unwrap().permissions;
+    assert_eq!(approval(permissions), "events, game.read, save");
+}
