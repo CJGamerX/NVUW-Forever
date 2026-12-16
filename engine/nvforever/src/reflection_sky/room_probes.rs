@@ -66,7 +66,7 @@ pub struct RoomProbe {
 }
 
 impl RoomProbe {
-    fn new(room: u32) -> RoomProbe {
+    pub(crate) fn new(room: u32) -> RoomProbe {
         RoomProbe { room, last: None, in_reach: 0, queue: FillQueue::default(), logged: None }
     }
 }

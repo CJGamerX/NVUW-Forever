@@ -146,3 +146,461 @@ fn ibl_intensity_writes_on_a_relative_step_and_lands_exactly_on_default() {
     assert!(ibl_intensity_needs_write(f32::NAN, unit, true));
 }
 
+// The writer ([`write_lights`]): an `App` with no render world; the gate given by the run, so no
+// test touches the process-wide one.
+
+use bevy::light::LightProbe;
+use nvf_assets::reflection_cube::test_support::mark_uploaded;
+
+fn installed() -> GateState {
+    GateState::Installed
+}
+
+fn pending() -> GateState {
+    GateState::Pending
+}
+
+fn failed() -> GateState {
+    GateState::Failed
+}
+
+/// An app with the writer for `lighting`, reflections `on` (both rows and a reflecting set)
+/// and the scene cube installed or not.
+fn writer_app(lighting: Lighting, on: bool, scene: bool, gate: fn() -> GateState) -> App {
+    let mut app = App::new();
+    app.init_resource::<Assets<Image>>().add_plugins(EnvironmentLightPlugin(EnvironmentLightRun {
+        lighting,
+        rows: Rows { reflections: on, authored: on, scene },
+        reflecting_sets: on,
+        gate,
+    }));
+    app
+}
+
+fn new_cube(app: &mut App) -> ReflectionCube {
+    ReflectionCube::new(&mut app.world_mut().resource_mut::<Assets<Image>>())
+}
+
+/// A cube with one fill, not yet on the GPU.
+fn filled_cube(app: &mut App) -> ReflectionCube {
+    let mut cube = new_cube(app);
+    cube.fill(|_, _| Vec3::splat(0.5));
+    cube
+}
+
+fn world_camera(app: &mut App) -> Entity {
+    app.world_mut().spawn((Camera3d::default(), FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 })).id()
+}
+
+fn cube_of(app: &App, e: Entity) -> ReflectionCube {
+    app.world().get::<ReflectionCube>(e).expect("a cube").clone()
+}
+
+/// The render world's write of the entity's last fill.
+fn upload(app: &App, e: Entity) {
+    mark_uploaded(app.world().get::<ReflectionCube>(e).expect("a cube"));
+}
+
+/// A new fill of the entity's cube, not yet written.
+fn refill(app: &mut App, e: Entity, value: f32) {
+    app.world_mut().get_mut::<ReflectionCube>(e).expect("a cube").fill(move |_, _| Vec3::splat(value));
+}
+
+fn light(app: &App, e: Entity) -> Option<EnvironmentMapLight> {
+    app.world().get::<EnvironmentMapLight>(e).cloned()
+}
+
+/// The sky's cubes published as physical_ibl.rs publishes them, at the preset's `scale`.
+fn publish_sky(app: &mut App, scale: f32) -> (Handle<Image>, Handle<Image>) {
+    let cubes = {
+        let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+        (images.add(Image::default()), images.add(Image::default()))
+    };
+    *app.world_mut().resource_mut::<SkyLight>() = SkyLight { cubes: Some(cubes.clone()), rebuilds: 1, scale };
+    cubes
+}
+
+#[test]
+fn views_are_told_apart_world_camera_first() {
+    assert_eq!(classify(true, true, true, true, true, true), Some(ViewKind::World));
+    assert_eq!(classify(false, true, true, false, false, true), Some(ViewKind::WaterMirror));
+    assert_eq!(classify(false, false, true, false, false, false), Some(ViewKind::Scope));
+    assert_eq!(classify(false, false, false, true, false, false), Some(ViewKind::SceneCapture));
+    assert_eq!(classify(false, false, false, false, true, false), Some(ViewKind::RoomProbe));
+    assert_eq!(classify(false, false, false, false, false, true), Some(ViewKind::OwnCube));
+    assert_eq!(classify(false, false, false, false, false, false), None, "a minigame's or menu's camera");
+}
+
+#[test]
+fn the_first_available_pair_of_the_row_is_chosen() {
+    let mut images = Assets::<Image>::default();
+    let (d, s) = (images.add(Image::default()), images.add(Image::default()));
+    let mut cube = ReflectionCube::new(&mut images);
+    let row = [(Diffuse::Sky, Specular::Analytic), (Diffuse::Sky, Specular::Sky), (Diffuse::Black, Specular::Analytic)];
+    let none = Avail::default();
+    assert_eq!(choose(&row, &none), None);
+    let sky = Avail { sky: Some((&d, &s)), gate: true, ..default() };
+    assert_eq!(choose(&row, &sky), Some((Diffuse::Sky, Specular::Sky)));
+    cube.fill(|_, _| Vec3::ONE);
+    mark_uploaded(&cube);
+    let paired = Avail { cube: Some(&cube), ..sky };
+    assert_eq!(choose(&row, &paired), Some((Diffuse::Sky, Specular::Analytic)));
+    assert_eq!(paired.compose((Diffuse::Sky, Specular::Analytic)), Some((d.clone(), cube.specular.clone())));
+    let no_sky = Avail { sky: None, ..paired };
+    assert_eq!(choose(&row, &no_sky), Some((Diffuse::Black, Specular::Analytic)), "before the sky's first rebuild");
+    assert_eq!(no_sky.compose((Diffuse::Black, Specular::Analytic)), Some((cube.diffuse.clone(), cube.specular.clone())));
+    assert_eq!(no_sky.compose((Diffuse::Sky, Specular::Sky)), None);
+}
+
+/// Display lighting (#2981): the world camera's light waits for the cube's first fill on the
+/// GPU, then holds the synthetic pair at `light_unit()` and keeps it through a refill not yet
+/// written and through a fade (the latch: main never took it off).
+#[test]
+fn a_display_world_camera_attaches_once_ready_and_keeps_its_cube() {
+    let mut app = writer_app(Lighting::Display, true, false, installed);
+    let camera = world_camera(&mut app);
+    app.update();
+    assert!(light(&app, camera).is_none(), "no cube, no light");
+    let cube = filled_cube(&mut app);
+    app.world_mut().entity_mut(camera).insert(cube);
+    app.update();
+    assert!(light(&app, camera).is_none(), "the fill is not on the GPU");
+    upload(&app, camera);
+    app.update();
+    let cube = cube_of(&app, camera);
+    let env = light(&app, camera).expect("attached");
+    assert_eq!((env.diffuse_map, env.specular_map, env.intensity), (cube.diffuse.clone(), cube.specular.clone(), light_unit()));
+    assert_eq!((env.rotation, env.affects_lightmapped_mesh_diffuse), (Quat::IDENTITY, true));
+    refill(&mut app, camera, 0.2);
+    assert!(!cube_of(&app, camera).ready());
+    app.update();
+    assert_eq!(light(&app, camera).map(|l| l.specular_map), Some(cube.specular.clone()), "kept through a refill");
+    upload(&app, camera);
+    let target = nvf_assets::reflection_cube::specular_levels(|_, _| Vec3::splat(0.8));
+    app.world_mut().get_mut::<ReflectionCube>(camera).unwrap().fade_to(target, 0.5);
+    app.world_mut().get_mut::<ReflectionCube>(camera).unwrap().advance_fade(0.1);
+    app.update();
+    assert_eq!(light(&app, camera).map(|l| l.specular_map), Some(cube.specular.clone()), "kept through a fade");
+}
+
+/// Display lighting with reflections off, or the gate not installed: no light on the world
+/// camera, whatever it carries.
+#[test]
+fn no_display_light_without_reflections_or_the_gate() {
+    let cases: [(bool, fn() -> GateState); 3] = [(false, installed), (true, pending), (true, failed)];
+    for (on, gate) in cases {
+        let mut app = writer_app(Lighting::Display, on, false, gate);
+        let camera = world_camera(&mut app);
+        let cube = filled_cube(&mut app);
+        app.world_mut().entity_mut(camera).insert(cube);
+        upload(&app, camera);
+        app.update();
+        app.update();
+        assert!(light(&app, camera).is_none(), "on={on} gate={:?}", gate());
+    }
+}
+
+/// The gate failed: the error is told once, and only when a view has a cube.
+#[test]
+fn a_failed_gate_is_told_once() {
+    let mut app = writer_app(Lighting::Display, true, false, failed);
+    world_camera(&mut app);
+    app.update();
+    assert!(!app.world().resource::<EnvironmentLight>().gate_told, "no cube yet");
+    let camera = world_camera(&mut app);
+    let cube = filled_cube(&mut app);
+    app.world_mut().entity_mut(camera).insert(cube);
+    app.update();
+    app.update();
+    assert!(app.world().resource::<EnvironmentLight>().gate_told);
+}
+
+/// The scene capture (#6035): bound, the world camera holds the shown cube beside the synthetic
+/// pair's black diffuse at `light_unit()`; a fall-back shows the synthetic cube again at once,
+/// though its refill is not written (as scene_cube.rs's fall-backs did); without a cube, no
+/// light.
+#[test]
+fn the_capture_binds_with_black_diffuse_and_falls_back_to_the_synthetic_cube() {
+    let mut app = writer_app(Lighting::Display, true, true, installed);
+    let camera = world_camera(&mut app);
+    let cube = filled_cube(&mut app);
+    app.world_mut().entity_mut(camera).insert(cube);
+    upload(&app, camera);
+    app.update();
+    let cube = cube_of(&app, camera);
+    assert_eq!(light(&app, camera).map(|l| l.specular_map), Some(cube.specular.clone()), "the synthetic cube first");
+    let shown = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+    app.world_mut().resource_mut::<CapturedLight>().bound = Some((camera, shown.clone()));
+    app.update();
+    let env = light(&app, camera).expect("bound");
+    assert_eq!((env.diffuse_map, env.specular_map, env.intensity), (cube.diffuse.clone(), shown.clone(), light_unit()));
+    // A capture bound on another camera is not this one's.
+    let other = world_camera(&mut app);
+    app.world_mut().resource_mut::<CapturedLight>().bound = Some((other, shown.clone()));
+    app.update();
+    assert_eq!(light(&app, camera).map(|l| l.specular_map), Some(cube.specular.clone()));
+    app.world_mut().resource_mut::<CapturedLight>().bound = Some((camera, shown.clone()));
+    app.update();
+    // A refill not yet written, then the room changes: the synthetic cube at once.
+    refill(&mut app, camera, 0.3);
+    app.update();
+    assert_eq!(light(&app, camera).map(|l| l.specular_map), Some(shown.clone()), "the capture stays through a synthetic refill");
+    app.world_mut().resource_mut::<CapturedLight>().bound = None;
+    app.update();
+    assert!(!cube_of(&app, camera).ready());
+    assert_eq!(light(&app, camera).map(|l| l.specular_map), Some(cube.specular.clone()), "the fall-back shows the synthetic cube unwritten");
+    // The world camera loses its cube: no light.
+    app.world_mut().resource_mut::<CapturedLight>().bound = Some((camera, shown));
+    app.world_mut().entity_mut(camera).remove::<ReflectionCube>();
+    app.update();
+    assert!(light(&app, camera).is_none(), "no cube, no capture either");
+}
+
+/// From reflection_sky/tests.rs (the light inherited from an older cube): a camera whose cube
+/// is replaced, or a new camera that carries an older cube's light, shows no older cube while
+/// its own fill is not on the GPU, then its own.
+#[test]
+fn a_replaced_camera_or_cube_shows_no_older_cube() {
+    let mut app = writer_app(Lighting::Display, true, false, installed);
+    let camera = world_camera(&mut app);
+    let cube = filled_cube(&mut app);
+    app.world_mut().entity_mut(camera).insert(cube);
+    upload(&app, camera);
+    app.update();
+    let old = light(&app, camera).expect("attached");
+    // The cube replaced on the same camera.
+    let replacement = filled_cube(&mut app);
+    let replacement_spec = replacement.specular.clone();
+    app.world_mut().entity_mut(camera).insert(replacement);
+    app.update();
+    assert!(light(&app, camera).is_none(), "the old cube's light goes when the cube changes");
+    upload(&app, camera);
+    app.update();
+    assert_eq!(light(&app, camera).map(|l| l.specular_map), Some(replacement_spec));
+    // A new camera carrying the old light, with no cube, then with a cube of its own.
+    app.world_mut().despawn(camera);
+    let back = world_camera(&mut app);
+    app.world_mut().entity_mut(back).insert(old);
+    app.update();
+    assert!(light(&app, back).is_none(), "an older cube's light goes");
+    let cube = filled_cube(&mut app);
+    app.world_mut().entity_mut(back).insert(cube);
+    app.update();
+    assert!(light(&app, back).is_none(), "waits for its own fill");
+    upload(&app, back);
+    app.update();
+    assert_eq!(light(&app, back).map(|l| l.specular_map), Some(cube_of(&app, back).specular));
+}
+
+/// Physical lighting (#5367, #6124, #6954): the sky's pair from the first frame, at the preset's
+/// scale held at 1; the cube's specular pairs beside the sky's diffuse at `light_unit()` once
+/// some fill is on the GPU, and stays paired through a refill and a fade; with the gate pending
+/// or failed it never pairs.
+#[test]
+fn physical_pairs_the_cube_once_on_the_gpu_and_keeps_it() {
+    for gate in [installed as fn() -> GateState, pending, failed] {
+        let mut app = writer_app(Lighting::Physical, true, false, gate);
+        let (sky_d, sky_s) = publish_sky(&mut app, 0.6);
+        let camera = world_camera(&mut app);
+        let cube = filled_cube(&mut app);
+        app.world_mut().entity_mut(camera).insert(cube);
+        app.update();
+        let env = light(&app, camera).expect("the sky's light on the first frame");
+        assert_eq!((env.diffuse_map, env.specular_map.clone()), (sky_d.clone(), sky_s.clone()));
+        assert!((env.intensity - light_unit() * 0.6).abs() <= 1e-3 * light_unit());
+        upload(&app, camera);
+        app.update();
+        let spec = cube_of(&app, camera).specular;
+        let env = light(&app, camera).unwrap();
+        if gate() != GateState::Installed {
+            assert_eq!(env.specular_map, sky_s, "never paired with the gate {:?}", gate());
+            continue;
+        }
+        assert_eq!((env.diffuse_map, env.specular_map, env.intensity), (sky_d.clone(), spec.clone(), light_unit()));
+        refill(&mut app, camera, 0.2);
+        app.update();
+        assert_eq!(light(&app, camera).map(|l| l.specular_map), Some(spec.clone()), "still paired through a refill");
+        upload(&app, camera);
+        let target = nvf_assets::reflection_cube::specular_levels(|_, _| Vec3::splat(0.8));
+        app.world_mut().get_mut::<ReflectionCube>(camera).unwrap().fade_to(target, 0.5);
+        app.world_mut().get_mut::<ReflectionCube>(camera).unwrap().advance_fade(0.1);
+        app.update();
+        let env = light(&app, camera).unwrap();
+        assert_eq!((env.diffuse_map, env.specular_map, env.intensity), (sky_d, spec, light_unit()), "paired while it fades");
+    }
+}
+
+/// Review of #6124 (from physical_ibl.rs): under a dimming preset (scale 0.6) and a brightening
+/// one (2) the paired view holds `light_unit()` frame after frame, and a view without a cube
+/// takes the dimming scale and is held at the unit under the brightening one: no step in
+/// intensity when the cube pairs there. The water mirror and a scope's lens take the sky's pair
+/// and never a cube's, even one put on them.
+#[test]
+fn physical_presets_scale_only_unpaired_views() {
+    let unit = light_unit();
+    for (scale, scaled) in [(0.6, unit * 0.6), (2.0, unit)] {
+        let held = scaled == unit;
+        let near = |got: f32| if held { got == unit } else { (got - scaled).abs() <= 1e-3 * scaled };
+        let mut app = writer_app(Lighting::Physical, true, false, installed);
+        let (_, sky_s) = publish_sky(&mut app, scale);
+        let paired = world_camera(&mut app);
+        let cube = filled_cube(&mut app);
+        app.world_mut().entity_mut(paired).insert(cube);
+        let water = app.world_mut().spawn((Camera3d::default(), ReflectionCamera)).id();
+        let lens = app.world_mut().spawn((Camera3d::default(), LensCamera)).id();
+        let cube = filled_cube(&mut app);
+        app.world_mut().entity_mut(lens).insert(cube);
+        app.update();
+        for e in [paired, water, lens] {
+            assert!(near(light(&app, e).unwrap().intensity), "held={held} {e}");
+        }
+        let before = light(&app, paired).unwrap().intensity;
+        upload(&app, paired);
+        upload(&app, lens);
+        for frame in 0..3 {
+            app.update();
+            let env = light(&app, paired).unwrap();
+            assert_eq!((env.specular_map.clone(), env.intensity), (cube_of(&app, paired).specular, unit), "held={held} frame {frame}");
+            if held {
+                assert_eq!(env.intensity, before, "no step when the cube pairs");
+            }
+            for e in [water, lens] {
+                let env = light(&app, e).unwrap();
+                assert_eq!(env.specular_map, sky_s, "held={held} frame {frame}: never a cube's");
+                assert!(near(env.intensity), "held={held} frame {frame}: {}", env.intensity);
+            }
+        }
+    }
+}
+
+/// From nvf_assets reflection_cube/tests.rs: a room probe (display lighting, reflections on) and
+/// any other entity with a cube of its own (the reflection field's camera A, in either
+/// lighting) hold the synthetic pair at `light_unit()` once the fill is on the GPU; no room
+/// probe has one without reflections on or under Physical lighting.
+#[test]
+fn room_probes_and_own_cubes_hold_their_cube() {
+    for (lighting, on) in [(Lighting::Display, true), (Lighting::Display, false), (Lighting::Physical, true)] {
+        let mut app = writer_app(lighting, on, false, installed);
+        let probe = filled_cube(&mut app);
+        let probe = app.world_mut().spawn((LightProbe::default(), crate::reflection_sky::room_probes::RoomProbe::new(7), probe)).id();
+        let own = filled_cube(&mut app);
+        let own = app.world_mut().spawn((Camera3d::default(), own)).id();
+        app.update();
+        assert!(light(&app, probe).is_none() && light(&app, own).is_none(), "not on the GPU yet");
+        upload(&app, probe);
+        upload(&app, own);
+        app.update();
+        let env = light(&app, own).expect("the own cube's light");
+        assert_eq!((env.diffuse_map, env.specular_map, env.intensity), (cube_of(&app, own).diffuse, cube_of(&app, own).specular, light_unit()), "{lighting:?}");
+        let probe_light = light(&app, probe);
+        if lighting == Lighting::Display && on {
+            let env = probe_light.expect("the probe's light");
+            assert_eq!((env.diffuse_map, env.specular_map, env.intensity), (cube_of(&app, probe).diffuse, cube_of(&app, probe).specular, light_unit()));
+        } else {
+            assert!(probe_light.is_none(), "{lighting:?} on={on}");
+        }
+    }
+}
+
+/// A 3D camera the table does not know (a minigame's, a menu's) is left alone, its light too.
+#[test]
+fn other_cameras_are_untouched() {
+    for lighting in LIGHTINGS {
+        let mut app = writer_app(lighting, true, false, installed);
+        publish_sky(&mut app, 1.0);
+        let other = app.world_mut().spawn(Camera3d::default()).id();
+        app.update();
+        assert!(light(&app, other).is_none(), "{lighting:?}: none given");
+        let theirs = EnvironmentMapLight { intensity: 3.0, ..default() };
+        app.world_mut().entity_mut(other).insert(theirs);
+        app.update();
+        assert_eq!(light(&app, other).map(|l| l.intensity), Some(3.0), "{lighting:?}: none taken");
+    }
+}
+
+/// The frames on which each watched view's light was marked changed, after the writer.
+#[derive(Resource, Default)]
+struct ChangedFrames(Vec<bool>);
+
+#[derive(Component)]
+struct Watched;
+
+fn record_changed(lights: Query<Ref<EnvironmentMapLight>, With<Watched>>, mut frames: ResMut<ChangedFrames>) {
+    for light in &lights {
+        frames.0.push(light.is_changed());
+    }
+}
+
+fn watch(app: &mut App) {
+    app.init_resource::<ChangedFrames>().add_systems(PostUpdate, record_changed.after(EnvironmentLightSystems::Write));
+}
+
+fn changed(app: &App) -> Vec<bool> {
+    app.world().resource::<ChangedFrames>().0.clone()
+}
+
+/// Review of #6124 (finding 3), for every writer at once: a light is marked changed on the frame
+/// it is given and never on a frame that keeps it: display lighting steady, Physical paired
+/// steady, Physical unpaired with the preset's scale creeping by less than a thousandth, the
+/// capture published again each frame, and a refill.
+#[test]
+fn a_kept_light_is_not_marked_changed() {
+    // Display, steady; then a refill (the latch keeps the light as it is).
+    let mut app = writer_app(Lighting::Display, true, false, installed);
+    watch(&mut app);
+    let camera = world_camera(&mut app);
+    let cube = filled_cube(&mut app);
+    app.world_mut().entity_mut(camera).insert((cube, Watched));
+    upload(&app, camera);
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(changed(&app), [true, false, false], "display steady");
+    refill(&mut app, camera, 0.1);
+    app.update();
+    app.update();
+    assert_eq!(changed(&app)[3..], [false, false], "a refill");
+
+    // Physical, paired from the first frame.
+    let mut app = app_physical_watched();
+    let camera = world_camera(&mut app);
+    let cube = filled_cube(&mut app);
+    app.world_mut().entity_mut(camera).insert((cube, Watched));
+    upload(&app, camera);
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(changed(&app), [true, false, false], "physical paired steady");
+
+    // Physical, unpaired, the scale creeping below the write step.
+    let mut app = app_physical_watched();
+    let camera = world_camera(&mut app);
+    app.world_mut().entity_mut(camera).insert(Watched);
+    for step in 0..3 {
+        app.world_mut().resource_mut::<SkyLight>().scale = 0.8 * (1.0 + 2e-4 * step as f32);
+        app.update();
+    }
+    assert_eq!(changed(&app), [true, false, false], "physical unpaired, creeping scale");
+
+    // The capture, published again each frame.
+    let mut app = writer_app(Lighting::Display, true, true, installed);
+    watch(&mut app);
+    let camera = world_camera(&mut app);
+    let cube = filled_cube(&mut app);
+    app.world_mut().entity_mut(camera).insert((cube, Watched));
+    upload(&app, camera);
+    let shown = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+    app.world_mut().resource_mut::<CapturedLight>().bound = Some((camera, shown.clone()));
+    for refresh in 0..3 {
+        *app.world_mut().resource_mut::<CapturedLight>() = CapturedLight { bound: Some((camera, shown.clone())), refresh };
+        app.update();
+    }
+    assert_eq!(changed(&app), [true, false, false], "the capture published each frame");
+}
+
+fn app_physical_watched() -> App {
+    let mut app = writer_app(Lighting::Physical, true, false, installed);
+    watch(&mut app);
+    publish_sky(&mut app, 1.0);
+    app
+}

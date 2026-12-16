@@ -26,8 +26,48 @@
 //!   takes the visual preset's scale, bounded at 1 ([`view_ibl_intensity`]). A view's intensity
 //!   is written only past a thousandth of it, or whenever it differs where the target is
 //!   `light_unit()` itself ([`ibl_intensity_needs_write`]).
+//! - **When a pair is available** ([`Avail`], decided each frame in PostUpdate):
+//!   - the sky's own pair: the sky's cubes published ([`SkyLight`], physical_ibl.rs) and the
+//!     view a 3D camera;
+//!   - the sky's diffuse with the synthetic specular: the sky's cubes, the reflection gate
+//!     installed (nvforever lights.rs) and some fill of the view's cube on the GPU
+//!     (`ReflectionCube::on_gpu`, #6954: a refill or a fade keeps the pair);
+//!   - the synthetic pair: the gate installed and the view's cube's last fill on the GPU
+//!     (`ReflectionCube::ready`), or the cube shown on the view before ([`EnvironmentLight`]'s
+//!     latch, kept until the view's cube is another or the view goes): a view keeps its cube
+//!     through a refill, and a fall-back from the scene capture shows the synthetic cube
+//!     whether or not its refill is written, as before;
+//!   - the scene capture: the view has a cube and the capture is bound on it
+//!     ([`CapturedLight`], scene_cube.rs).
+//! - **Writing** ([`write_lights`], the one system that inserts, changes or removes the
+//!   component on a view or probe): no pair, the light removed; a pair on a view without a
+//!   light, inserted; otherwise only the fields that differ are assigned, so a frame that keeps
+//!   the light does not mark it changed. The producers publish what they have instead:
+//!   physical_ibl.rs the sky's cubes and the preset's scale ([`SkyLight`], Update),
+//!   scene_cube.rs the bound capture ([`CapturedLight`], PostUpdate, in
+//!   [`EnvironmentLightSystems::Publish`]); the synthetic cubes publish themselves as their
+//!   `ReflectionCube` component.
+//! - **Log**: `reflection cube: attached to <view> (generation <n>, intensity <v>)` when a
+//!   view without a light is given the synthetic pair, and `...; paired with physical diffuse
+//!   IBL)` when the synthetic specular takes the sky's beside the sky's diffuse (the lines of
+//!   nvf_assets `attach_lights` before); `physical PBR: the sky's image-based light is
+//!   attached to a world camera` once, at the first insert of the sky's diffuse (physical_ibl.rs's
+//!   line before); the reflection gate's error once when it failed and a view has a cube;
+//!   `environment light: <view> <entity>: diffuse <d>, specular <s>, intensity <v> (was ...)`
+//!   at each change of a view's pair (info for the world camera, debug for the others, a lens
+//!   being made at every raise); `environment light summary: ...` at exit.
 #![cfg_attr(not(test), allow(dead_code))]
 
+use bevy::light::EnvironmentMapLight;
+use bevy::prelude::*;
+use nvf_assets::reflection_cube::{GateState, ReflectionCube};
+use std::collections::HashMap;
+
+use crate::fly::FlyCam;
+use crate::reflection::ReflectionCamera;
+use crate::reflection_sky::room_probes::RoomProbe;
+use crate::scene_cube::SceneCubeCamera;
+use crate::scope_view::LensCamera;
 use crate::sky::light_unit;
 
 /// The run's lighting (graphics-enhanced.md §3.25), fixed at the start.
@@ -197,6 +237,360 @@ pub(crate) fn ibl_intensity_needs_write(current: f32, target: f32, exact: bool) 
         return current != target;
     }
     (current - target).abs() > IBL_INTENSITY_STEP * current.abs().max(target.abs())
+}
+
+impl ViewKind {
+    const ALL: [ViewKind; 6] = [ViewKind::World, ViewKind::Scope, ViewKind::WaterMirror, ViewKind::SceneCapture, ViewKind::RoomProbe, ViewKind::OwnCube];
+
+    fn name(self) -> &'static str {
+        match self {
+            ViewKind::World => "world camera",
+            ViewKind::Scope => "scope",
+            ViewKind::WaterMirror => "water mirror",
+            ViewKind::SceneCapture => "scene capture",
+            ViewKind::RoomProbe => "room probe",
+            ViewKind::OwnCube => "own cube",
+        }
+    }
+}
+
+/// What a view is, from its parts: the world camera first, then the water mirror, a scope's
+/// lens, the capture camera, a room probe, and last any other entity with a cube of its own.
+/// None: not a view the table knows (a minigame's, menu's or minimap's camera; never given a
+/// light).
+pub(crate) fn classify(world: bool, water: bool, lens: bool, capture: bool, probe: bool, cube: bool) -> Option<ViewKind> {
+    if world {
+        Some(ViewKind::World)
+    } else if water {
+        Some(ViewKind::WaterMirror)
+    } else if lens {
+        Some(ViewKind::Scope)
+    } else if capture {
+        Some(ViewKind::SceneCapture)
+    } else if probe {
+        Some(ViewKind::RoomProbe)
+    } else if cube {
+        Some(ViewKind::OwnCube)
+    } else {
+        None
+    }
+}
+
+/// What one view can be given this frame (module notes, "When a pair is available").
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Avail<'a> {
+    /// The sky's (diffuse, specular) cubes, when published and the view is a 3D camera.
+    pub sky: Option<(&'a Handle<Image>, &'a Handle<Image>)>,
+    /// The view's own synthetic cube.
+    pub cube: Option<&'a ReflectionCube>,
+    /// The reflection gate is installed.
+    pub gate: bool,
+    /// The view showed this cube before (the latch).
+    pub latched: bool,
+    /// The scene capture's shown cube, when it is bound on this view.
+    pub captured: Option<&'a Handle<Image>>,
+}
+
+impl Avail<'_> {
+    /// Whether `pair` can be given now.
+    pub(crate) fn has(&self, pair: Pair) -> bool {
+        match pair {
+            (Diffuse::Sky, Specular::Sky) => self.sky.is_some(),
+            (Diffuse::Sky, Specular::Analytic) => self.sky.is_some() && self.gate && self.cube.is_some_and(ReflectionCube::on_gpu),
+            (Diffuse::Black, Specular::Analytic) => self.gate && self.cube.is_some_and(|c| c.ready() || self.latched),
+            (Diffuse::Black, Specular::Captured) => self.cube.is_some() && self.captured.is_some(),
+            (Diffuse::Sky, Specular::Captured) | (Diffuse::Black, Specular::Sky) => false,
+        }
+    }
+
+    /// The (diffuse, specular) images of `pair`, when it can be given now.
+    pub(crate) fn compose(&self, pair: Pair) -> Option<(Handle<Image>, Handle<Image>)> {
+        if !self.has(pair) {
+            return None;
+        }
+        let diffuse = match pair.0 {
+            Diffuse::Sky => self.sky?.0,
+            Diffuse::Black => &self.cube?.diffuse,
+        };
+        let specular = match pair.1 {
+            Specular::Sky => self.sky?.1,
+            Specular::Analytic => &self.cube?.specular,
+            Specular::Captured => self.captured?,
+        };
+        Some((diffuse.clone(), specular.clone()))
+    }
+}
+
+/// The first of `pairs` (a row of [`table`]) that `avail` has.
+pub(crate) fn choose(pairs: &[Pair], avail: &Avail) -> Option<Pair> {
+    pairs.iter().copied().find(|&pair| avail.has(pair))
+}
+
+/// The run's state the table reads (main.rs), fixed at the start.
+#[derive(Resource, Clone, Copy)]
+pub(crate) struct EnvironmentLightRun {
+    pub lighting: Lighting,
+    pub rows: Rows,
+    pub reflecting_sets: bool,
+    /// The reflection gate's state: nvf_assets `reflection_cube::gate_state` in the game; tests
+    /// give their own, so none touches the process-wide gate.
+    pub gate: fn() -> GateState,
+}
+
+/// The sky's light as physical_ibl.rs publishes it (Update), under Physical lighting only.
+#[derive(Resource, Clone, Debug, PartialEq)]
+pub(crate) struct SkyLight {
+    /// The sky's (diffuse, specular) cubes, once made.
+    pub cubes: Option<(Handle<Image>, Handle<Image>)>,
+    /// The cubes' rebuilds so far, the first included.
+    pub rebuilds: u64,
+    /// The visual preset's scale on the sky's light now (physical_ibl.rs `preset_scale`).
+    pub scale: f32,
+}
+
+impl Default for SkyLight {
+    fn default() -> Self {
+        SkyLight { cubes: None, rebuilds: 0, scale: 1.0 }
+    }
+}
+
+/// The scene capture bound on a view (scene_cube.rs, PostUpdate): the world camera and the
+/// shown cube; none while the synthetic cube is shown.
+#[derive(Resource, Default, Clone, Debug, PartialEq)]
+pub(crate) struct CapturedLight {
+    pub bound: Option<(Entity, Handle<Image>)>,
+    /// The capture's finished refreshes so far.
+    pub refresh: u64,
+}
+
+/// The producers' publishing, then the writing (PostUpdate).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum EnvironmentLightSystems {
+    Publish,
+    Write,
+}
+
+/// The summary's counts: the changes of a view's pair by view kind and by the specular taken
+/// (sky, analytic, captured, none), and what of the sources was seen.
+#[derive(Default)]
+struct Counts {
+    by_view: [u64; 6],
+    by_specular: [u64; 4],
+    sky_rebuilds: u64,
+    last_rebuilds: u64,
+    analytic_generations: u64,
+    capture_refreshes: u64,
+    last_refresh: u64,
+}
+
+/// The writer's state.
+#[derive(Resource, Default)]
+pub(crate) struct EnvironmentLight {
+    /// The latch: the cube a view showed with the synthetic pair or the capture (module notes).
+    shown: HashMap<Entity, AssetId<Image>>,
+    /// The pair each view was given last.
+    sources: HashMap<Entity, Pair>,
+    /// Each cube's generation last seen while it was not fading.
+    generations: HashMap<Entity, u64>,
+    sky_logged: bool,
+    gate_told: bool,
+    counts: Counts,
+}
+
+impl EnvironmentLight {
+    fn line(&self) -> String {
+        let c = &self.counts;
+        let views: Vec<String> = ViewKind::ALL.iter().zip(c.by_view).map(|(v, n)| format!("{} {n}", v.name())).collect();
+        format!(
+            "pair changes by view: {}; by specular: sky {}, analytic {}, captured {}, none {}; sky rebuilds seen {}, analytic generations seen while not fading {}, capture refreshes seen {}",
+            views.join(", "),
+            c.by_specular[0],
+            c.by_specular[1],
+            c.by_specular[2],
+            c.by_specular[3],
+            c.sky_rebuilds,
+            c.analytic_generations,
+            c.capture_refreshes
+        )
+    }
+}
+
+fn words(pair: Option<Pair>) -> (&'static str, &'static str) {
+    let diffuse = match pair.map(|p| p.0) {
+        None => "none",
+        Some(Diffuse::Black) => "black",
+        Some(Diffuse::Sky) => "sky",
+    };
+    let specular = match pair.map(|p| p.1) {
+        None => "none",
+        Some(Specular::Sky) => "sky",
+        Some(Specular::Analytic) => "analytic",
+        Some(Specular::Captured) => "captured",
+    };
+    (diffuse, specular)
+}
+
+/// The views and probes the table knows (module notes).
+type Views<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        Has<Camera3d>,
+        Has<FlyCam>,
+        Has<ReflectionCamera>,
+        Has<LensCamera>,
+        Has<SceneCubeCamera>,
+        Has<RoomProbe>,
+        Option<&'static ReflectionCube>,
+        Option<Mut<'static, EnvironmentMapLight>>,
+    ),
+    Or<(With<FlyCam>, With<ReflectionCamera>, With<LensCamera>, With<SceneCubeCamera>, With<RoomProbe>, With<ReflectionCube>)>,
+>;
+
+/// Give each view the first available pair of its row ([`table`], [`choose`]) at its
+/// [`intensity`], and log the changes (module notes, "Writing", "Log").
+pub(crate) fn write_lights(
+    mut commands: Commands,
+    run: Res<EnvironmentLightRun>,
+    sky: Res<SkyLight>,
+    captured: Res<CapturedLight>,
+    mut state: ResMut<EnvironmentLight>,
+    mut views: Views,
+    mut live: Local<Vec<Entity>>,
+) {
+    let state = &mut *state;
+    let gate = (run.gate)();
+    if sky.rebuilds != state.counts.last_rebuilds {
+        state.counts.last_rebuilds = sky.rebuilds;
+        state.counts.sky_rebuilds += 1;
+    }
+    if captured.refresh != state.counts.last_refresh {
+        state.counts.last_refresh = captured.refresh;
+        state.counts.capture_refreshes += 1;
+    }
+    live.clear();
+    let mut any_cube = false;
+    for (entity, camera3d, world, water, lens, capture, probe, cube, light) in &mut views {
+        any_cube |= cube.is_some();
+        let Some(view) = classify(world, water, lens, capture, probe, cube.is_some()) else { continue };
+        live.push(entity);
+        let cube_id = cube.map(|c| c.specular.id());
+        // The latch goes with the cube it was set for.
+        if state.shown.get(&entity).is_some_and(|id| Some(*id) != cube_id) {
+            state.shown.remove(&entity);
+        }
+        if let Some(c) = cube.filter(|c| !c.fading()) {
+            if state.generations.insert(entity, c.generation()) != Some(c.generation()) {
+                state.counts.analytic_generations += 1;
+            }
+        }
+        let avail = Avail {
+            sky: sky.cubes.as_ref().filter(|_| camera3d).map(|(d, s)| (d, s)),
+            cube,
+            gate: gate == GateState::Installed,
+            latched: cube_id.is_some_and(|id| state.shown.get(&entity) == Some(&id)),
+            captured: captured.bound.as_ref().filter(|(e, _)| *e == entity).map(|(_, h)| h),
+        };
+        let key = Key { lighting: run.lighting, view, rows: run.rows, reflecting_sets: run.reflecting_sets };
+        let want = choose(table(key), &avail);
+        if let (Some((Diffuse::Black, _)), Some(id)) = (want, cube_id) {
+            state.shown.insert(entity, id);
+        }
+        let had = light.is_some();
+        let (value, exact) = want.map_or((0.0, true), |pair| intensity(pair, sky.scale));
+        match (want.and_then(|pair| avail.compose(pair)), light) {
+            (None, Some(_)) => {
+                commands.entity(entity).remove::<EnvironmentMapLight>();
+            }
+            (None, None) => {}
+            (Some((diffuse_map, specular_map)), None) => {
+                commands.entity(entity).insert(EnvironmentMapLight {
+                    diffuse_map,
+                    specular_map,
+                    intensity: value,
+                    rotation: Quat::IDENTITY,
+                    affects_lightmapped_mesh_diffuse: true,
+                });
+            }
+            // Read through the shared deref; assigned (which marks the light changed) only
+            // where a field differs.
+            (Some((diffuse_map, specular_map)), Some(mut light)) => {
+                if light.diffuse_map != diffuse_map {
+                    light.diffuse_map = diffuse_map;
+                }
+                if light.specular_map != specular_map {
+                    light.specular_map = specular_map;
+                }
+                if ibl_intensity_needs_write(light.intensity, value, exact) {
+                    light.intensity = value;
+                }
+            }
+        }
+        let before = state.sources.get(&entity).copied();
+        if want != before {
+            state.counts.by_view[ViewKind::ALL.iter().position(|v| *v == view).unwrap_or(0)] += 1;
+            state.counts.by_specular[match want.map(|p| p.1) {
+                Some(Specular::Sky) => 0,
+                Some(Specular::Analytic) => 1,
+                Some(Specular::Captured) => 2,
+                None => 3,
+            }] += 1;
+            let ((d, s), (was_d, was_s)) = (words(want), words(before));
+            let line = format!("environment light: {} {entity}: diffuse {d}, specular {s}, intensity {value:.4} (was diffuse {was_d}, specular {was_s})", view.name());
+            if view == ViewKind::World {
+                info!("{line}");
+            } else {
+                debug!("{line}");
+            }
+            match want {
+                Some(pair) => state.sources.insert(entity, pair),
+                None => state.sources.remove(&entity),
+            };
+        }
+        let generation = cube.map_or(0, ReflectionCube::generation);
+        if !had && want == Some((Diffuse::Black, Specular::Analytic)) {
+            info!("reflection cube: attached to {entity} (generation {generation}, intensity {:.4})", light_unit());
+        }
+        if had && want == Some((Diffuse::Sky, Specular::Analytic)) && before != want {
+            info!("reflection cube: attached to {entity} (generation {generation}, intensity {:.4}; paired with physical diffuse IBL)", light_unit());
+        }
+        if !had && want.is_some_and(|(d, _)| d == Diffuse::Sky) && !state.sky_logged {
+            state.sky_logged = true;
+            info!("physical PBR: the sky's image-based light is attached to a world camera");
+        }
+    }
+    if gate == GateState::Failed && any_cube && !state.gate_told {
+        state.gate_told = true;
+        error!("reflection cube: the reflection gate is not installed; no cube is attached in this run");
+    }
+    state.shown.retain(|e, _| live.contains(e));
+    state.sources.retain(|e, _| live.contains(e));
+    state.generations.retain(|e, _| live.contains(e));
+}
+
+/// The exit summary (Last, on the app's exit): one line, `environment light summary: ...`.
+fn report(mut exit: MessageReader<AppExit>, state: Res<EnvironmentLight>) {
+    if exit.read().last().is_none() {
+        return;
+    }
+    info!("environment light summary: {}", state.line());
+}
+
+/// The views' environment light (module notes), with the run's state; added in every run
+/// (main.rs), the reflection field's included.
+pub(crate) struct EnvironmentLightPlugin(pub EnvironmentLightRun);
+
+impl Plugin for EnvironmentLightPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(self.0)
+            .init_resource::<SkyLight>()
+            .init_resource::<CapturedLight>()
+            .init_resource::<EnvironmentLight>()
+            .configure_sets(PostUpdate, EnvironmentLightSystems::Write.after(EnvironmentLightSystems::Publish))
+            .add_systems(PostUpdate, write_lights.in_set(EnvironmentLightSystems::Write).after(nvf_assets::reflection_cube::advance_fades))
+            .add_systems(Last, report);
+    }
 }
 
 #[cfg(test)]
