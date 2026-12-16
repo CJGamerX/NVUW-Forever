@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn a_selected_row_stays_selected_when_its_folder_changes_letter_case() {
-        let mut rows = vec![ModRow::module("Pack".into(), true), ModRow::module("Other".into(), true)];
+        let mut rows = vec![ModRow::module("Pack", true), ModRow::module("Other", true)];
         let mut selected = ModSelection::default();
         selected.click(crate::mod_select::ClickKind::Plain, "Pack", &["Pack", "Other"]);
         let found = ["PACK".to_string(), "Other".to_string()];
