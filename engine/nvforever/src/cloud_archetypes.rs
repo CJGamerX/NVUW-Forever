@@ -4757,6 +4757,35 @@ mod tests {
         }
     }
 
+    /// #6469 slice 1a: the clouds' own air (the far clouds' haze, the sunbeams below the deck and
+    /// the mirror's far haze) is read from the air's description through `ArchAir`, which
+    /// medium_trace.wesl builds from the aerial uniform at both of the march's calls; none of
+    /// the beams' old literals is left in the march.
+    #[test]
+    fn the_clouds_air_comes_from_the_air_description() {
+        let march = include_str!("cloud_archetype_march.wesl").replace('\r', "");
+        for gone in ["1.15e-6", "h_cam / 28000.0", "min(arch_hg(cos_t, 0.72), 9.0)", "arch_sky_horizon * (1.0 - out_trans)", "nvf_archetype_horizon_colour"] {
+            assert!(!march.contains(gone), "march: {gone} left");
+        }
+        for line in [
+            "struct ArchAir {\n    haze: vec4<f32>,\n    beam: vec4<f32>,\n    sun: vec4<f32>,\n}",
+            "    sky_preset: vec2<f32>,\n    air: ArchAir,\n) -> ArchCloudSample {",
+            "let haze_col = nvf_archetype_air_haze(air, sky_preset) * (1.0 - out_trans);",
+            "return arch_sky_grade(air.haze.rgb, sky_preset);",
+            "let rho = exp(-h_cam / air.beam.y);",
+            "let ray_tau = clamp((rho_sum / 8.0) * air_span * air.beam.x * cover_gate * elev_env, 0.0, air.beam.z);",
+            "let phase_ray = min(arch_hg(cos_t, air.haze.w), air.beam.w) * smoothstep(0.10, 0.55, cos_t);",
+            "let beam_sun = select(vc_arch.sun_color.rgb, air.sun.rgb, air.sun.w > 0.5);",
+            "let l_air = beam_sun * (phase_ray * lit_frac * (1.0 - t_air) * 1.15 * beam_scale);",
+        ] {
+            assert!(march.contains(line), "march: {line}");
+        }
+        let trace = include_str!("medium_trace.wesl").replace('\r', "");
+        assert!(trace.contains("return ArchAir(nvf_aerial.air_haze, nvf_aerial.air_beam, nvf_aerial.air_sun);"));
+        assert_eq!(trace.matches("noise_sampler, nvf_aerial.preset.xy, medium_arch_air());").count(), 2, "both of the march's calls");
+        assert!(trace.contains("nvf_archetype_air_haze(medium_arch_air(), nvf_aerial.preset.xy)"), "the mirror's far haze");
+    }
+
     /// The defaults are the look tuned by eye from stills on 13 Dec 2026, key for key (every
     /// field named, so a key added later must be placed here too); the keys not in that look keep
     /// their off values; the global density stays 1.
