@@ -63,9 +63,9 @@ struct DeveloperPopup {
 }
 
 /// The filter row's fixed widths, so it stays one row in the smallest window.
-const SOURCE_WIDTH: f32 = 140.0;
+const SOURCE_WIDTH: f32 = 130.0;
 const STATUS_WIDTH: f32 = 140.0;
-const SORT_WIDTH: f32 = 106.0;
+const SORT_WIDTH: f32 = 116.0;
 
 /// A combo box exactly `width` wide, its selected text cut with an ellipsis.
 fn filter_combo(
@@ -75,7 +75,10 @@ fn filter_combo(
     selected: String,
     menu: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
-    let size = egui::vec2(width, ui.spacing().interact_size.y);
+    // As tall as the buttons beside it, or the theme's padding makes the row step down.
+    let text = ui.text_style_height(&egui::TextStyle::Button);
+    let height = (text + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y);
+    let size = egui::vec2(width, height);
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     ui.allocate_ui_with_layout(size, layout, |ui| {
         egui::ComboBox::from_id_salt(id)
