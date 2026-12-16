@@ -5961,7 +5961,8 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
   slice makes them one. Its log line, `air medium: haze land (…) clouds (…), Mie …`, is
   written when it is first filled, then on a real change (the overcast, the rain and g by
   more than 0.05, the other terms by more than 10 % above a floor), at most every 2 s of
-  wall time.
+  wall time, and once more when the air has settled (its line unchanged for 2 s and
+  different from the last one written), so the log ends on the values shown.
   The clouds' own air (cloud_archetype_march.wesl, read through `ArchAir`, which
   medium_trace.wesl builds from the uniform):
   - *Far haze* (LAB `farhaze`, `lab8.w`, at most 0.85): an archetype cloud hit farther than

@@ -233,7 +233,7 @@ pub(crate) fn update_physical_aerial(
     cams: Query<(&GlobalTransform, &Projection, Option<&DistanceFog>), With<FlyCam>>,
     mut out: ResMut<MainPhysicalAerial>,
     real: Res<Time<bevy::time::Real>>,
-    mut logged: Local<Option<(medium::PhysicalAir, f64)>>,
+    mut log: Local<medium::AirLog>,
 ) {
     let Some(sky) = sky else {
         out.active = false;
@@ -273,11 +273,10 @@ pub(crate) fn update_physical_aerial(
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let preset = medium::sky_preset(presets.as_deref(), in_studio, &sky);
     let air = medium::PhysicalAir::from_sky(&sky, extinction, fog.color.to_linear().alpha, mean_cover, preset);
-    // Once when first written, then on a real change, at most every 2 s of wall time.
-    let secs = real.elapsed_secs_f64();
-    if air.line_due(logged.as_ref(), secs) {
-        info!("{}", air.log_line());
-        *logged = Some((air, secs));
+    // Once when first written, then on a real change at most every 2 s of wall time, and the
+    // settled air once it has held still (medium.rs `AirLog::note`).
+    if let Some(line) = log.note(&air, real.elapsed_secs_f64()) {
+        info!("{line}");
     }
 
     out.active = true;

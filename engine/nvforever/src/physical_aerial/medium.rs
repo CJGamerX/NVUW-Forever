@@ -109,6 +109,45 @@ pub(crate) struct PhysicalAir {
 /// The fewest wall-clock seconds between two of the air's log lines.
 pub(crate) const AIR_LINE_MIN_SECS: f64 = 2.0;
 
+/// The air's log lines ([`PhysicalAir::log_line`]) over the frames: what was written last, and
+/// since when the line the air would print has stayed the same.
+#[derive(Default)]
+pub(crate) struct AirLog {
+    /// The last line written: the air, when (wall-clock seconds) and its text.
+    last: Option<(PhysicalAir, f64, String)>,
+    /// The line the air printed on the previous frame, and since when it has printed it.
+    still: Option<(String, f64)>,
+}
+
+impl AirLog {
+    /// The line to write for this frame's `air` at `secs` (wall-clock seconds), if one is due:
+    /// the first description; a real change ([`PhysicalAir::line_due`]); or the settled air,
+    /// once its line has stayed the same for [`AIR_LINE_MIN_SECS`] and [`AIR_LINE_MIN_SECS`]
+    /// after the last line, when it differs from the last line written (so a tail under the
+    /// thresholds still ends the log on the values shown, and an air that stays put logs
+    /// nothing more).
+    pub(crate) fn note(&mut self, air: &PhysicalAir, secs: f64) -> Option<String> {
+        let line = air.log_line();
+        let still_since = match &self.still {
+            Some((prev, since)) if *prev == line => *since,
+            _ => secs,
+        };
+        self.still = Some((line.clone(), still_since));
+        let due = match &self.last {
+            None => true,
+            Some((last, at, text)) => {
+                air.line_due(Some(&(*last, *at)), secs)
+                    || (secs - at >= AIR_LINE_MIN_SECS && secs - still_since >= AIR_LINE_MIN_SECS && *text != line)
+            }
+        };
+        if !due {
+            return None;
+        }
+        self.last = Some((*air, secs, line.clone()));
+        Some(line)
+    }
+}
+
 /// WGSL's `mix` as its specification writes it, `a * (1 - t) + b * t`.
 fn wgsl_mix(a: f32, b: f32, t: f32) -> f32 {
     a * (1.0 - t) + b * t
@@ -439,6 +478,47 @@ mod tests {
         assert!((10..=20).contains(&lines), "{lines} lines over the fade");
     }
 
+    /// A change under the thresholds still ends the log on the values shown: a fade whose end
+    /// falls off the 2 s grid is followed by one settled line with the final values, and a long
+    /// idle stretch after it logs nothing; the settled rule adds no line while the air moves.
+    #[test]
+    fn the_log_ends_on_the_settled_air() {
+        let s = sky(17.5, weather(1, 1, false, false, [-10.0, 200_000.0, -10.0, 150_000.0, 0.6, 0.6]));
+        let air = PhysicalAir::from_sky(&s, Vec3::new(-10.0, 200_000.0, 0.6), 1.0, 0.29, Vec2::ONE);
+        let mut log = AirLog::default();
+        let (mut lines, mut last_line, mut last_at) = (Vec::new(), String::new(), 0.0);
+        // Rain 0 to 1 over 31.3 s at 60 fps, then 60 s still.
+        let fade_frames = 1878u32;
+        for frame in 0..fade_frames + 3600 {
+            let secs = f64::from(frame) / 60.0;
+            let mut now = air;
+            now.mist.y = (frame as f32 / fade_frames as f32).min(1.0);
+            if let Some(line) = log.note(&now, secs) {
+                lines.push(line.clone());
+                (last_line, last_at) = (line, secs);
+            }
+        }
+        let mut settled = air;
+        settled.mist.y = 1.0;
+        assert_eq!(last_line, settled.log_line(), "the last line shows the final values");
+        let end = f64::from(fade_frames) / 60.0;
+        assert!(last_at <= end + 2.0 * AIR_LINE_MIN_SECS + 0.1, "settled soon after the end: {last_at} s");
+        assert!((10..=22).contains(&lines.len()), "{} lines", lines.len());
+        // A small change under every threshold, after a still stretch: one settled line, then
+        // nothing however long it stays.
+        let mut log = AirLog::default();
+        let mut moved = air;
+        moved.mist.y = 0.02;
+        let mut count = 0;
+        for frame in 0..6000u32 {
+            let now = if frame < 300 { air } else { moved };
+            if log.note(&now, f64::from(frame) / 60.0).is_some() {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2, "the first description and one settled line");
+    }
+
     /// The table's Mie terms are atmo_luts.rs's own (`mie_scattering`, `mie_extinction`,
     /// `mie_g`) over the clearness: g calls `mie_g` (the same bits); the scattering keeps the
     /// shader's `mix` arithmetic, which may differ from atmo_luts.rs's `H + (C - H) c` in the
@@ -455,13 +535,21 @@ mod tests {
             assert!(ulps(e, crate::atmo_luts::mie_extinction(c)) <= 3, "clearness {c}: extinction");
             assert_eq!(wgsl_mix(crate::atmo_luts::mie_g(c), 0.35, 0.0), 0.68 + 0.10 * c, "clearness {c}: g with no overcast");
         }
+        let mut overcast_seen = false;
         for (hour, class, rainy, cover) in [(12.0, 1, false, 0.29), (14.0, 2, false, 0.88), (10.0, 4, true, 0.92)] {
             let s = sky(hour, weather(1, class, rainy, class != 1, [500.0, 60_000.0, 500.0, 50_000.0, 0.7, 0.7]));
             let air = PhysicalAir::from_sky(&s, Vec3::new(500.0, 60_000.0, 0.7), 1.0, cover, Vec2::ONE);
             let o = air.mist.x.clamp(0.0, 1.0);
             assert_eq!(air.g, wgsl_mix(crate::atmo_luts::mie_g(air.clearness), 0.35, o), "class {class}");
+            if o > 0.0 {
+                // The old shader arithmetic written out, as the CPU evaluates it.
+                let c = air.clearness.clamp(0.0, 1.0);
+                assert_eq!(air.g, (0.68 + 0.10 * c) * (1.0 - o) + 0.35 * o, "class {class}: g under overcast {o}");
+                overcast_seen = true;
+            }
             assert!(ulps(air.mie_scattering_km, crate::atmo_luts::mie_scattering(air.clearness)) <= 2, "class {class}");
         }
+        assert!(overcast_seen, "a sky with overcast");
     }
 
     /// The table's Mie terms, against the shader's old arithmetic written out: the ends of the
