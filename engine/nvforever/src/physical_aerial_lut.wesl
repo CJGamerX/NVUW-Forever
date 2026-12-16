@@ -34,6 +34,9 @@ struct PhysicalAerialUniform {
     // The sunbeams below the cloud deck and their light (the cloud trace's, not read here).
     air_beam: vec4<f32>,
     air_sun: vec4<f32>,
+    // The far air floor below: x 1 gathers the low air along a rising ray, 0 takes the end's
+    // height alone (the floor before it, NVF_PLAY_DEBUG_LOW_AIR=0); y, z, w unused.
+    air_floor: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> aerial: PhysicalAerialUniform;
@@ -71,8 +74,9 @@ const TWILIGHT_AIR_DIM: f32 = 0.9;
 // the same arithmetic): under clear air the air hides at least AIR_FLOOR_SHARE of what the
 // weather's own fog curve (WTHR fog near, far and power) hides at that distance, from
 // AIR_FLOOR_START game units (none) to AIR_FLOOR_FULL (all of the share, a smoothstep), and
-// only in the low air: none once the ray has risen AIR_FLOOR_RISE_END units above the eye,
-// all of it below AIR_FLOOR_RISE_START (a smoothstep) [design].
+// only in the low air: none of a stretch once the ray has risen AIR_FLOOR_RISE_END units above
+// the eye, all of it below AIR_FLOOR_RISE_START (a smoothstep), what a rising ray crossed lower
+// down kept (`gather_low_air`) [design].
 const AIR_FLOOR_SHARE: f32 = 0.6;
 const AIR_FLOOR_START: f32 = 30000.0;
 const AIR_FLOOR_FULL: f32 = 80000.0;
@@ -176,6 +180,11 @@ fn aerial_lut_compute(@builtin(global_invocation_id) gid: vec3<u32>) {
     var trans_v = vec3<f32>(1.0);
     var mist_od = 0.0;
     var prev_d = 0.0;
+    // The far air floor gathered along a rising ray (below): the level reached so far and the
+    // share of it the ray has crossed in the low air.
+    let gather_low_air = aerial.air_floor.x > 0.5 && ray_dir.y > 0.0;
+    var prev_level = 0.0;
+    var gathered = 0.0;
 
     for (var z: u32 = 0u; z < LUT_Z; z++) {
         let w_end = (f32(z) + 0.5) / f32(LUT_Z);
@@ -245,9 +254,22 @@ fn aerial_lut_compute(@builtin(global_invocation_id) gid: vec3<u32>) {
         let floor_fog_t = clamp((cur_d * aerial_strength - fog_near) / max(fog_far - fog_near, 1.0), 0.0, 1.0);
         let rise = max(ray_dir.y, 0.0) * cur_d;
         let low_air = 1.0 - smoothstep(AIR_FLOOR_RISE_START, AIR_FLOOR_RISE_END, rise);
-        let floor_hidden = select(0.0, pow(floor_fog_t, fog_power), floor_fog_t > 0.0) * fog_alpha * AIR_FLOOR_SHARE
-            * smoothstep(AIR_FLOOR_START, AIR_FLOOR_FULL, cur_d) * low_air * clear_air;
-        let floor_t = 1.0 - floor_hidden;
+        let floor_level = select(0.0, pow(floor_fog_t, fog_power), floor_fog_t > 0.0) * fog_alpha * AIR_FLOOR_SHARE
+            * smoothstep(AIR_FLOOR_START, AIR_FLOOR_FULL, cur_d);
+        var floor_t = 1.0 - floor_level * low_air * clear_air;
+        // A rising ray keeps the low air it has crossed [design, #6469]: by the end's height
+        // alone (above), a sightline whose end climbs out of the low air (a low cloud over a
+        // ridge) lost its whole floor. Here only the increase of the level across this slice is
+        // weighted by the low air at the slice's middle and added to what the ray gathered
+        // before, held at the level: it never falls back as the ray climbs, and is never less
+        // than the end's floor. Level and falling rays, and `air_floor.x` 0, keep the line above.
+        if gather_low_air {
+            let mid_rise = ray_dir.y * (cur_d - 0.5 * seg_d);
+            let crossed = 1.0 - smoothstep(AIR_FLOOR_RISE_START, AIR_FLOOR_RISE_END, mid_rise);
+            gathered += max(floor_level - prev_level, 0.0) * crossed;
+            prev_level = floor_level;
+            floor_t = 1.0 - min(gathered, floor_level) * clear_air;
+        }
         // The added part takes the dome's horizon colour (`air_rgb`: `weather_fog_rgb`, dimmed
         // at twilight), not the thin air's own in-scatter scaled up: over a short path that is
         // a saturated blue, and scaled to the floor it drew far ranges brighter and bluer than
