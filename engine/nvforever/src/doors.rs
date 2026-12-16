@@ -77,9 +77,25 @@ fn leaf_outward(frame: &DoorFrame) -> Vec3 {
 /// edge, `Y x (free - hinge)`, has a positive dot with [`leaf_outward`].
 /// Computed from the frame, not assumed, so the choice follows either
 /// orientation of it [design, #8227].
+#[cfg(test)]
 fn leaf_sign(frame: &DoorFrame) -> f32 {
     let (hinge, free) = leaf_hinge_free(frame);
+    leaf_sign_for(frame, hinge, free)
+}
+
+/// [`leaf_sign`] for a given hinge and free edge.
+fn leaf_sign_for(frame: &DoorFrame, hinge: Vec3, free: Vec3) -> f32 {
     if Vec3::Y.cross(free - hinge).dot(leaf_outward(frame)) < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// The hinge and free edges of a door whose model origin stands at `origin` (Bevy
+/// world space): a door model's origin is at its hinge edge, and the handle is on the
+/// other side, so the frame edge nearer the origin is the hinge [design, #8227; the
+/// owner, 2026-12-15: doors with the handle on the right opened from the handle side].
+fn leaf_hinge_free_at(frame: &DoorFrame, origin: Vec3) -> (Vec3, Vec3) {
+    let (a, b) = leaf_hinge_free(frame);
+    let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
+    if flat(a - origin).length_squared() <= flat(b - origin).length_squared() { (a, b) } else { (b, a) }
 }
 
 /// `rest` turned `angle` about the vertical line through `hinge` (Bevy
@@ -237,8 +253,8 @@ pub fn ajar_leaf_pose(staged: Option<Res<Staged>>, time: Res<Time<Real>>, mut le
     let now = time.elapsed_secs();
     let staged = staged.as_deref();
     let ajar = staged.and_then(|s| s.ajar(now));
-    let swing = match (ajar, staged.and_then(|s| s.crossing.as_ref())) {
-        (Some(a), Some(c)) if c.link.door == a.door => Some((leaf_hinge_free(&c.link.near).0, leaf_sign(&c.link.near))),
+    let frame = match (ajar, staged.and_then(|s| s.crossing.as_ref())) {
+        (Some(a), Some(c)) if c.link.door == a.door => Some(c.link.near),
         _ => None,
     };
     for (mut leaf, mut transform, parent) in &mut leaves {
@@ -250,16 +266,21 @@ pub fn ajar_leaf_pose(staged: Option<Res<Staged>>, time: Res<Time<Real>>, mut le
             leaf.announced = true;
             info!("seamless: door 0x{:08X} opens a little", leaf.form_id);
         }
-        let want = match (here, swing) {
-            (Some(a), Some((_, sign))) => sign * leaf_angle(a.progress),
-            _ => 0.0,
+        let want_swing = match (here, frame, parent.and_then(|p| parents.get(p.parent()).ok())) {
+            (Some(a), Some(f), parent_global) => {
+                let origin = parent_global.map_or(leaf.rest.translation, |g| g.affine().transform_point3(leaf.rest.translation));
+                let (hinge, free) = leaf_hinge_free_at(&f, origin);
+                Some((hinge, leaf_sign_for(&f, hinge, free) * leaf_angle(a.progress)))
+            }
+            _ => None,
         };
+        let want = want_swing.map_or(0.0, |s| s.1);
         if leaf.shown == Some(want) {
             continue;
         }
         let to_parent = parent.and_then(|p| parents.get(p.parent()).ok()).map_or(bevy::math::Affine3A::IDENTITY, |g| g.affine().inverse());
-        *transform = match (swing, want) {
-            (Some((hinge, _)), angle) if angle != 0.0 => leaf_transform_in(leaf.rest, to_parent, hinge, angle),
+        *transform = match want_swing {
+            Some((hinge, angle)) if angle != 0.0 => leaf_transform_in(leaf.rest, to_parent, hinge, angle),
             _ => leaf.rest,
         };
         leaf.shown = Some(want);
@@ -379,4 +400,25 @@ mod tests {
         assert!(ajar_drawn(Some(&settings(true, DoorTransition::FadeAjar))));
     }
 
+}
+
+#[cfg(test)]
+mod hinge_pick_tests {
+    use super::*;
+
+    /// The edge nearer the door's model origin is the hinge, whichever side that is,
+    /// and the free edge still swings outward [owner 2026-12-15: handle-on-the-right
+    /// doors opened from the handle side].
+    #[test]
+    fn the_edge_nearest_the_model_origin_is_the_hinge_and_the_free_edge_goes_outward() {
+        let frame = DoorFrame { origin: [100.0, 200.0, 10.0], n: [0.0, 1.0], half_width: 40.0, height: 90.0 };
+        let (a, b) = leaf_hinge_free(&frame);
+        for (origin, want_hinge) in [(a, a), (b, b)] {
+            let (hinge, free) = leaf_hinge_free_at(&frame, origin + Vec3::new(1.0, 0.0, 0.0));
+            assert_eq!(hinge, want_hinge);
+            let angle = leaf_sign_for(&frame, hinge, free) * 0.1;
+            let t = leaf_transform(Transform::from_translation(free), hinge, angle);
+            assert!((t.translation - free).dot(leaf_outward(&frame)) > 0.0, "the free edge moves outward");
+        }
+    }
 }
