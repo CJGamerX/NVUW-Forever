@@ -382,6 +382,7 @@ fn a_card_has_one_status() {
         repo: repo.clone(),
         version: version.into(),
         pinned,
+        sha256: None,
     };
     let status = |entry, receipt: Option<&Receipt>| store::card_status(&repo, entry, receipt);
     assert!(status(entry, None) == store::CardStatus::Nothing);
@@ -514,6 +515,8 @@ fn tab_gets_past_rows_of_cards_that_cannot_be_read() {
         }),
         made_up("Other/Source", 1, |_| {}),
     ];
+    // The unreadable ones first.
+    browser.sort = SortBy::Source;
     let mut window = Window::new();
     window.settle(&mut browser, &home);
     let after = egui::Id::unique(("codemod-card", "Other/Source", "mod-000"));
@@ -651,4 +654,389 @@ fn hovering_a_card_with_a_cut_badge_shows_the_whole_repo() {
     window.frame(&mut browser, &home, vec![egui::Event::PointerMoved(card)]);
     let words = window.settle(&mut browser, &home);
     assert!(shows(&words, &long), "{words:?}");
+}
+
+// ---- Finding and judging mods (#8187, part 2) ----
+
+/// The listed items' `source id`, in the order shown.
+fn listed(browser: &Browser) -> Vec<String> {
+    browser
+        .shown()
+        .0
+        .iter()
+        .map(|item| {
+            let (repo, id) = item.key();
+            format!("{} {id}", repo.0)
+        })
+        .collect()
+}
+
+fn three_sources() -> Vec<(Repo, Result<Catalog, String>)> {
+    ["Zed/Mods", OFFICIAL, "Abe/Mods"]
+        .iter()
+        .map(|repo| made_up(repo, 2, |_| {}))
+        .collect()
+}
+
+#[test]
+fn official_mods_come_first_in_every_order() {
+    let (_temp, _home, mut browser) = developer_browser();
+    browser.catalogs = vec![
+        made_up("Zed/Mods", 1, |i| {
+            i["mods"][0]["name"] = serde_json::json!("alpha")
+        }),
+        made_up(OFFICIAL, 1, |i| {
+            i["mods"][0]["id"] = serde_json::json!("zulu")
+        }),
+        made_up("Abe/Mods", 1, |i| {
+            i["mods"][0]["id"] = serde_json::json!("other");
+            i["mods"][0]["name"] = serde_json::json!("Beta");
+        }),
+    ];
+    let official = format!("{OFFICIAL} zulu");
+    // By name, without regard to case.
+    assert_eq!(
+        listed(&browser),
+        [official.as_str(), "Zed/Mods mod-000", "Abe/Mods other"]
+    );
+    browser.sort = SortBy::Source;
+    assert_eq!(
+        listed(&browser),
+        [official.as_str(), "Abe/Mods other", "Zed/Mods mod-000"]
+    );
+}
+
+#[test]
+fn third_party_copies_of_an_official_id_are_hidden_unless_installed() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = three_sources();
+    let (items, hidden) = browser.shown();
+    assert_eq!((items.len(), hidden), (2, 4));
+    drop(items);
+    browser.show_copies = true;
+    assert_eq!(browser.shown().0.len(), 6);
+    assert_eq!(browser.shown().1, 0);
+    browser.show_copies = false;
+
+    // The very one that is installed stays; the other source's copy does not.
+    installed(&home, "mod-001", "Zed/Mods", "2.0.0");
+    browser.local = Some(Local::read(&home, Default::default(), None).unwrap());
+    let (items, hidden) = browser.shown();
+    assert_eq!((items.len(), hidden), (3, 3));
+    drop(items);
+    assert!(listed(&browser).contains(&"Zed/Mods mod-001".to_owned()));
+
+    // Hidden ones are counted after the other filters.
+    browser.search = "mod 000".into();
+    assert_eq!(browser.shown().1, 2);
+}
+
+#[test]
+fn the_page_says_how_many_copies_are_hidden() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = three_sources();
+    let mut window = Window::new();
+    let words = window.settle(&mut browser, &home);
+    assert!(
+        shows(&words, "4 third-party copies are hidden."),
+        "{words:?}"
+    );
+    window.click(&mut browser, &home, "Show third-party copies");
+    assert!(browser.show_copies);
+    let words = window.settle(&mut browser, &home);
+    assert!(
+        shows(&words, "Show third-party copies"),
+        "the box stays, to hide them again"
+    );
+    assert!(
+        !words.iter().any(|(w, _)| w.contains("hidden")),
+        "{words:?}"
+    );
+
+    browser.catalogs = vec![made_up(OFFICIAL, 2, |_| {})];
+    let words = window.settle(&mut browser, &home);
+    assert!(
+        !shows(&words, "Show third-party copies"),
+        "nothing to show: {words:?}"
+    );
+}
+
+#[test]
+fn search_matches_authors_and_clear_filters_empties_every_filter() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 2, |i| {
+        i["mods"][1]["authors"] = serde_json::json!(["Vera Keene"]);
+    })];
+    browser.search = "vera".into();
+    assert_eq!(listed(&browser), ["Community/CodeMods mod-001"]);
+
+    let mut window = Window::new();
+    browser.source_filter = Some(browser.catalogs[0].0.clone());
+    browser.tier_filter = Some(Tier::Gameplay);
+    browser.permission_filter = Some("save");
+    browser.state_filter = StatusFilter::Installed;
+    let words = window.settle(&mut browser, &home);
+    assert!(
+        shows(&words, "No code mods match these filters."),
+        "{words:?}"
+    );
+    window.click(&mut browser, &home, "Clear filters");
+    assert!(browser.search.is_empty() && browser.source_filter.is_none());
+    assert!(browser.tier_filter.is_none() && browser.permission_filter.is_none());
+    assert!(browser.state_filter == StatusFilter::All);
+    let words = window.settle(&mut browser, &home);
+    assert!(!shows(&words, "Clear filters"), "{words:?}");
+    assert_eq!(mod_names(&words).len(), 2);
+}
+
+#[test]
+fn more_filters_counts_each_permission_and_finds_the_mods_that_have_it() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 3, |i| {
+        i["mods"][1]["permissions"] = serde_json::json!(["config", "save"]);
+    })];
+    let mut window = Window::new();
+    let words = window.settle(&mut browser, &home);
+    assert!(
+        shows(&words, "More filters") && !shows(&words, "All permissions"),
+        "{words:?}"
+    );
+    window.click(&mut browser, &home, "More filters");
+    let words = window.settle(&mut browser, &home);
+    for text in [
+        "All tiers",
+        "All permissions",
+        "Has settings (3)",
+        "Keeps data in your saves (1)",
+    ] {
+        assert!(shows(&words, text), "{text} in {words:?}");
+    }
+    // The first card row stays in the window behind it.
+    assert!(!mod_names(&words).is_empty(), "{words:?}");
+    window.click(&mut browser, &home, "Keeps data in your saves (1)");
+    assert_eq!(browser.permission_filter, Some("save"));
+    assert_eq!(listed(&browser), ["Community/CodeMods mod-001"]);
+}
+
+#[test]
+fn the_toolbar_does_not_wrap_inside_a_phrase() {
+    let (_temp, home, mut browser) = developer_browser();
+    let (_send, receive) = mpsc::channel();
+    browser.refresh = Some(receive);
+    let mut window = Window::new();
+    let words = window.settle(&mut browser, &home);
+    let toolbar = words.iter().find(|(w, _)| w == "Add Source…").unwrap().1.y;
+    let checking = words
+        .iter()
+        .find(|(w, _)| w == "Checking…")
+        .expect("status")
+        .1
+        .y;
+    assert!((checking - toolbar).abs() < 4.0, "{words:?}");
+    // The card row is where it was.
+    assert!(
+        words.iter().any(|(w, _)| w == "Checking sources…"),
+        "{words:?}"
+    );
+}
+
+#[test]
+fn the_tier_comes_from_the_permissions_not_the_index() {
+    let tier = |permissions: &[&str], index: &str| {
+        let (_, catalog) = made_up("Community/CodeMods", 1, |i| {
+            i["mods"][0]["permissions"] = serde_json::json!(permissions);
+            i["mods"][0]["tier"] = serde_json::json!(index);
+        });
+        catalog.unwrap().mods[0].current.tier_shown()
+    };
+    assert!(tier(&[], "gameplay") == Tier::Visual);
+    assert!(
+        tier(
+            &["config", "visual.bones", "visual.nif-data", "visual.world"],
+            "gameplay"
+        ) == Tier::Visual
+    );
+    assert!(tier(&["visual.bones", "save"], "visual") == Tier::Gameplay);
+    assert!(tier(&["weather.write"], "visual") == Tier::Gameplay);
+    assert!(tier(&["something.new"], "visual") == Tier::Gameplay);
+
+    let (_temp, _home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 2, |i| {
+        i["mods"][1]["permissions"] = serde_json::json!(["game.write"]);
+    })];
+    browser.tier_filter = Some(Tier::Gameplay);
+    assert_eq!(listed(&browser), ["Community/CodeMods mod-001"]);
+}
+
+#[test]
+fn every_permission_has_a_kind() {
+    let kinds: Vec<_> = PERMISSION_KINDS.iter().map(|k| k.0).collect();
+    for (token, _) in PERMISSIONS {
+        assert_eq!(kinds.iter().filter(|k| *k == token).count(), 1, "{token}");
+    }
+    assert_eq!(kinds.len(), PERMISSIONS.len());
+}
+
+/// The details alone, in a window tall enough for all of them.
+fn details_of(
+    browser: &mut Browser,
+    home: &EngineHome,
+    window: &mut Window,
+) -> Vec<(String, egui::Pos2)> {
+    window.size = egui::vec2(900.0, 1600.0);
+    window.settle(browser, home);
+    browser.selected = Some((browser.catalogs[0].0.clone(), "mod-000".into()));
+    window.details_only = true;
+    window.settle(browser, home)
+}
+
+fn at(words: &[(String, egui::Pos2)], text: &str) -> f32 {
+    words
+        .iter()
+        .find(|(w, _)| w == text)
+        .unwrap_or_else(|| panic!("no {text:?} in {words:?}"))
+        .1
+        .y
+}
+
+#[test]
+fn details_group_the_mods_own_permissions_and_mark_the_strong_ones() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 1, |i| {
+        i["mods"][0]["permissions"] = serde_json::json!([
+            "net.sync",
+            "save",
+            "ui",
+            "vfx.draw",
+            "game.read",
+            "game.write"
+        ]);
+    })];
+    let words = details_of(&mut browser, &home, &mut Window::new());
+    let order = [
+        "The game",
+        "Reads the game world",
+        "Changes the game world (changes your game or saves)",
+        "Looks and sound",
+        "Draws lights and effects",
+        "Menus and controls",
+        "Changes menus and the HUD",
+        "Saves and settings",
+        "Keeps data in your saves (changes your game or saves)",
+        "Other mods and co-op",
+        "Syncs code-mod messages and state in co-op",
+    ];
+    let places: Vec<_> = order.iter().map(|text| at(&words, text)).collect();
+    assert!(places.windows(2).all(|p| p[0] < p[1]), "{places:?}");
+    assert!(
+        !shows(&words, "Has settings") && !shows(&words, "New in this version"),
+        "{words:?}"
+    );
+}
+
+#[test]
+fn an_update_shows_the_permissions_it_adds_first() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 1, |i| {
+        i["mods"][0]["permissions"] = serde_json::json!(["config", "save"]);
+    })];
+    installed(&home, "mod-000", "Community/CodeMods", "1.0.0");
+    manifest(&home, "mod-000", "1.0.0", &["config"]);
+    let words = details_of(&mut browser, &home, &mut Window::new());
+    let save = "Keeps data in your saves (changes your game or saves)";
+    assert!(at(&words, "New in this version") < at(&words, save));
+    assert!(at(&words, save) < at(&words, "Has settings"), "{words:?}");
+    assert_eq!(words.iter().filter(|(w, _)| w == save).count(), 1);
+}
+
+/// The installed package's manifest, as far as the page reads it.
+fn manifest(home: &EngineHome, id: &str, version: &str, permissions: &[&str]) {
+    std::fs::write(
+        home.root.join("codemods").join(id).join("codemod.toml"),
+        format!("id = \"{id}\"\nversion = \"{version}\"\napi = \"0.1\"\npermissions = {permissions:?}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_hotfix_is_newer_by_the_last_number_only() {
+    for (installed_version, listed_version, hotfix) in [
+        ("0.1.9", "0.1.10", true),
+        ("0.1.0", "0.2.0", false),
+        ("1.9.9", "2.0.0", false),
+        ("1.0.0-rc.1", "1.0.0", false),
+        ("1.0.0", "1.0.1-rc.1", true),
+    ] {
+        let (_temp, home, mut browser) = developer_browser();
+        browser.catalogs = vec![made_up("Community/CodeMods", 1, |i| {
+            i["mods"][0]["version"] = serde_json::json!(listed_version);
+        })];
+        installed(&home, "mod-000", "Community/CodeMods", installed_version);
+        let mut window = Window::new();
+        let words = window.settle(&mut browser, &home);
+        let (status, button) = if hotfix {
+            ("Hotfix available", "Hotfix")
+        } else {
+            ("Update available", "Update")
+        };
+        assert!(
+            shows(&words, status),
+            "{installed_version} to {listed_version}: {words:?}"
+        );
+        browser.state_filter = StatusFilter::UpdateAvailable;
+        assert_eq!(listed(&browser).len(), 1);
+        let words = details_of(&mut browser, &home, &mut window);
+        assert!(shows(&words, button), "{words:?}");
+    }
+}
+
+#[test]
+fn changed_files_under_the_installed_version_offer_neither_install_nor_update() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 1, |i| {
+        let mut old = i["mods"][0].clone();
+        old.as_object_mut().unwrap().remove("id");
+        old["version"] = serde_json::json!("1.0.0");
+        old["tag"] = serde_json::json!("v1");
+        old["download_url"] = serde_json::json!(
+            "https://github.com/Community/CodeMods/releases/download/v1/mod-000.zip"
+        );
+        i["mods"][0]["previous_versions"] = serde_json::json!([old]);
+    })];
+    installed(&home, "mod-000", "Community/CodeMods", "2.0.0");
+    let mut window = Window::new();
+    // No hash recorded, as before this check: nothing to compare.
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, "Installed 2.0.0"), "{words:?}");
+
+    let hash = home.root.join("codemods/mod-000/.nvforever-source.sha256");
+    std::fs::write(&hash, "0".repeat(64)).unwrap();
+    browser.local = None;
+    assert!(
+        shows(&window.settle(&mut browser, &home), "Installed 2.0.0"),
+        "the same files"
+    );
+
+    std::fs::write(&hash, "1".repeat(64)).unwrap();
+    browser.local = None;
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, "Changed without a new version"), "{words:?}");
+    let words = details_of(&mut browser, &home, &mut window);
+    assert!(
+        shows(&words, "Changed without a new version") && shows(&words, "Uninstall…"),
+        "{words:?}"
+    );
+    for text in ["Install", "Update", "Hotfix", "Choose an earlier version…"] {
+        assert!(!shows(&words, text), "{text} in {words:?}");
+    }
+
+    // A higher number is offered as usual.
+    browser.catalogs = vec![made_up("Community/CodeMods", 1, |i| {
+        i["mods"][0]["version"] = serde_json::json!("2.0.1");
+    })];
+    let words = window.settle(&mut browser, &home);
+    assert!(
+        shows(&words, "Hotfix") && !shows(&words, "Changed without a new version"),
+        "{words:?}"
+    );
 }

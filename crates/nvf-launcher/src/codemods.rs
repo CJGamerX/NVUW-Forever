@@ -72,6 +72,94 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("world.destruct", "Makes props destructible with physics debris"),
 ];
 
+/// The heading a permission is listed under in a mod's details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Game,
+    LooksAndSound,
+    MenusAndControls,
+    SavesAndSettings,
+    OtherMods,
+}
+
+impl Group {
+    const ALL: [(Self, &str); 5] = [
+        (Self::Game, "The game"),
+        (Self::LooksAndSound, "Looks and sound"),
+        (Self::MenusAndControls, "Menus and controls"),
+        (Self::SavesAndSettings, "Saves and settings"),
+        (Self::OtherMods, "Other mods and co-op"),
+    ];
+}
+
+/// Each permission's tier, heading, and whether it is strong (it changes the game or the
+/// saves). A mod with any gameplay permission is shown as Gameplay, else Visual; the index's
+/// own `tier` is not used [design].
+const PERMISSION_KINDS: &[(&str, Tier, Group, bool)] = {
+    use Group::{
+        Game, LooksAndSound as Looks, MenusAndControls as Menus, OtherMods as Others,
+        SavesAndSettings as Saves,
+    };
+    use Tier::{Gameplay, Visual};
+    &[
+        // Gameplay [documented: docs/design/code-mods.md §7].
+        ("game.read", Gameplay, Game, false),
+        ("game.write", Gameplay, Game, true),
+        ("events", Gameplay, Game, false),
+        ("script.functions", Gameplay, Game, false),
+        ("hooks", Gameplay, Game, true),
+        ("save", Gameplay, Saves, true),
+        // Visual: §7 gives the `visual.*` three the visual tier, and `config` every tier.
+        ("visual.bones", Visual, Looks, false),
+        ("visual.nif-data", Visual, Looks, false),
+        ("visual.world", Visual, Looks, false),
+        ("config", Visual, Saves, false),
+        // Gameplay [documented: docs/design/code-mods-0.3.md §1, every 0.3 function checks
+        // the gameplay tier].
+        ("net.sync", Gameplay, Others, false),
+        ("world.build", Gameplay, Game, true),
+        ("render.rtt", Gameplay, Looks, false),
+        ("render.material", Gameplay, Looks, false),
+        ("interop.export", Gameplay, Others, false),
+        ("interop.call", Gameplay, Others, false),
+        ("anim.rig", Gameplay, Looks, false),
+        ("ui.menus", Gameplay, Menus, false),
+        ("world.sim", Gameplay, Game, true),
+        // Gameplay [documented: fnv-codemod runtime/v031.rs `v031_stage_inner` refuses the
+        // visual store].
+        ("render.shader", Gameplay, Looks, false),
+        ("assets.preload", Gameplay, Looks, false),
+        ("audio.control", Gameplay, Looks, false),
+        // Not settled by the docs or the code, so counted as Gameplay [design]: §7 gives `ui` a
+        // tier of its own, the 0.2 contracts name none, and 0.4 has a motion tier.
+        ("ui", Gameplay, Menus, false),
+        ("weather.write", Gameplay, Looks, true),
+        ("vfx.draw", Gameplay, Looks, false),
+        ("audio.play", Gameplay, Looks, false),
+        ("physics.write", Gameplay, Game, true),
+        ("input.bind", Gameplay, Menus, false),
+        ("anim.play", Gameplay, Looks, false),
+        ("ui.overlay", Gameplay, Menus, false),
+        ("combat.write", Gameplay, Game, true),
+        ("content.define", Gameplay, Game, true),
+        ("ai.control", Gameplay, Game, true),
+        ("dialogue.write", Gameplay, Game, true),
+        ("vehicles.control", Gameplay, Game, true),
+        ("anim.pose", Gameplay, Looks, false),
+        ("anim.movement", Gameplay, Game, true),
+        ("physics.rig", Gameplay, Game, true),
+        ("debug.draw", Gameplay, Looks, false),
+        ("anim.assets", Gameplay, Looks, false),
+    ]
+};
+
+fn permission_kind(permission: &str) -> Option<(Tier, Group, bool)> {
+    PERMISSION_KINDS
+        .iter()
+        .find(|(token, ..)| *token == permission)
+        .map(|&(_, tier, group, strong)| (tier, group, strong))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceTrust {
     OfficialVerified,
@@ -419,6 +507,21 @@ struct Release {
 }
 
 impl Release {
+    /// Visual or Gameplay, from the permissions alone. One this build doesn't know counts as
+    /// Gameplay.
+    fn tier_shown(&self) -> Tier {
+        let gameplay = self
+            .info
+            .permissions
+            .union(&self.info.script_permissions)
+            .any(|p| permission_kind(p).is_none_or(|(tier, ..)| tier == Tier::Gameplay));
+        if gameplay {
+            Tier::Gameplay
+        } else {
+            Tier::Visual
+        }
+    }
+
     fn compatible(&self) -> bool {
         self.unsupported().is_none()
     }

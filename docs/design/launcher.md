@@ -188,18 +188,38 @@ Graphics, the launcher on High performance [design].
   `view/store.rs`; #8187) [design]: a store page with two tabs. **Browse** is a grid of cards,
   3 across, or 2 while the page is narrower than 800 points (the 900×560 window): a picture area (the mod's initial until
   catalogs carry pictures), name, authors, two lines of description, the source badge (a
-  third party's names `owner/repo`) and one status (Update available, Installed x.y.z, Needs a
-  newer NVForever, or none). An entry this build can't read is greyed and does not open.
+  third party's names `owner/repo`) and one status (Hotfix available, Update available, Changed
+  without a new version, Installed x.y.z, Needs a newer NVForever, or none). An entry this build
+  can't read is greyed and does not open.
   **Installed** holds the installed mods, those no source lists included (not yet one copied in by hand that no source lists). A card (click, or Tab
   and Enter) puts the mod's details in the grid's place: the main button beside the name
   (Install, Update, or Rollback and pin), the source, description, permissions, requirements,
   changelog, older versions, pin and uninstall; **Back** returns to the same place in the grid.
-  Search and the source, tier, permission and status filters sit above the grid. An empty grid
-  says why (sources still being read, none readable, none listed, nothing matching).
+  An empty grid says why (sources still being read, none readable, none listed, nothing matching).
+  **Finding** [design]: search (names, descriptions, authors) and the source and status filters
+  and the order (name or source) are always above the grid; **More filters** opens a pop-up with
+  the tier and the permission, each permission with the number of listed mods that have it.
+  **Clear filters** shows while one is set. Official mods come first in every order. A third
+  party's mod whose ID an official mod also uses is left out unless that one is installed; the
+  page says how many were left out, and **Show third-party copies** (off at every start) lists them.
+  **Judging** [design]: a mod is shown as Gameplay when any of its permissions is a gameplay one,
+  else Visual (the table `PERMISSION_KINDS` in `src/codemods.rs`; the index's `tier` is not used;
+  a permission whose tier is not settled counts as Gameplay). The details list the mod's own
+  permissions under The game, Looks and sound, Menus and controls, Saves and settings, and Other
+  mods and co-op; those that change the game or the saves say so in words. An update that asks for
+  more than the installed package does lists the added ones first, as New in this version.
+  A **hotfix** is a newer version with the same first two numbers and a higher third (0.1.9 to
+  0.1.10, also 1.0.0 to 1.0.1-rc.1); every other newer version is an **update**, a pre-release to
+  its release included (1.0.0-rc.1 to 1.0.0), as the three numbers are the same.
+  The receipt records the installed package's SHA-256, in `.nvforever-source.sha256` beside
+  `.nvforever-source.json` (an older launcher refuses a receipt with a field it doesn't know).
+  When the source lists other files under the installed version, the mod is shown as **Changed
+  without a new version** and nothing is installed from that source until the number rises;
+  uninstalling stays possible. An install without a recorded hash compares nothing.
   **Testing with made-up mods**: a launcher built with `--features dev-source` reads a source's
   files from `$NVF_LAUNCHER_CODEMODS_DIR/<owner>/<repo>/<file>` instead of GitHub; no release
   or CI build has the feature. For screenshots `NVF_LAUNCHER_PAGE=codemods`,
-  `codemods:installed` or `codemods:details:<id>`.
+  `codemods:installed`, `codemods:filters` or `codemods:details:<id>`.
 - **Website / GitHub**: open nv-forever.com and the repository in the browser.
 - **Introduction** (#6624, `src/intro.rs`): a few short pages over the window on what
   NVForever adds and how each part is reached: the Vanilla and Enhanced looks, the settings

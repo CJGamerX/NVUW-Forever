@@ -6,6 +6,7 @@ use eframe::egui::{text::LayoutJob, Color32, FontId, Rect, Sense, Stroke, Stroke
 const CARD_HEIGHT: f32 = 206.0;
 const GAP: f32 = 8.0;
 const PICTURE_HEIGHT: f32 = 48.0;
+const CHANGED: &str = "Changed without a new version";
 const NO_MATCH: &str = "No code mods match these filters.";
 pub(super) const HAND_COPIED: &str =
     "The installed code mods were copied in by hand. They aren't listed here yet.";
@@ -23,15 +24,25 @@ pub(super) fn columns(width: f32) -> usize {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CardStatus {
     UpdateAvailable,
+    HotfixAvailable,
+    /// The source lists other files under the installed version.
+    Changed,
     Installed(String),
     NeedsNewer,
     Nothing,
 }
 
 pub(super) fn card_status(repo: &Repo, entry: &Entry, installed: Option<&Receipt>) -> CardStatus {
-    if updateable(repo, entry, installed) {
-        CardStatus::UpdateAvailable
-    } else if let Some(receipt) = installed.filter(|r| r.repo.matches(repo)) {
+    let owned = installed.filter(|r| r.repo.matches(repo));
+    if let Some(receipt) = owned.filter(|_| updateable(repo, entry, installed)) {
+        if version::is_hotfix(&receipt.version, &entry.current.info.version) {
+            CardStatus::HotfixAvailable
+        } else {
+            CardStatus::UpdateAvailable
+        }
+    } else if owned.is_some_and(|r| r.changed(&entry.current)) {
+        CardStatus::Changed
+    } else if let Some(receipt) = owned {
         CardStatus::Installed(receipt.version.clone())
     } else if !entry.current.compatible() {
         CardStatus::NeedsNewer
@@ -41,7 +52,7 @@ pub(super) fn card_status(repo: &Repo, entry: &Entry, installed: Option<&Receipt
 }
 
 /// What one card stands for.
-enum Item<'a> {
+pub(super) enum Item<'a> {
     Listed(&'a Repo, &'a Entry),
     /// An entry this build can't read: shown greyed, never opened.
     Unreadable(&'a Repo, &'a str),
@@ -51,7 +62,7 @@ enum Item<'a> {
 
 impl<'a> Item<'a> {
     /// The source and ID, which also name the card's widget.
-    fn key(&self) -> (&'a Repo, &'a str) {
+    pub(super) fn key(&self) -> (&'a Repo, &'a str) {
         match *self {
             Item::Listed(repo, entry) => (repo, &entry.id),
             Item::Unreadable(repo, id) => (repo, id),
@@ -86,14 +97,101 @@ impl Browser {
         };
         status
             && self.source_filter.as_ref().is_none_or(|r| r.matches(repo))
-            && self.tier_filter.is_none_or(|t| t == released.tier)
+            && self.tier_filter.is_none_or(|t| t == released.tier_shown())
             && self
                 .permission_filter
                 .is_none_or(|p| released.info.permissions.contains(p))
             && (search.is_empty()
                 || [&entry.id, &released.info.name, &released.info.description]
-                    .iter()
+                    .into_iter()
+                    .chain(&released.info.authors)
                     .any(|s| s.to_lowercase().contains(search)))
+    }
+
+    /// The IDs official sources use.
+    fn official_ids(&self) -> BTreeSet<&str> {
+        self.catalogs
+            .iter()
+            .filter(|(repo, _)| repo.verified())
+            .filter_map(|(_, catalog)| catalog.as_ref().ok())
+            .flat_map(|c| c.mods.iter().map(|e| &e.id).chain(&c.unreadable))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// A third party's mod under an official mod's ID, unless it is the installed one.
+    fn is_copy(&self, official: &BTreeSet<&str>, repo: &Repo, id: &str) -> bool {
+        !repo.verified()
+            && official.contains(id)
+            && !self.local.as_ref().is_some_and(|l| {
+                l.installed
+                    .get(id)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|r| r.repo.matches(repo))
+            })
+    }
+
+    pub(super) fn any_copies(&self) -> bool {
+        let official = self.official_ids();
+        self.catalogs.iter().any(|(repo, catalog)| {
+            catalog.as_ref().is_ok_and(|c| {
+                c.mods
+                    .iter()
+                    .map(|e| &e.id)
+                    .chain(&c.unreadable)
+                    .any(|id| self.is_copy(&official, repo, id))
+            })
+        })
+    }
+
+    /// How many of the listed mods have each permission, in `PERMISSIONS`' order.
+    pub(super) fn permission_counts(&self) -> Vec<usize> {
+        let official = self.official_ids();
+        let listed: Vec<_> = self
+            .catalogs
+            .iter()
+            .filter_map(|(repo, c)| Some((repo, c.as_ref().ok()?)))
+            .flat_map(|(repo, c)| c.mods.iter().map(move |e| (repo, e)))
+            .filter(|(repo, e)| self.show_copies || !self.is_copy(&official, repo, &e.id))
+            .collect();
+        PERMISSIONS
+            .iter()
+            .map(|(permission, _)| {
+                listed
+                    .iter()
+                    .filter(|(_, e)| e.current.info.permissions.contains(*permission))
+                    .count()
+            })
+            .collect()
+    }
+
+    /// The cards to show, in order, and how many third-party copies are left out of them.
+    pub(super) fn shown(&self) -> (Vec<Item<'_>>, usize) {
+        let mut items = self.items();
+        let mut hidden = 0;
+        if !self.show_copies {
+            let official = self.official_ids();
+            items.retain(|item| {
+                let (repo, id) = item.key();
+                let copy = !matches!(item, Item::Orphan(..)) && self.is_copy(&official, repo, id);
+                hidden += usize::from(copy);
+                !copy
+            });
+        }
+        items.sort_by_cached_key(|item| {
+            let (repo, id) = item.key();
+            let name = match item {
+                Item::Listed(_, entry) => entry.current.info.name.to_lowercase(),
+                _ => id.to_owned(),
+            };
+            let source = repo.0.to_lowercase();
+            let (first, then) = match self.sort {
+                SortBy::Name => (name, source),
+                SortBy::Source => (source, name),
+            };
+            (!repo.verified(), first, then, id.to_owned())
+        });
+        (items, hidden)
     }
 
     fn items(&self) -> Vec<Item<'_>> {
@@ -173,6 +271,10 @@ impl Browser {
                         CardStatus::UpdateAvailable => {
                             Some(("Update available".into(), theme::p().good))
                         }
+                        CardStatus::HotfixAvailable => {
+                            Some(("Hotfix available".into(), theme::p().good))
+                        }
+                        CardStatus::Changed => Some((CHANGED.into(), theme::p().bad)),
                         CardStatus::Installed(version) => {
                             Some((format!("Installed {version}"), weak))
                         }
@@ -220,12 +322,7 @@ impl Browser {
             let Some(local) = self.local.as_ref().filter(|l| !l.installed.is_empty()) else {
                 return "No code mods are installed.";
             };
-            let filtered = !self.search.trim().is_empty()
-                || self.state_filter != StatusFilter::All
-                || self.source_filter.is_some()
-                || self.tier_filter.is_some()
-                || self.permission_filter.is_some();
-            return if !filtered && local.installed.values().all(Option::is_none) {
+            return if !self.filtered() && local.installed.values().all(Option::is_none) {
                 HAND_COPIED
             } else {
                 NO_MATCH
@@ -252,7 +349,7 @@ impl Browser {
     /// The cards, only the rows in view drawn. The scroll position is kept per tab.
     pub(super) fn grid(&mut self, ui: &mut egui::Ui) {
         let mut back_to = self.back_to.take();
-        let items = self.items();
+        let (items, _) = self.shown();
         if items.is_empty() {
             ui.label(self.empty_message());
             return;
@@ -333,10 +430,13 @@ impl Browser {
             .inner
     }
 
-    /// `NVF_LAUNCHER_PAGE=codemods:<spec>`, for screenshots: `installed` or `details:<id>`.
+    /// `NVF_LAUNCHER_PAGE=codemods:<spec>`, for screenshots: `installed`, `filters` or
+    /// `details:<id>`.
     pub(crate) fn aid(&mut self, spec: &str) {
         if spec == "installed" {
             self.tab = Tab::Installed;
+        } else if spec == "filters" {
+            self.more_filters = true;
         } else if let Some(id) = spec.strip_prefix("details:") {
             self.open_id = Some(id.to_owned());
         }
@@ -395,17 +495,28 @@ impl Browser {
                 .find(|r| r.info.version == *v)
         });
         let reviewed = entry.map(|entry| old.unwrap_or(&entry.current));
+        // Nothing is installed from a source that changed the installed version's files.
+        let changed = entry
+            .zip(owned)
+            .is_some_and(|(entry, receipt)| receipt.changed(&entry.current));
         ui.horizontal_wrapped(|ui| {
             ui.heading(entry.map_or(id.as_str(), |e| &e.current.info.name));
             let (Some(entry), Some(reviewed)) = (entry, reviewed) else {
                 return;
             };
-            let label = if old.is_some() {
+            let label = if changed {
+                return;
+            } else if old.is_some() {
                 "Rollback and pin"
             } else if installed.is_none() {
                 "Install"
             } else if updateable(&repo, entry, owned) {
-                "Update"
+                match owned {
+                    Some(r) if version::is_hotfix(&r.version, &entry.current.info.version) => {
+                        "Hotfix"
+                    }
+                    _ => "Update",
+                }
             } else {
                 return;
             };
@@ -443,9 +554,20 @@ impl Browser {
                 "This ID is already installed from another source or outside the browser.",
             );
         }
+        if changed {
+            ui.colored_label(theme::p().bad, CHANGED);
+        }
         if let (Some(entry), Some(reviewed)) = (entry, reviewed) {
-            inspect_release(ui, reviewed, local);
-            if entry.previous_versions.iter().any(|old| history(&old)) {
+            // What an update asks for that the installed package doesn't.
+            let added = owned
+                .filter(|r| {
+                    version::compare(&reviewed.info.version, &r.version).is_some_and(|o| o.is_gt())
+                })
+                .and_then(|_| local.permissions.get(&id))
+                .map(|had| &reviewed.info.permissions - had)
+                .unwrap_or_default();
+            inspect_release(ui, reviewed, local, &added);
+            if !changed && entry.previous_versions.iter().any(|old| history(&old)) {
                 ui.strong("Older versions");
                 egui::ComboBox::from_id_salt("codemod-rollback")
                     .selected_text(
@@ -591,11 +713,22 @@ pub(super) fn badge(ui: &mut egui::Ui, repo: &Repo) {
     ui.label(RichText::new(label).color(color).small().strong());
 }
 
-fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local) {
+/// One permission in its plain words; a strong one says so.
+fn permission_line(ui: &mut egui::Ui, permission: &str, words: &str) {
+    let strong = permission_kind(permission).is_some_and(|(.., strong)| strong);
+    if strong {
+        ui.label(format!("{words} (changes your game or saves)"))
+    } else {
+        ui.label(words)
+    }
+    .on_hover_text(permission);
+}
+
+fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local, added: &BTreeSet<String>) {
     ui.label(format!(
         "{} · {} · API {}",
         release.info.version,
-        tier_name(release.tier),
+        tier_name(release.tier_shown()),
         release.info.api
     ));
     ui.label(format!(
@@ -612,9 +745,27 @@ fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local) {
     if release.info.permissions.is_empty() {
         ui.label("No additional permissions");
     }
-    for (permission, words) in PERMISSIONS {
-        if release.info.permissions.contains(*permission) {
-            ui.label(*words).on_hover_text(*permission);
+    let own = || {
+        PERMISSIONS
+            .iter()
+            .filter(|(permission, _)| release.info.permissions.contains(*permission))
+    };
+    if own().any(|(permission, _)| added.contains(*permission)) {
+        ui.label(RichText::new("New in this version").color(theme::p().gold));
+        for (permission, words) in own().filter(|(p, _)| added.contains(*p)) {
+            permission_line(ui, permission, words);
+        }
+    }
+    for (group, heading) in Group::ALL {
+        let mut lines = own()
+            .filter(|(p, _)| !added.contains(*p))
+            .filter(|(p, _)| permission_kind(p).is_some_and(|(_, g, _)| g == group))
+            .peekable();
+        if lines.peek().is_some() {
+            ui.label(RichText::new(heading).color(theme::p().weak));
+        }
+        for (permission, words) in lines {
+            permission_line(ui, permission, words);
         }
     }
     for permission in release.unknown_permissions() {
