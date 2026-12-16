@@ -2,20 +2,33 @@
 //! lobby-wide contract. Optional lanes are selected independently per link.
 use super::Reader;
 
-pub(super) const VOICE: u32 = 32;
 pub(super) const JOIN_DIAG: u32 = 372;
+pub(super) const VOICE: u32 = 32;
+pub(super) const ITEM_USE: u32 = 7758;
+const LIMIT: usize = 128;
+const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
+const _: () = assert!(LOCAL.len() <= LIMIT);
 
 /// Human-readable name for a known wire feature ID.
 pub fn feature_name(id: u32) -> Option<&'static str> {
     match id {
         VOICE => Some("Proximity Voice"),
         JOIN_DIAG => Some("Join Diagnostics"),
+        6009 => Some("Shared Scene Skip"),
+        6661 => Some("Code Mod Sync"),
+        7518 => Some("Party Force Greet"),
+        7747 => Some("Revive Prompt"),
+        ITEM_USE => Some("Item Use Animations"),
+        7761 => Some("Item Transfers"),
+        7763 => Some("Blocking Sync"),
+        7764 => Some("Projectile Flight Visuals"),
+        7766 => Some("Trap Sync"),
+        7767 => Some("Table Games"),
+        7779 => Some("Perk Triggers"),
+        8167 => Some("Party Host Busy"),
         _ => None,
     }
 }
-const LIMIT: usize = 128;
-const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
-const _: () = assert!(LOCAL.len() <= LIMIT);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Feature {
@@ -105,6 +118,16 @@ impl Offer {
         self.features.retain(|f| f.id != JOIN_DIAG);
     }
 
+    pub(crate) fn without_item_use(&mut self) {
+        self.features.retain(|f| f.id != ITEM_USE);
+    }
+
+    pub(crate) fn bump_revision(&mut self, id: u32) {
+        if let Some(f) = self.features.iter_mut().find(|f| f.id == id) {
+            f.revision = f.revision.saturating_add(1);
+        }
+    }
+
     pub(crate) fn require(&mut self, id: u32) {
         self.features.push(Feature { id, revision: 1, required: true });
         self.features.sort_by_key(|f| f.id);
@@ -118,6 +141,15 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codemod_sync_requires_both_peers() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        older.features.retain(|f| f.id != 6661);
+        assert_eq!(current.select(&older), Err(Mismatch::Required(6661)));
+        assert_eq!(older.select(&current), Err(Mismatch::Required(6661)));
+    }
 
     #[test]
     fn independent_rules_compose_in_either_order() {

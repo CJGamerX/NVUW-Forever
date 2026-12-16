@@ -65,6 +65,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::guard::{FormCheck, Guard, Kind, Rate, Reason, Rule, Stats, Verdict};
+use crate::item_use::{self, ItemUse, Receiver as ItemUseReceiver, Sender as ItemUseSender};
 use crate::rel::{Frame, Reliable, ITEM_MAX, PACKET_BUDGET};
 use crate::seam::{Admission, Admit, Transport};
 use crate::voice::{self, Receiver as VoiceReceiver, Sender as VoiceSender, VoiceFrame};
@@ -169,6 +170,8 @@ pub const EVENTS_MAX: usize = 4096;
 /// a second of five talkers at 50 frames a second, so a stalled game never fills
 /// [`EVENTS_MAX`] with voice].
 pub const VOICE_EVENTS_MAX: usize = 256;
+/// Optional item-use events waiting for the game at most; the oldest are dropped first [design].
+pub const ITEM_USE_EVENTS_MAX: usize = 64;
 
 /// Where a player is: an interior cell, or a worldspace (exterior), by FormID in the
 /// game's load order. Both games must run the same load order for the IDs to agree.
@@ -207,6 +210,10 @@ pub struct NpcState {
     pub weapon: u32,
     /// Attacks begun (wrapping), counted as [`PlayerState::attacks`] are.
     pub attacks: u8,
+    /// Whether it blocks ([`npc_block::BLOCKING`]) and, in the low bits, a count of the blows
+    /// its block took (wrapping at [`npc_block::COUNT`] + 1): a guest's copy plays one block hit
+    /// whenever the count goes up, however far.
+    pub blocks: u8,
     /// The furniture reference it is using or walking up to (a chair, a bed), 0 for
     /// none; [`npc_flag::SEATED`] once it is on it.
     pub furniture: u32,
@@ -253,8 +260,16 @@ pub mod npc_flag {
     pub const KNOCKED: u8 = 128;
 }
 
-/// NPC states in one packet (45 bytes each: under 1200 bytes in all).
-pub const NPCS_PER_PACKET: usize = 26;
+/// [`NpcState::blocks`] bits.
+pub mod npc_block {
+    /// It holds a block (a melee fighter's guard).
+    pub const BLOCKING: u8 = 0x80;
+    /// The blows its block took, wrapping.
+    pub const COUNT: u8 = 0x7F;
+}
+
+/// NPC states in one packet (46 bytes each: under 1200 bytes in all).
+pub const NPCS_PER_PACKET: usize = 25;
 /// How often the host sends its NPCs.
 pub const NPC_HZ: u32 = 10;
 /// How often the host sends the lines its NPCs are saying (and at once when they change).
@@ -344,6 +359,28 @@ fn revive_key(target: u8, by: u8, perks: u8) -> (u8, u32, u8) {
     (2, u32::from(target) | u32::from(by) << 8, perks)
 }
 
+fn answer_key(target: u8, by: u8, answer: u8) -> (u8, u32, u8) {
+    (3, u32::from(target) | u32::from(by) << 8, answer)
+}
+
+/// [`Msg::ReviveAnswer`]'s `answer`: what the downed player's game made of a revive
+/// [design, #7747: the reviver used its item and said "You revived" before this game had
+/// taken it, and a refused revive told the reviver nothing]. Kind 15 is the required co-op
+/// feature 7747 (`features/revive-answer.wire`): a reviver waits for the answer, so a game
+/// that would never send one does not join a lobby that has it.
+pub mod revive_answer {
+    /// Taken: the player is getting up.
+    pub const UP: u8 = 0;
+    /// Refused: the player is not down in that game.
+    pub const NOT_DOWN: u8 = 1;
+    /// Refused: the reviver is not at the body as that game sees it.
+    pub const REACH: u8 = 2;
+    /// Refused: that game could not check it (no state for the reviver or the body).
+    pub const NO_STATE: u8 = 3;
+    /// The highest answer this build knows; the guard drops a higher one.
+    pub const MAX: u8 = NO_STATE;
+}
+
 /// [`Msg::Revive`]'s `perks` bits: the reviver's co-op perks that act on the revived.
 pub mod revive_perk {
     /// Healing Hands: the revived is cured of all radiation.
@@ -364,9 +401,22 @@ pub struct HitView {
     pub dealt: f32,
     pub weapon: u32,
     pub location: i32,
+    /// Critical hit (wire bit 0, `0x01`, of the hit-kind byte).
     pub critical: bool,
+    /// A melee power attack (a block does not stop it: it breaks through, as against the
+    /// host's own NPCs' blocks). Sent in wire bit 1 (`0x02`) of the hit-kind byte alongside
+    /// `critical` in bit 0 (`0x01`); unassigned bits `0xFC` are rejected on decode.
+    pub power: bool,
     pub limb: Option<LimbView>,
 }
+
+/// Wire bits of the [`HitView`] hit-kind byte: bit 0 = `critical`, bit 1 = `power`;
+/// bits 2..=7 (`!HIT_BITS_KNOWN`) are unassigned and rejected on decode. Decoders must mask
+/// bit 0 (`& HIT_BIT_CRITICAL`) rather than testing `!= 0` so a power-only (`0x02`) hit is
+/// never misread as critical.
+const HIT_BIT_CRITICAL: u8 = 1 << 0;
+const HIT_BIT_POWER: u8 = 1 << 1;
+const HIT_BITS_KNOWN: u8 = HIT_BIT_CRITICAL | HIT_BIT_POWER;
 
 impl HitView {
     /// [`HitView::location`] of a shot on a placed object that is not an actor: its hit
@@ -505,6 +555,10 @@ pub struct PlayerState {
     pub attack_kind: u8,
     /// Reloads begun so far.
     pub reloads: u16,
+    /// Blows this player's block took, wrapping, counted as [`Self::attacks`] are: the others'
+    /// copy plays one block hit whenever the count goes up, however far. The host counts them (a
+    /// guest's own count is not used: the host gives its own in what it passes on).
+    pub blocks: u8,
     /// Worn armour and clothing (ARMO FormIDs), the first `worn_len`.
     pub worn: [u32; MAX_WORN],
     pub worn_len: u8,
@@ -596,12 +650,17 @@ pub mod more_flag {
     /// The player has the Meltdown perk: the host gives off the Meltdown explosion for this
     /// player's Energy Weapons kills (its stand-in actor holds no perks of its own).
     pub const MELTDOWN: u8 = 0x10;
+    /// The player holds a block (Block held with fists or a melee weapon out): the others
+    /// draw the block idle, and the host's NPCs' blows meet the guard [design]. Uses 0x40
+    /// rather than 0x20 so it stays distinct from the loading-screen bit (`0x20`), while
+    /// leaving `0x80` unassigned.
+    pub const BLOCKING: u8 = 0x40;
 }
 
 impl PlayerState {
     /// A state with nothing in hand and nothing worn.
     pub fn at(place: Place, feet: [f32; 3], yaw: f32) -> Self {
-        Self { place, feet, yaw, pitch: 0.0, flags: 0, weapon: 0, attacks: 0, attack_kind: 0, reloads: 0, worn: [0; MAX_WORN], worn_len: 0, pipboy: 0, furniture: 0, more: 0, emote: EmoteState::default(), light: LightLook::default() }
+        Self { place, feet, yaw, pitch: 0.0, flags: 0, weapon: 0, attacks: 0, attack_kind: 0, reloads: 0, blocks: 0, worn: [0; MAX_WORN], worn_len: 0, pipboy: 0, furniture: 0, more: 0, emote: EmoteState::default(), light: LightLook::default() }
     }
 
     pub fn has(&self, f: u8) -> bool {
@@ -674,6 +733,10 @@ pub enum Msg {
     /// Player `by` revived player `target` (who is down); `perks`: the reviver's co-op
     /// perks that act on the revived ([`revive_perk`]). The host takes the sender as `by`.
     Revive { target: u8, by: u8, perks: u8 },
+    /// Player `target`'s game answers player `by`'s revive of it ([`revive_answer`]): a
+    /// guest's to the host (the host takes the sender as `target`, and passes one for
+    /// another guest on, [`Session::relay_revive_answer`]), the host's to the reviver.
+    ReviveAnswer { target: u8, by: u8, answer: u8 },
     /// The host's moving actors, for one guest (the compact stream, [`ActorPose`]); all
     /// packets of one round share `seq`. `ms`: the host's clock when the round went (its
     /// session's milliseconds), so a guest can tell how late each round is.
@@ -683,6 +746,11 @@ pub enum Msg {
     Voice(VoiceFrame),
     /// Optional pre-join diagnostics ([`features::JOIN_DIAG`]).
     JoinDiag(DiagPacket),
+    /// Unreliable code-mod channel datagram (`crate::codemod_net`).
+    CodemodUnreliable { payload: Vec<u8> },
+    /// One animated item-use event ([`crate::item_use`]), optional kind-32 lane: a guest's
+    /// to the host, and from it to the other guests that negotiated the lane.
+    ItemUse(ItemUse),
 }
 
 impl Msg {
@@ -710,9 +778,12 @@ impl Msg {
             Msg::Wear { .. } => Kind::Wear,
             Msg::Door { .. } => Kind::Door,
             Msg::Revive { .. } => Kind::Revive,
+            Msg::ReviveAnswer { .. } => Kind::ReviveAnswer,
             Msg::Actors { .. } => Kind::Actors,
             Msg::Voice(_) => Kind::Voice,
             Msg::JoinDiag(_) => Kind::JoinDiag,
+            Msg::CodemodUnreliable { .. } => Kind::CodemodUnreliable,
+            Msg::ItemUse(_) => Kind::ItemUse,
         }
     }
 }
@@ -755,6 +826,10 @@ pub enum Event {
     /// a new stream from the host on a guest, id 0): what was sent on it before may be
     /// lost, so the layer above sends its whole state again.
     RelReset { id: u8 },
+    /// Guest `id`'s game started again (the host's: a Hello with a new token at the guest's
+    /// address, within the grace): its counters start over. A known token coming back
+    /// (the host was silent a while) is not this: nothing of its was lost.
+    Restarted { id: u8 },
     /// Some of the host's NPCs, as it draws them (guests only).
     Npcs(Vec<NpcState>),
     /// Player `id` hit something: on the host, guest `id`'s hit on its world (`by` 0);
@@ -786,6 +861,11 @@ pub enum Event {
     /// reaches the target until the game's own checks pass and it calls
     /// [`Session::relay_revive`]. Each comes once ([`COPY_WINDOW`]).
     ReviveAsked { by: u8, target: u8, perks: u8 },
+    /// Player `target`'s game answered player `by`'s revive ([`revive_answer`]). On a
+    /// guest, only the answers to this player's own revives; on the host, a guest's answer
+    /// to the host (`by` 0) or to another guest, which the game passes on
+    /// ([`Session::relay_revive_answer`]). Each comes once ([`COPY_WINDOW`]).
+    ReviveAnswered { target: u8, by: u8, answer: u8 },
     /// Some of the host's moving actors (guests only), with the host's clock when they
     /// went (milliseconds) and this game's when they came.
     Actors { ms: u32, here_ms: u32, poses: Vec<ActorPose> },
@@ -793,6 +873,12 @@ pub enum Event {
     /// ones dropped). On the host, a guest's reaches the other players only through
     /// [`Session::relay_voice`].
     Voice(VoiceFrame),
+    /// Unreliable code-mod channel datagram from player `id` (the host: 0).
+    CodemodUnreliable { id: u8, payload: Vec<u8> },
+    /// An animated item use from player `item.player`, taken once and in order on the
+    /// optional lane. On the host, a guest's reaches the other guests only through
+    /// [`Session::relay_item_use`].
+    ItemUse(ItemUse),
 }
 
 impl Event {
@@ -801,9 +887,9 @@ impl Event {
     fn about(&self) -> Option<u8> {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
-            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } => Some(*id),
+            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
             Event::Incompatible(_) | Event::JoinRejected(_) | Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
-            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::Actors { .. } | Event::Voice(_) => None,
+            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) => None,
         }
     }
 
@@ -844,11 +930,14 @@ struct Peer {
     hits: VecDeque<u16>,
     /// A guest's unlocks, doors and revives lately (host only).
     copies: Copies,
+    /// The blows this guest's block took, wrapping: put in the state passed on to the others
+    /// ([`PlayerState::blocks`]; host only).
+    block_hits: u8,
 }
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default() }
+        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
     }
 
     /// Keep `look`; whether it is new.
@@ -989,6 +1078,9 @@ pub struct Session {
     diag_pages: Vec<DiagPacket>,
     diag_assembler: Option<join_diag::ProfileAssembler>,
     diag_req_at: Option<Instant>,
+    /// The optional item-use lane: local event numbers and duplicate/order check on heard ones.
+    item_use_out: ItemUseSender,
+    item_use_in: ItemUseReceiver,
 }
 
 impl Session {
@@ -1053,6 +1145,8 @@ impl Session {
             diag_pages: join_diag::pack_profile(1, &crate::join_error::JoinProfile::default()),
             diag_assembler: None,
             diag_req_at: None,
+            item_use_out: ItemUseSender::default(),
+            item_use_in: ItemUseReceiver::default(),
         }
     }
 
@@ -1069,6 +1163,7 @@ impl Session {
         self.diag_assembler = None;
         self.diag_req_at = None;
         self.host_build = None;
+        self.item_use_in.clear();
         self.world.hit_copies.clear();
         *candidates = vec![to];
         *host = Some(to);
@@ -1243,6 +1338,39 @@ impl Session {
         }
     }
 
+    /// Send an unreliable code-mod datagram: host to guest `to` (None: every guest),
+    /// guest to host (`to` ignored). Drops cleanly if oversized or disconnected.
+    pub fn send_codemod_unreliable(&mut self, to: Option<u8>, payload: Vec<u8>) -> bool {
+        if payload.len() > crate::codemod_net::CODEMOD_UNREL_MAX {
+            return false;
+        }
+        if self.is_host() {
+            let addrs: Vec<SocketAddr> = self
+                .peers
+                .iter()
+                .filter(|p| to.is_none_or(|t| t == p.id))
+                .filter_map(|p| p.addr)
+                .collect();
+            let msg = Msg::CodemodUnreliable { payload };
+            for addr in addrs {
+                self.sock_send(&msg, addr);
+            }
+            true
+        } else {
+            let Role::Guest {
+                host: Some(host),
+                id: Some(_),
+                ..
+            } = &self.role
+            else {
+                return false;
+            };
+            let host = *host;
+            self.sock_send(&Msg::CodemodUnreliable { payload }, host);
+            true
+        }
+    }
+
     /// The host's NPCs as it draws them now; [`Session::tick`] sends them at [`NPC_HZ`]
     /// (host only).
     pub fn set_npcs(&mut self, npcs: Vec<NpcState>) {
@@ -1305,6 +1433,14 @@ impl Session {
         self.world.hit_seq = self.world.hit_seq.wrapping_add(1);
         let msg = Msg::Hit { id: self.world.hit_seq, by, hit };
         self.send_hit_copies(msg, addr);
+    }
+
+    /// A blow met guest `id`'s block in the host's world: the state passed on to the other
+    /// players counts it ([`PlayerState::blocks`], host only).
+    pub fn count_block_hit(&mut self, id: u8) {
+        if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
+            p.block_hits = p.block_hits.wrapping_add(1);
+        }
     }
 
     /// The host's game clock now; [`Session::tick`] sends it every [`CLOCK_EVERY`].
@@ -1380,6 +1516,40 @@ impl Session {
         }
     }
 
+    /// This player's game answers player `by`'s revive of it ([`revive_answer`]): to that
+    /// guest from the host, or to the host from a guest (the host's game passes it on to
+    /// another guest, [`Session::relay_revive_answer`]), [`COPIES`] times.
+    pub fn send_revive_answer(&mut self, by: u8, answer: u8) {
+        let Some(target) = self.id() else { return };
+        if by == target {
+            return;
+        }
+        let to = match &self.role {
+            Role::Host => self.peers.iter().find(|p| p.id == by).and_then(|p| p.addr),
+            Role::Guest { host, .. } => *host,
+        };
+        if let Some(addr) = to {
+            let msg = Msg::ReviveAnswer { target, by, answer };
+            for _ in 0..COPIES {
+                self.sock_send(&msg, addr);
+            }
+        }
+    }
+
+    /// Player `target`'s answer to guest `by`'s revive (host only): another guest's
+    /// answer ([`Event::ReviveAnswered`]), or the host's own refusal of a revive it did
+    /// not pass on ([`Event::ReviveAsked`]). To guest `by` only ([`COPIES`] times).
+    pub fn relay_revive_answer(&mut self, target: u8, by: u8, answer: u8) {
+        if !self.is_host() || by == 0 || target == by {
+            return;
+        }
+        let Some(addr) = self.peers.iter().find(|p| p.id == by).and_then(|p| p.addr) else { return };
+        let msg = Msg::ReviveAnswer { target, by, answer };
+        for _ in 0..COPIES {
+            self.sock_send(&msg, addr);
+        }
+    }
+
     /// This player's own voice frame (`data`, at most [`voice::VOICE_FRAME_MAX`]): to the
     /// host, or from the host to every guest. Sent once, never resent. False when it is
     /// over the size or this player has no id yet.
@@ -1403,6 +1573,29 @@ impl Session {
         for addr in self.peers.iter().filter(|o| o.id != except).filter_map(|o| o.addr) {
             self.sock_send(&msg, addr);
         }
+    }
+
+    /// This player's own animated item use (`kind` in [`item_use::use_kind`]): to the host,
+    /// or from the host to every guest that negotiated the lane ([`COPIES`] times). False
+    /// when `kind` has no animation, this player has no id yet, or a guest is awaiting
+    /// negotiation.
+    pub fn send_item_use(&mut self, kind: u8) -> bool {
+        let Some(id) = self.id() else { return false };
+        if !self.is_host() && self.host_agreement.is_none() {
+            return false;
+        }
+        let Some(item) = self.item_use_out.next(id, kind) else { return false };
+        self.to_all_copies(&Msg::ItemUse(item));
+        true
+    }
+
+    /// Guest `except`'s [`Event::ItemUse`], once taken: to every other guest that negotiated
+    /// the lane ([`COPIES`] times; host only).
+    pub fn relay_item_use(&self, except: u8, item: ItemUse) {
+        if !self.is_host() || except == 0 || item.player != except || !item_use::use_kind::valid(item.kind) {
+            return;
+        }
+        self.relay_from(except, &Msg::ItemUse(item));
     }
 
     /// Guest `except`'s door [`Event::Door`], once the game's own checks passed: to every
@@ -1502,6 +1695,7 @@ impl Session {
             if id.is_some() && !*host_lost && silent >= LOST_AFTER {
                 *host_lost = true;
                 self.host_agreement = None;
+                self.item_use_in.clear();
                 self.world.hit_copies.clear();
                 self.events.push(Event::HostLost);
             }
@@ -1692,6 +1886,9 @@ impl Session {
         {
             return;
         }
+        if matches!(msg, Msg::ItemUse(_)) && !self.supports(to, features::ITEM_USE) {
+            return;
+        }
         let bytes = encode(msg);
         let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
         tally(&mut self.sent.borrow_mut(), to, bytes.len() as u64 + UDP_OVERHEAD, known);
@@ -1737,9 +1934,10 @@ impl Session {
 
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
-        // A player that left starts its voice frames from the start when it comes back.
+        // A player that left starts its voice and item-use runs from the start when it comes back.
         if let Event::Left(id) = &e {
             self.voice_in.forget(*id);
+            self.item_use_in.forget(*id);
         }
         if let Event::State { id, .. } | Event::Look { id, .. } = &e {
             let (id, state) = (*id, matches!(e, Event::State { .. }));
@@ -1765,6 +1963,16 @@ impl Session {
             let held = self.events.iter().filter(|o| matches!(o, Event::Voice(_))).count();
             if held >= VOICE_EVENTS_MAX {
                 if let Some(i) = self.events.iter().position(|o| matches!(o, Event::Voice(_))) {
+                    self.events.remove(i);
+                    self.events_dropped += 1;
+                }
+            }
+        }
+        // Optional item-use events never crowd out core events either.
+        if matches!(e, Event::ItemUse(_)) {
+            let held = self.events.iter().filter(|o| matches!(o, Event::ItemUse(_))).count();
+            if held >= ITEM_USE_EVENTS_MAX {
+                if let Some(i) = self.events.iter().position(|o| matches!(o, Event::ItemUse(_))) {
                     self.events.remove(i);
                     self.events_dropped += 1;
                 }
@@ -1834,6 +2042,7 @@ impl Session {
                 let slot = self.peers.iter().position(|p| p.token == token).or_else(|| peer.and_then(|id| self.peers.iter().position(|p| p.id == id)));
                 if let Some(p) = slot.map(|i| &mut self.peers[i]) {
                     p.agreed = Some(agreed.clone());
+                    let restarted = p.token != token;
                     p.token = token;
                     p.addr = Some(from);
                     p.last_heard = now;
@@ -1851,9 +2060,13 @@ impl Session {
                     let back = std::mem::take(&mut p.lost);
                     self.last_names = None;
                     self.guard.forget(id);
-                    // A game started again numbers its voice frames from 0 (voice::Sender), so the order check forgets the old run.
+                    // A game started again numbers its voice and item-use runs from 0, so the order checks forget the old run.
                     self.voice_in.forget(id);
+                    self.item_use_in.forget(id);
                     self.push_event(Event::RelReset { id });
+                    if restarted {
+                        self.push_event(Event::Restarted { id });
+                    }
                     if back {
                         self.push_event(Event::Back(id));
                     }
@@ -1910,6 +2123,7 @@ impl Session {
                 };
                 p.last_heard = now;
                 let id = p.id;
+                let block_hits = p.block_hits;
                 let back = std::mem::take(&mut p.lost);
                 let stale = p.last_seq.is_some_and(|s| !fresh(seq, s));
                 if !stale {
@@ -1921,6 +2135,8 @@ impl Session {
                 if stale {
                     return;
                 }
+                // The blows its block took are the host's count, not the guest's.
+                let state = PlayerState { blocks: block_hits, ..state };
                 let relay = Msg::State { id, seq, state };
                 for addr in self.peers.iter().filter(|o| o.id != id).filter_map(|o| o.addr) {
                     self.sock_send(&relay, addr);
@@ -1970,8 +2186,16 @@ impl Session {
                 let id = p.id;
                 for item in p.rel.receive_at(frame, now) {
                     // Each item passes the host's rules for its kind before the game has it.
-                    if self.guard.admit_item(id, &item, now) == Verdict::Accept {
-                        self.push_event(Event::Reliable { id, item });
+                    match self.guard.admit_item(id, &item, now) {
+                        Verdict::Accept => self.push_event(Event::Reliable { id, item }),
+                        // A thrown mine dropped here (no state yet, too far, too fast) is the
+                        // guest's mine lost: the game side is told which, to give it back.
+                        Verdict::Drop(reason) if reason != Reason::Bounds => {
+                            if let Some(crate::repl::Trap::Lay { proj, .. }) = crate::repl::unpack_trap(&item) {
+                                self.push_event(Event::Reliable { id, item: crate::repl::pack_trap(&crate::repl::Trap::Returned { item: proj }) });
+                            }
+                        }
+                        Verdict::Drop(_) => {}
                     }
                 }
             }
@@ -2022,6 +2246,22 @@ impl Session {
                     self.push_event(Event::ReviveAsked { by, target, perks });
                 }
             }
+            Msg::CodemodUnreliable { payload } => {
+                let Some(id) = peer else { return };
+                self.push_event(Event::CodemodUnreliable { id, payload });
+            }
+            Msg::ReviveAnswer { by, answer, .. } => {
+                // The answering player is the sender, whatever `target` says
+                // (`crate::world` drops one that names another).
+                let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else { return };
+                if !p.copies.first(answer_key(p.id, by, answer), now) {
+                    return;
+                }
+                let target = p.id;
+                if by != target && (by == 0 || self.peers.iter().any(|p| p.id == by)) {
+                    self.push_event(Event::ReviveAnswered { target, by, answer });
+                }
+            }
             // Dropped by the guard: only the host sends these.
             Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => {}
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => {}
@@ -2030,6 +2270,13 @@ impl Session {
             Msg::Voice(f) => {
                 if peer.is_some() && self.voice_in.take(f.player, f.seq, now) {
                     self.push_event(Event::Voice(f));
+                }
+            }
+            // Checked by the guard (valid kind, the sender's own id, rate); duplicates and
+            // older copies end here, the rest wait for [`Session::relay_item_use`].
+            Msg::ItemUse(u) => {
+                if peer.is_some() && self.item_use_in.take(u.player, u.seq, now) {
+                    self.push_event(Event::ItemUse(u));
                 }
             }
         }
@@ -2127,6 +2374,7 @@ impl Session {
                 self.pending_welcome = None;
                 self.diag_assembler = None;
                 self.host_agreement = None;
+                self.item_use_in.clear();
                 self.world.hit_copies.clear();
                 for p in std::mem::take(&mut self.peers) {
                     self.push_event(Event::Left(p.id));
@@ -2195,6 +2443,7 @@ impl Session {
                 self.host_agreement = None;
                 self.pending_welcome = None;
                 self.diag_assembler = None;
+                self.item_use_in.clear();
                 self.world.hit_copies.clear();
                 *asked = true;
                 *last_hello = None;
@@ -2322,6 +2571,9 @@ impl Session {
                 let here_ms = self.started.elapsed().as_millis() as u32;
                 self.push_event(Event::Actors { ms, here_ms, poses });
             }
+            Msg::CodemodUnreliable { payload } => {
+                self.push_event(Event::CodemodUnreliable { id: 0, payload });
+            }
             Msg::Lines { seq, lines } => {
                 if self.world.heard_lines.is_some_and(|l| !fresh(seq, l)) {
                     return;
@@ -2348,10 +2600,21 @@ impl Session {
                     self.push_event(Event::Revived { by, perks });
                 }
             }
+            Msg::ReviveAnswer { target, by, answer } => {
+                if Some(by) == me && self.world.heard_copies.first(answer_key(target, by, answer), now) {
+                    self.push_event(Event::ReviveAnswered { target, by, answer });
+                }
+            }
             // From the host: the speaker is another player (never this one).
             Msg::Voice(f) => {
                 if Some(f.player) != me && self.voice_in.take(f.player, f.seq, now) {
                     self.push_event(Event::Voice(f));
+                }
+            }
+            // From the host: the item user is another player (never this one).
+            Msg::ItemUse(u) => {
+                if Some(u.player) != me && self.item_use_in.take(u.player, u.seq, now) {
+                    self.push_event(Event::ItemUse(u));
                 }
             }
             // A guest's messages, for the host only.
@@ -2653,6 +2916,11 @@ impl Link {
         self.with(|s| s.send_reliable(to, item))
     }
 
+    /// [`Session::send_codemod_unreliable`].
+    pub fn send_codemod_unreliable(&self, to: Option<u8>, payload: Vec<u8>) -> bool {
+        self.with(|s| s.send_codemod_unreliable(to, payload))
+    }
+
     pub fn traffic(&self) -> Vec<Traffic> {
         self.with(|s| s.traffic())
     }
@@ -2684,6 +2952,11 @@ impl Link {
     /// [`Session::send_hit_to`].
     pub fn send_hit_to(&self, id: u8, by: u32, hit: HitView) {
         self.with(|s| s.send_hit_to(id, by, hit));
+    }
+
+    /// [`Session::count_block_hit`].
+    pub fn count_block_hit(&self, id: u8) {
+        self.with(|s| s.count_block_hit(id));
     }
 
     /// [`Session::set_clock`].
@@ -2736,6 +3009,16 @@ impl Link {
         self.with(|s| s.relay_voice(except, frame));
     }
 
+    /// [`Session::send_item_use`].
+    pub fn send_item_use(&self, kind: u8) -> bool {
+        self.with(|s| s.send_item_use(kind))
+    }
+
+    /// [`Session::relay_item_use`].
+    pub fn relay_item_use(&self, except: u8, item: ItemUse) {
+        self.with(|s| s.relay_item_use(except, item));
+    }
+
     /// [`Session::relay_door`].
     pub fn relay_door(&self, except: u8, reference: u32, open: bool) {
         self.with(|s| s.relay_door(except, reference, open));
@@ -2749,6 +3032,16 @@ impl Link {
     /// [`Session::relay_revive`].
     pub fn relay_revive(&self, target: u8, by: u8, perks: u8) {
         self.with(|s| s.relay_revive(target, by, perks));
+    }
+
+    /// [`Session::send_revive_answer`].
+    pub fn send_revive_answer(&self, by: u8, answer: u8) {
+        self.with(|s| s.send_revive_answer(by, answer));
+    }
+
+    /// [`Session::relay_revive_answer`].
+    pub fn relay_revive_answer(&self, target: u8, by: u8, answer: u8) {
+        self.with(|s| s.relay_revive_answer(target, by, answer));
     }
 
     /// [`Session::note_bad`].
@@ -2885,6 +3178,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             b.extend_from_slice(&state.attacks.to_le_bytes());
             b.push(state.attack_kind);
             b.extend_from_slice(&state.reloads.to_le_bytes());
+            b.push(state.blocks);
             let worn = state.worn();
             b.push(worn.len() as u8);
             for w in worn {
@@ -2929,6 +3223,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 b.push(n.flags);
                 b.extend_from_slice(&n.weapon.to_le_bytes());
                 b.push(n.attacks);
+                b.push(n.blocks);
                 b.extend_from_slice(&n.furniture.to_le_bytes());
                 b.extend_from_slice(&n.base.to_le_bytes());
                 b.extend_from_slice(&((n.level & 0x7FFF) | if n.hostile { 0x8000 } else { 0 }).to_le_bytes());
@@ -2944,7 +3239,15 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             b.extend_from_slice(&hit.dealt.to_le_bytes());
             b.extend_from_slice(&hit.weapon.to_le_bytes());
             b.extend_from_slice(&hit.location.to_le_bytes());
-            b.push(u8::from(hit.critical));
+            // Hit-kind byte: bit 0 = critical (0x01), bit 1 = power (0x02); bits 2..=7 unassigned.
+            let mut hit_bits = 0u8;
+            if hit.critical {
+                hit_bits |= HIT_BIT_CRITICAL;
+            }
+            if hit.power {
+                hit_bits |= HIT_BIT_POWER;
+            }
+            b.push(hit_bits);
             match hit.limb {
                 Some(l) => {
                     b.push(1);
@@ -2968,6 +3271,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             }
         }
         Msg::Revive { target, by, perks } => b.extend_from_slice(&[14, *target, *by, *perks]),
+        Msg::ReviveAnswer { target, by, answer } => b.extend_from_slice(&[15, *target, *by, *answer]),
         Msg::Lines { seq, lines } => {
             b.push(17);
             b.extend_from_slice(&seq.to_le_bytes());
@@ -3051,6 +3355,14 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 b.extend_from_slice(&body);
             }
         }
+        Msg::ItemUse(u) => {
+            if let Some(body) = item_use::encode(u) {
+                b.push(32);
+                b.extend_from_slice(&features::ITEM_USE.to_le_bytes());
+                b.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                b.extend_from_slice(&body);
+            }
+        }
         Msg::Actors { seq, ms, poses } => {
             b.push(31);
             b.extend_from_slice(&seq.to_le_bytes());
@@ -3060,6 +3372,12 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             for p in poses {
                 p.write(&mut b);
             }
+        }
+        Msg::CodemodUnreliable { payload } => {
+            b.push(45);
+            let payload = &payload[..payload.len().min(crate::codemod_net::CODEMOD_UNREL_MAX)];
+            b.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            b.extend_from_slice(payload);
         }
     }
     b
@@ -3111,6 +3429,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             state.attacks = r.u16()?;
             state.attack_kind = r.u8()?;
             state.reloads = r.u16()?;
+            state.blocks = r.u8()?;
             let n = r.u8()? as usize;
             if n > MAX_WORN {
                 return None;
@@ -3187,24 +3506,30 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                 let reference = r.u32()?;
                 let feet = [r.finite()?, r.finite()?, r.finite()?];
                 let (heading, pitch) = (r.finite()?, r.finite()?);
-                let (flags, weapon, attacks, furniture, base, level, look, space) = (r.u8()?, r.u32()?, r.u8()?, r.u32()?, r.u32()?, r.u16()?, r.u8()?, r.u32()?);
-                npcs.push(NpcState { reference, feet, heading, pitch, flags, weapon, attacks, furniture, base, level: level & 0x7FFF, all_levels: look & 128 != 0, rolls: look & 127, hostile: level & 0x8000 != 0, space });
+                let (flags, weapon, attacks, blocks, furniture, base, level, look, space) = (r.u8()?, r.u32()?, r.u8()?, r.u8()?, r.u32()?, r.u32()?, r.u16()?, r.u8()?, r.u32()?);
+                npcs.push(NpcState { reference, feet, heading, pitch, flags, weapon, attacks, blocks, furniture, base, level: level & 0x7FFF, all_levels: look & 128 != 0, rolls: look & 127, hostile: level & 0x8000 != 0, space });
             }
             Msg::Npcs { seq, npcs }
         }
         10 => {
             let (id, by) = (r.u16()?, r.u32()?);
-            let (target, dealt, weapon, location, critical) = (r.u32()?, r.finite()?, r.u32()?, r.i32()?, r.u8()? != 0);
+            // Hit-kind byte: bit 0 = critical (0x01), bit 1 = power (0x02); reject unknown bits (0xFC).
+            let (target, dealt, weapon, location, hit_bits) = (r.u32()?, r.finite()?, r.u32()?, r.i32()?, r.u8()?);
+            if hit_bits & !HIT_BITS_KNOWN != 0 {
+                return None;
+            }
+            let (critical, power) = (hit_bits & HIT_BIT_CRITICAL != 0, hit_bits & HIT_BIT_POWER != 0);
             let limb = match r.u8()? {
                 0 => None,
                 1 => Some(LimbView { condition: r.u16()?, health_percent: r.finite64()?, damage: r.finite64()?, points: r.u8()? != 0 }),
                 _ => return None,
             };
-            Msg::Hit { id, by, hit: HitView { target, dealt, weapon, location, critical, limb } }
+            Msg::Hit { id, by, hit: HitView { target, dealt, weapon, location, critical, power, limb } }
         }
         12 => Msg::Unlock { reference: r.u32()?, terminal: r.u8()? != 0 },
         13 => Msg::Clock(ClockView { year: r.finite()?, month: r.finite()?, day: r.finite()?, hour: r.finite()?, days_passed: r.finite()? }),
         14 => Msg::Revive { target: r.u8()?, by: r.u8()?, perks: r.u8()? },
+        15 => Msg::ReviveAnswer { target: r.u8()?, by: r.u8()?, answer: r.u8()? },
         17 => {
             let seq = r.u32()?;
             let n = r.u8()? as usize;
@@ -3292,10 +3617,20 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             let msg = match id {
                 features::VOICE => Msg::Voice(voice::decode(body)?),
                 features::JOIN_DIAG => Msg::JoinDiag(join_diag::decode(body)?),
+                features::ITEM_USE => Msg::ItemUse(item_use::decode(body)?),
                 _ => return None,
             };
             r.0 = &[];
             msg
+        }
+        45 => {
+            let n = usize::from(r.u16()?);
+            if n > crate::codemod_net::CODEMOD_UNREL_MAX {
+                return None;
+            }
+            Msg::CodemodUnreliable {
+                payload: r.take(n)?.to_vec(),
+            }
         }
         _ => return None,
     };
@@ -3445,17 +3780,20 @@ mod tests {
                     attacks: 65535,
                     attack_kind: attack::POWER_LEFT,
                     reloads: 3,
+                    blocks: 250,
                     worn: [1, 2, 3, 0, 0, 0, 0, 0, 0, 0],
                     worn_len: 3,
                     pipboy: 2,
                     furniture: 0x0011_C601,
-                    more: more_flag::SWIMMING,
+                    more: more_flag::SWIMMING | more_flag::BLOCKING,
                     emote: EmoteState { id: 5, variant: 1, phase: emote::STAY, step: 2, t: 3.25 },
                     ..state(4.0)
                 },
             },
             Msg::State { id: 0, seq: 3, state: PlayerState { flags: flag::LIGHT, light: GREEN_POINT, ..state(5.0) } },
             Msg::State { id: 1, seq: 4, state: PlayerState { flags: flag::LIGHT | flag::SNEAKING, light: YELLOW_SPOT, ..state(6.0) } },
+            Msg::ItemUse(ItemUse { player: 2, seq: 7, kind: item_use::use_kind::DRINK }),
+            Msg::ItemUse(ItemUse { player: 0, seq: u16::MAX, kind: item_use::use_kind::INJECT }),
             Msg::Bye { id: 3 },
         ] {
             assert_eq!(decode(&encode(&msg)), Some(msg));
@@ -3463,11 +3801,66 @@ mod tests {
     }
 
     fn npc(reference: u32) -> NpcState {
-        NpcState { reference, feet: [1.5, -2.0, 300.25], heading: 1.0, pitch: -0.25, flags: npc_flag::MOVING | npc_flag::DRAWN, weapon: 0x0E37, attacks: 200, furniture: 0, base: 0x00AB_C104, level: 20, all_levels: true, rolls: 3, hostile: true, space: 0xDA726 }
+        NpcState { reference, feet: [1.5, -2.0, 300.25], heading: 1.0, pitch: -0.25, flags: npc_flag::MOVING | npc_flag::DRAWN, weapon: 0x0E37, attacks: 200, blocks: npc_block::BLOCKING | 5, furniture: 0, base: 0x00AB_C104, level: 20, all_levels: true, rolls: 3, hostile: true, space: 0xDA726 }
+    }
+
+    #[test]
+    fn every_more_flag_is_a_bit_of_its_own() {
+        // Two states on one bit are read as each other (a held block as a loading screen).
+        let bits = [more_flag::SWIMMING, more_flag::COMBAT, more_flag::NO_TRAVEL, more_flag::IN_MENU, more_flag::MELTDOWN, more_flag::BLOCKING];
+        let mut seen = 0u8;
+        for b in bits {
+            assert_eq!(b.count_ones(), 1, "{b:#04x} is one bit");
+            assert_eq!(seen & b, 0, "{b:#04x} is taken twice");
+            seen |= b;
+        }
+        assert_eq!(more_flag::BLOCKING, 0x40, "BLOCKING stays on 0x40, leaving 0x20 for LOADING");
+        assert_eq!(seen & 0x80, 0, "0x80 remains unassigned");
+    }
+
+    #[test]
+    fn a_block_is_told_and_counted_on_the_wire() {
+        // Blocking rides its own bit, not the aiming one, and the count goes with the state.
+        let s = PlayerState { flags: flag::DRAWN, more: more_flag::BLOCKING, blocks: 9, ..state(1.0) };
+        let Some(Msg::State { state: got, .. }) = decode(&encode(&Msg::State { id: 1, seq: 1, state: s })) else { panic!() };
+        assert_eq!((got.more & more_flag::BLOCKING, got.blocks, got.has(flag::AIMING)), (more_flag::BLOCKING, 9, false));
+        let n = NpcState { blocks: npc_block::BLOCKING | 3, ..npc(5) };
+        let Some(Msg::Npcs { npcs, .. }) = decode(&encode(&Msg::Npcs { seq: 1, npcs: vec![n] })) else { panic!() };
+        assert_eq!(npcs[0].blocks, npc_block::BLOCKING | 3);
+        // A full packet of NPCs still fits one datagram with the longer states.
+        assert!(encode(&Msg::Npcs { seq: 1, npcs: (0..NPCS_PER_PACKET as u32).map(npc).collect() }).len() <= 1200);
+    }
+
+    #[test]
+    fn a_power_attack_goes_with_a_hit() {
+        // Magic (5), kind (1), id (2), by (4), target (4), dealt (4), weapon (4) and location (4) = 28.
+        const HIT_BITS_AT: usize = 28;
+        // Round-trip neither, critical-only, power-only and both, checking both the exact wire bit
+        // and the decoded fields (power-only 0x02 must never decode as critical).
+        for (critical, power, expected_byte) in [
+            (false, false, 0x00),
+            (true, false, HIT_BIT_CRITICAL),
+            (false, true, HIT_BIT_POWER),
+            (true, true, HIT_BIT_CRITICAL | HIT_BIT_POWER),
+        ] {
+            let msg = Msg::Hit { id: 1, by: 0, hit: HitView { critical, power, ..hit(3) } };
+            let encoded = encode(&msg);
+            assert_eq!(encoded[HIT_BITS_AT], expected_byte, "wire byte for critical={critical} power={power}");
+            let Some(Msg::Hit { hit: got, .. }) = decode(&encoded) else { panic!("valid hit_bits {expected_byte:#04x} must decode") };
+            assert_eq!((got.critical, got.power), (critical, power));
+            assert_eq!(decode(&encoded), Some(msg));
+        }
+        // Reject every unassigned bit in the hit-kind byte (bits 2..=7) and combinations with them.
+        let base = encode(&Msg::Hit { id: 1, by: 0, hit: hit(3) });
+        for bad in [0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x05, 0x06, 0x07, 0xFF] {
+            let mut b = base.clone();
+            b[HIT_BITS_AT] = bad;
+            assert_eq!(decode(&b), None, "unassigned hit-kind bits {bad:#04x} must be rejected");
+        }
     }
 
     fn hit(target: u32) -> HitView {
-        HitView { target, dealt: 12.5, weapon: 0x0E37, location: 1, critical: true, limb: Some(LimbView { condition: 25, health_percent: 37.5, damage: 6.25, points: true }) }
+        HitView { target, dealt: 12.5, weapon: 0x0E37, location: 1, critical: true, power: false, limb: Some(LimbView { condition: 25, health_percent: 37.5, damage: 6.25, points: true }) }
     }
 
     fn line() -> LineView {
@@ -3479,7 +3872,7 @@ mod tests {
     }
 
     fn pose(reference: u32) -> ActorPose {
-        ActorPose { reference, feet: [100.0, -200.0, 50.0], heading: 1.0, pitch: 0.0, flags: npc_flag::MOVING, attacks: 3 }.quantised()
+        ActorPose { reference, feet: [100.0, -200.0, 50.0], heading: 1.0, pitch: 0.0, flags: npc_flag::MOVING, attacks: 3, blocks: npc_block::BLOCKING | 9 }.quantised()
     }
 
     #[test]
@@ -3488,7 +3881,7 @@ mod tests {
             Msg::Npcs { seq: 7, npcs: Vec::new() },
             Msg::Npcs { seq: u32::MAX, npcs: (0..NPCS_PER_PACKET as u32).map(npc).collect() },
             Msg::Hit { id: 65_000, by: 0, hit: hit(0x00AB_C104) },
-            Msg::Hit { id: 1, by: 0x00AB_C105, hit: HitView { target: 7, dealt: 0.0, weapon: 0, location: HitView::OBJECT, critical: false, limb: None } },
+            Msg::Hit { id: 1, by: 0x00AB_C105, hit: HitView { target: 7, dealt: 0.0, weapon: 0, location: HitView::OBJECT, critical: false, power: false, limb: None } },
             Msg::Unlock { reference: 0x0001_2345, terminal: true },
             Msg::Clock(ClockView { year: 2281.0, month: 9.0, day: 19.0, hour: 13.25, days_passed: 6.05 }),
             Msg::Scene(SceneView::default()),
@@ -3501,6 +3894,7 @@ mod tests {
             Msg::Wear { npcs: vec![(1, vec![2; WEAR_ITEMS]); WEAR_PAGE] },
             Msg::Door { reference: 0x0010_C0DE, open: true },
             Msg::Revive { target: 2, by: 0, perks: revive_perk::CURE_RADS },
+            Msg::ReviveAnswer { target: 0, by: 3, answer: revive_answer::REACH },
             Msg::Actors { seq: 4, ms: 123_456, poses: Vec::new() },
             Msg::Voice(VoiceFrame { player: 2, seq: 65_535, data: vec![9; 120] }),
             Msg::Voice(VoiceFrame { player: 0, seq: 0, data: Vec::new() }),
@@ -3528,6 +3922,16 @@ mod tests {
             assert!(decode(&encode(&Msg::Lines { seq: 1, lines: vec![LineView { remaining: bad, ..line() }] })).is_none());
             assert!(decode(&encode(&Msg::Scene(SceneView { mods: vec![(1, bad)], ..SceneView::default() }))).is_none());
         }
+    }
+
+    #[test]
+    fn codemod_wire_rejects_legacy_frames() {
+        let msg = Msg::CodemodUnreliable { payload: vec![1, 2, 3] };
+        let bytes = encode(&msg);
+        assert_eq!(decode(&bytes), Some(msg));
+        let mut old = bytes;
+        old[4] = 200;
+        assert!(decode(&old).is_none());
     }
 
     /// Every world list on the wire has its bound: one past it does not parse.
@@ -3725,6 +4129,45 @@ mod tests {
         assert!(!seen[1].iter().any(|e| matches!(e, Event::Revived { .. })), "{:?}", seen[1]);
     }
 
+    /// A downed player's answer to a revive reaches its reviver only (#7747): the host's
+    /// to a guest at once, a guest's to the host, and a guest's to another guest only once
+    /// the host's game passes it on.
+    #[test]
+    fn a_revives_answer_reaches_its_reviver() {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut a = Session::join_on(Box::new(hub.endpoint(addr(2))), Box::new(secret()), &[addr(1)], 0, "A", 1);
+        let mut b = Session::join_on(Box::new(hub.endpoint(addr(3))), Box::new(secret()), &[addr(1)], 0, "B", 2);
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut a, &mut b], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+        let (ida, idb) = (a.id().unwrap(), b.id().unwrap());
+        let answered = |seen: &[Event]| seen.iter().filter(|e| matches!(e, Event::ReviveAnswered { .. })).cloned().collect::<Vec<_>>();
+        // The host refuses guest A's revive of it: A hears why, once; B nothing.
+        host.send_revive_answer(ida, revive_answer::REACH);
+        let mut seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[1]), vec![Event::ReviveAnswered { target: 0, by: ida, answer: revive_answer::REACH }]);
+        assert!(answered(&seen[2]).is_empty(), "{:?}", seen[2]);
+        // Guest B takes the host's revive: the host hears it, once.
+        b.send_revive_answer(0, revive_answer::UP);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[0]), vec![Event::ReviveAnswered { target: idb, by: 0, answer: revive_answer::UP }]);
+        assert!(answered(&seen[1]).is_empty(), "{:?}", seen[1]);
+        // Guest B answers guest A's revive: through the host's game only.
+        b.send_revive_answer(ida, revive_answer::NOT_DOWN);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[0]), vec![Event::ReviveAnswered { target: idb, by: ida, answer: revive_answer::NOT_DOWN }]);
+        assert!(answered(&seen[1]).is_empty(), "not before the host passes it on: {:?}", seen[1]);
+        host.relay_revive_answer(idb, ida, revive_answer::NOT_DOWN);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[1]), vec![Event::ReviveAnswered { target: idb, by: ida, answer: revive_answer::NOT_DOWN }]);
+        assert!(answered(&seen[2]).is_empty(), "{:?}", seen[2]);
+        // A guest passes nothing on.
+        a.relay_revive_answer(idb, 0, revive_answer::UP);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert!(answered(&seen[0]).is_empty(), "{:?}", seen[0]);
+    }
+
     /// What the host's game refuses counts against the guest as the guard's refusals do.
     #[test]
     fn the_games_refusals_count_against_the_guest() {
@@ -3757,6 +4200,29 @@ mod tests {
         clock += Duration::from_millis(10);
         host.tick(clock);
         assert!(!host.take_events().iter().any(|e| matches!(e, Event::Hit { .. })));
+    }
+
+    /// A known token's Hello (the host was silent a while) starts the stream again but is
+    /// not a game started again; a new token at the guest's address is.
+    #[test]
+    fn only_a_new_token_is_a_restarted_game() {
+        let (hub, mut host, a, mut clock) = host_with_raw_guest();
+        let raw = hub.endpoint(addr(2));
+        host.take_events();
+        let Role::Guest { token, .. } = &a.role else { panic!("a guest") };
+        let token = *token;
+        let hello = |token| encode(&Msg::Hello { token, lobby: 0, proof: a.admission.hello(), name: "A".into(), offer: Default::default() });
+        raw.send_to(&hello(token), addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        let seen = host.take_events();
+        assert!(seen.contains(&Event::RelReset { id: 1 }));
+        assert!(!seen.iter().any(|e| matches!(e, Event::Restarted { .. })), "a known token coming back is no restart: {seen:?}");
+        raw.send_to(&hello(token ^ 0x5555), addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        let seen = host.take_events();
+        assert!(seen.contains(&Event::Restarted { id: 1 }), "a game started again: {seen:?}");
     }
 
     /// Ten steps of every session, with what each heard.
@@ -4169,7 +4635,7 @@ mod tests {
         assert!(decode(&look).is_none());
         // Too many worn items.
         let mut s = encode(&Msg::State { id: 1, seq: 1, state: state(1.0) });
-        let worn_at = 4 + 1 + 1 + 1 + 4 + 1 + 4 + 20 + 1 + 4 + 2 + 1 + 2;
+        let worn_at = 4 + 1 + 1 + 1 + 4 + 1 + 4 + 20 + 1 + 4 + 2 + 1 + 2 + 1;
         assert_eq!(s[worn_at], 0);
         s[worn_at] = MAX_WORN as u8 + 1;
         assert!(decode(&s).is_none());
@@ -4820,5 +5286,83 @@ mod tests {
         clock += GRACE + Duration::from_secs(1);
         a.tick(clock);
         assert!(a.take_events().contains(&Event::HostGone));
+    }
+
+    /// The host's checks on a guest's item-use events: sender must match the guest's id,
+    /// kind and body length must be valid, and flooding is rate-limited; valid copies are
+    /// taken once.
+    #[test]
+    fn the_host_checks_a_guests_item_uses() {
+        use crate::item_use::use_kind;
+        let (hub, mut host, _a, mut clock) = host_with_raw_guest();
+        let raw = hub.endpoint(addr(2));
+        let bad = host.bad_messages(1);
+        let raw_item_use = |body: &[u8]| {
+            let mut p = MAGIC.to_vec();
+            p.push(32);
+            p.extend_from_slice(&features::ITEM_USE.to_le_bytes());
+            p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            p.extend_from_slice(body);
+            p
+        };
+        // Spoofed player id, invalid kind (0 and 4), and truncated/oversized bodies.
+        for packet in [
+            encode(&Msg::ItemUse(ItemUse { player: 0, seq: 0, kind: use_kind::EAT })),
+            encode(&Msg::ItemUse(ItemUse { player: 2, seq: 1, kind: use_kind::DRINK })),
+            raw_item_use(&[1, 2, 0, use_kind::NONE]),
+            raw_item_use(&[1, 3, 0, use_kind::INJECT + 1]),
+            raw_item_use(&[1, 4, 0]),
+            raw_item_use(&[1, 5, 0, use_kind::EAT, 0]),
+        ] {
+            raw.send_to(&packet, addr(1)).unwrap();
+        }
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        assert!(!host.take_events().iter().any(|e| matches!(e, Event::ItemUse(_))));
+        assert_eq!(host.bad_messages(1), bad + 6);
+        // Duplicate copies of a valid use produce a single Event::ItemUse.
+        let valid = encode(&Msg::ItemUse(ItemUse { player: 1, seq: 10, kind: use_kind::INJECT }));
+        for _ in 0..COPIES {
+            raw.send_to(&valid, addr(1)).unwrap();
+        }
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        let got: Vec<_> = host.take_events().into_iter().filter_map(|e| match e {
+            Event::ItemUse(u) => Some(u),
+            _ => None,
+        }).collect();
+        assert_eq!(got, vec![ItemUse { player: 1, seq: 10, kind: use_kind::INJECT }]);
+    }
+
+    /// Item uses cross the host relay once per use across UDP copies, and leaving forgets
+    /// the peer's run so a rejoin starts cleanly at seq 0.
+    #[test]
+    fn item_use_crosses_the_relay_once_per_use_and_forgets_on_leave() {
+        use crate::item_use::use_kind;
+        let (mut host, mut guests, _) = host_and(2);
+        let (mut a, mut b) = (guests.remove(0), guests.remove(0));
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut a, &mut b], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+        assert!(a.send_item_use(use_kind::DRINK));
+        assert!(!a.send_item_use(use_kind::NONE));
+        host.tick(clock);
+        let host_uses: Vec<_> = host.take_events().into_iter().filter_map(|e| match e {
+            Event::ItemUse(u) => Some(u),
+            _ => None,
+        }).collect();
+        assert_eq!(host_uses, vec![ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
+        host.relay_item_use(host_uses[0].player, host_uses[0]);
+        a.tick(clock);
+        b.tick(clock);
+        assert!(!a.take_events().iter().any(|e| matches!(e, Event::ItemUse(_))), "sender does not hear its own relay");
+        let b_uses: Vec<_> = b.take_events().into_iter().filter_map(|e| match e {
+            Event::ItemUse(u) => Some(u),
+            _ => None,
+        }).collect();
+        assert_eq!(b_uses, vec![ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
+        // Leaving resets the receiver's sequence state for that peer.
+        host.push_event(Event::Left(1));
+        assert!(host.item_use_in.take(1, 0, clock));
     }
 }

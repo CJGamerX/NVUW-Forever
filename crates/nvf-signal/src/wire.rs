@@ -150,6 +150,12 @@ pub fn clean_origin(v: Option<&str>) -> String {
     }
 }
 
+/// A store edition as a game sent it ([`CreateLobby::edition`]), kept to what a notice may
+/// show: at most 32 ASCII letters, digits and `+` (anything else is dropped). None stays None.
+pub fn clean_edition(v: Option<&str>) -> Option<String> {
+    v.map(|e| e.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '+').take(32).collect())
+}
+
 /// `POST /v1/lobbies`, the host's request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateLobby {
@@ -173,6 +179,11 @@ pub struct CreateLobby {
     /// Optional ordered plugin filenames for actionable load-order diff diagnostics on mismatch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
+    /// The game's store edition as its record-less store files say it (#8026): `""` for none
+    /// of them, e.g. `"GOG"`. None from builds before the field: nothing is known, so no
+    /// notice. Never compared to refuse a join; a differing one only brings a notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
 }
 
 /// The answer to [`CreateLobby`].
@@ -206,6 +217,9 @@ pub struct LobbyInfo {
     /// Optional ordered plugin filenames from the host (empty from older servers or hosts).
     #[serde(default)]
     pub plugins: Vec<String>,
+    /// The host's store edition ([`CreateLobby::edition`]), as the host sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
 }
 
 /// `GET /v1/browse`'s query (wire 2). Every field narrows the list; `None`/false: no filter.
@@ -389,6 +403,9 @@ pub enum ToService {
         /// Where the guest's build came from ([`clean_origin`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<String>,
+        /// The guest's store edition ([`CreateLobby::edition`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edition: Option<String>,
     },
     /// Host (wire 2): the listing changed (place, title, visibility). `public: false` takes the
     /// lobby off the browser at once.
@@ -450,6 +467,9 @@ pub enum FromService {
         /// The guest build's origin, cleaned by the service.
         #[serde(default = "unknown_origin")]
         origin: String,
+        /// The guest's store edition, as the guest sent it ([`CreateLobby::edition`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edition: Option<String>,
     },
     /// To a guest: the host accepted.
     Accepted { host_key: KeyHex, host_name: String, candidates: Vec<WireCandidate> },
