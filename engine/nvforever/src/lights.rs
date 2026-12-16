@@ -336,11 +336,11 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     state.patched = true;
     let physical = nvf_assets::authored::physical_pbr();
     // Display-value lighting gates the environment map behind `NVF_PBR_REFLECT` so only authored
-    // materials read the reflection cube. Under Physical lighting (#5367), `PhysicalIblPlugin`
-    // always puts the sky's diffuse light on `EnvironmentMapLight.diffuse_map`, and in a run
-    // whose world camera gets the reflection cube (main.rs fixes `reflection_cube::enabled`
-    // under Physical lighting only where the mount has authored sets) it pairs the cube's
-    // specular onto `specular_map`. Then the pairing goes in (reflection_gate.rs
+    // materials read the reflection cube. Under Physical lighting (#5367), environment_light.rs
+    // always puts the sky's diffuse light (`PhysicalIblPlugin`'s) on
+    // `EnvironmentMapLight.diffuse_map`, and in a run whose world camera gets the reflection
+    // cube (main.rs fixes `reflection_cube::enabled` under Physical lighting only where the
+    // mount has authored sets) it pairs the cube's specular onto `specular_map`. Then the pairing goes in (reflection_gate.rs
     // `PHYSICAL_PAIR_EDITS`): every surface keeps the sky's diffuse light, authored materials
     // alone read the cube's specular, and every other surface takes the sky's linear diffuse
     // cube along its reflection. Without the cube the sky's light reaches every surface as it
