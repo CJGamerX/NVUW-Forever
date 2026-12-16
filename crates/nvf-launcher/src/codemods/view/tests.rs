@@ -1060,10 +1060,13 @@ fn the_filter_row_stays_one_row_with_everything_set() {
         browser.tier_filter = Some(Tier::Gameplay);
         browser.permission_filter = Some("config");
 
-        let words = Window::new().settle(&mut browser, &home);
-        let row = at(&words, "Sort by source");
-        for text in [source, "More filters (2)", "Clear filters"] {
-            assert!((at(&words, text) - row).abs() < 4.0, "{text}: {words:?}");
+        // The page's part of the 900x560 window: beside the sidebar, between the bars.
+        let mut window = Window::new();
+        window.size = egui::vec2(658.0, 416.0);
+        let words = window.settle(&mut browser, &home);
+        let row = at(&words, "More filters (2)");
+        for text in [source, "By source", "Clear filters"] {
+            assert!((at(&words, text) - row).abs() < 2.0, "{text}: {words:?}");
         }
         assert_eq!(mod_names(&words).len(), 1, "{words:?}");
         // The card's status, its lowest line, is inside the window.
@@ -1096,6 +1099,20 @@ fn permission_counts_are_of_the_tab_shown_and_empty_ones_are_left_out() {
     browser.permission_filter = Some("save");
     let words = window.settle(&mut browser, &home);
     assert!(shows(&words, "Keeps data in your saves (0)"), "{words:?}");
+}
+
+#[test]
+fn more_filters_is_as_tall_as_the_window_allows() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 3, |i| {
+        i["mods"][0]["permissions"] =
+            serde_json::json!(["config", "game.read", "game.write", "events", "save", "ui"]);
+    })];
+    let mut window = Window::new();
+    window.click(&mut browser, &home, "More filters");
+    let words = window.settle(&mut browser, &home);
+    let listed = words.iter().filter(|(w, _)| w.ends_with(')')).count();
+    assert!(listed >= 4, "{words:?}");
 }
 
 #[test]

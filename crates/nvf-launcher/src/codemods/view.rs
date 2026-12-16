@@ -63,9 +63,9 @@ struct DeveloperPopup {
 }
 
 /// The filter row's fixed widths, so it stays one row in the smallest window.
-const SOURCE_WIDTH: f32 = 150.0;
-const STATUS_WIDTH: f32 = 144.0;
-const SORT_WIDTH: f32 = 132.0;
+const SOURCE_WIDTH: f32 = 140.0;
+const STATUS_WIDTH: f32 = 140.0;
+const SORT_WIDTH: f32 = 106.0;
 
 /// A combo box exactly `width` wide, its selected text cut with an ellipsis.
 fn filter_combo(
@@ -76,7 +76,8 @@ fn filter_combo(
     menu: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
     let size = egui::vec2(width, ui.spacing().interact_size.y);
-    ui.allocate_ui(size, |ui| {
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
         egui::ComboBox::from_id_salt(id)
             .width(width)
             .truncate()
@@ -560,8 +561,8 @@ impl Browser {
             })
             .on_hover_text(name);
             let sorts = [
-                (SortBy::Name, "Sort by name"),
-                (SortBy::Source, "Sort by source"),
+                (SortBy::Name, "By name"),
+                (SortBy::Source, "By source"),
             ];
             let shown = sorts[usize::from(self.sort == SortBy::Source)].1;
             filter_combo(ui, "codemod-sort", SORT_WIDTH, shown.to_owned(), |ui| {
@@ -597,7 +598,7 @@ impl Browser {
         // The list runs to the window's bottom before it scrolls: under the button are the
         // tier row, the line and the pop-up's margins.
         let below = ui.ctx().content_rect().bottom() - button.rect.bottom();
-        let height = (below - 56.0).max(120.0);
+        let height = (below - 80.0).max(120.0);
         egui::Popup::from_response(&button)
             .open_bool(&mut self.more_filters)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -613,6 +614,7 @@ impl Browser {
                 egui::ScrollArea::vertical()
                     .id_salt("codemod-permissions")
                     .max_height(height)
+                    .min_scrolled_height(height)
                     .show(ui, |ui| {
                         ui.selectable_value(&mut self.permission_filter, None, "All permissions");
                         for (&(permission, words), count) in PERMISSIONS.iter().zip(counts) {
