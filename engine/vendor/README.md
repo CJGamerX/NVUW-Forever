@@ -1537,6 +1537,13 @@ envelope (`build_active_ortho_envelope`) when they support it.
 
 ## bevy_render 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
+[design] Preserve the fourth global uniform word across Bevy upgrades.
+In `src/globals.rs`, `extract_time` copies the optional `SurfaceWeather` resource
+into the render world each frame. `GlobalsUniform::surface_weather` carries
+wetness and rainfall as two packed UNORM16 values. Keep the matching
+`surface_weather: u32` in `src/globals.wesl`. Missing weather defaults to
+`0u` for dry views.
+
 [documented: `Cargo.toml`, `src/settings.rs`, `src/view/window/mod.rs`]
 macOS defaults to Metal; `WGPU_BACKEND` still overrides it. Only Apple targets enable
 wgpu's `vulkan-portability` so the shared `raw_vulkan_init` code compiles there. On Apple, the

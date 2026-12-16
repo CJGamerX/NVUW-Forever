@@ -1708,6 +1708,10 @@ impl Host {
             .get_func(&mut store, "on-event-v03")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_pipboy_input = instance
+            .get_func(&mut store, "on-pipboy-input")
+            .map(|f| f.typed(&store))
+            .transpose()?;
         let on_event_v031 = instance
             .get_func(&mut store, "on-event-v031")
             .map(|f| f.typed(&store))
@@ -1817,6 +1821,7 @@ impl Host {
             on_event,
             on_event_v02,
             on_event_v03,
+            on_pipboy_input,
             on_event_v031,
             on_interop_call,
             on_pre_damage,
@@ -2380,6 +2385,18 @@ impl Host {
                 game.as_deref_mut(),
                 GuestCall::EventV031(v031::to_wit_event_v031(&event)),
             );
+        }
+    }
+
+    /// Capture is the subscription. Never deliver an edge to a replacement generation.
+    pub fn pipboy_input(&mut self, game: &mut Game<'_>, owner: &crate::modifiers::OwnerScope, action: &str) {
+        if !self.call_stack.is_empty() { return; }
+        if let Some(index) = self.mods.iter().position(|m| m.gameplay.as_ref().is_some_and(|tier| {
+            let data = tier.store.data();
+            tier.on_pipboy_input.is_some() && data.api >= ApiVersion::V031
+                && data.permissions.contains("events") && data.scope.owner == *owner
+        })) {
+            let _ = self.run_gameplay(index, Some(game), GuestCall::PipboyInput(action.to_owned()));
         }
     }
 
@@ -3067,6 +3084,7 @@ impl Host {
                 GuestCall::Event(_)
                     | GuestCall::EventV02(_)
                     | GuestCall::EventV03(_)
+                    | GuestCall::PipboyInput(_)
                     | GuestCall::EventV031(_)
             );
         let start = Instant::now();
@@ -3347,6 +3365,7 @@ struct Tier {
     on_event: Option<TypedFunc<(nvforever::api::events::Event,), ()>>,
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
+    on_pipboy_input: Option<TypedFunc<(String,), ()>>,
     on_event_v031: Option<TypedFunc<(v031::events_v031::ExtensionEvent,), ()>>,
     on_interop_call: Option<InteropCallFunc>,
     on_pre_damage: Option<
