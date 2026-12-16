@@ -95,6 +95,133 @@ fn late_join_cannot_downgrade_an_active_lobby() {
     assert!(!voice(&compatible.take_events()));
 }
 
+fn offer_slot(g: &mut Session, given: u8, now: Instant) {
+    let proof = secret().answer(2, Some(given));
+    g.handle(&encode(&Msg::Welcome { id: given, proof, agreed: Offer::default() }), addr(1), now);
+}
+
+fn finish_profile(g: &mut Session, plugins: Vec<String>, now: Instant) {
+    let profile = crate::join_error::JoinProfile::new("0.9.2", plugins);
+    for page in join_diag::pack_profile(7, &profile) {
+        g.handle(&encode(&Msg::JoinDiag(page)), addr(1), now);
+    }
+}
+
+#[test]
+fn a_restart_during_profile_verification_resumes_hello_and_discards_partial_pages() {
+    let hub = Hub::new();
+    let mut host = hub.endpoint(addr(1));
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    g.set_join_profile("0.9.2", &[]);
+    offer_slot(&mut g, 1, now);
+    let plugins = (0..255).map(|i| format!("Plugin_{i:03}_LongName.esp")).collect();
+    let pages = join_diag::pack_profile(3, &crate::join_error::JoinProfile::new("0.9.2", plugins));
+    assert!(pages.len() > 1);
+    g.handle(&encode(&Msg::JoinDiag(pages[0].clone())), addr(1), now);
+    offer_slot(&mut g, 1, now);
+    assert!(g.pending_welcome.as_ref().unwrap().assembler.is_some());
+    g.handle(&encode(&Msg::Restarting), addr(1), now);
+    assert!(g.pending_welcome.is_none());
+    assert!(g.take_events().is_empty());
+    let later = now + HELLO_EVERY;
+    g.tick(later);
+    let mut buf = [0; 1500];
+    let (len, _) = host.recv_from(&mut buf).unwrap().unwrap();
+    assert!(matches!(decode(&buf[..len]), Some(Msg::Hello { .. })));
+    offer_slot(&mut g, 2, later);
+    finish_profile(&mut g, vec![], later);
+    assert_eq!(g.take_events(), [Event::Welcomed(2)]);
+}
+
+#[test]
+fn a_reassigned_slot_waits_for_the_profile_before_host_back_or_state() {
+    let hub = Hub::new();
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    g.set_join_profile("0.9.2", &[]);
+    g.set_state(state(1.0));
+    offer_slot(&mut g, 1, now);
+    finish_profile(&mut g, vec![], now);
+    assert_eq!(g.take_events(), [Event::Welcomed(1)]);
+    g.handle(&encode(&Msg::Restarting), addr(1), now);
+    assert_eq!(g.take_events(), [Event::HostRestarting]);
+    offer_slot(&mut g, 2, now);
+    let seq = g.seq;
+    g.tick(now);
+    assert_eq!(g.id(), None);
+    assert_eq!(g.seq, seq);
+    assert!(g.take_events().is_empty());
+    finish_profile(&mut g, vec![], now);
+    assert_eq!(g.id(), Some(2));
+    assert_eq!(g.take_events(), [Event::HostBack, Event::Welcomed(2)]);
+
+    // Two loads in a row: the last one returns the guest to its original slot.
+    g.handle(&encode(&Msg::Restarting), addr(1), now);
+    offer_slot(&mut g, 1, now);
+    g.handle(&encode(&Msg::Restarting), addr(1), now);
+    offer_slot(&mut g, 2, now);
+    assert_eq!(g.take_events(), [Event::HostRestarting]);
+    finish_profile(&mut g, vec![], now);
+    assert_eq!(g.id(), Some(2));
+    assert!(g.pending_welcome.is_none());
+    assert!(g.take_events().contains(&Event::HostBack));
+}
+
+#[test]
+fn a_provisional_guest_can_lose_the_host_or_receive_its_goodbye() {
+    let hub = Hub::new();
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    g.set_join_profile("0.9.2", &[]);
+    offer_slot(&mut g, 1, now);
+    g.tick(now + LOST_AFTER);
+    assert!(g.pending_welcome.is_none() && g.host_agreement.is_none());
+    offer_slot(&mut g, 1, now + LOST_AFTER);
+    g.handle(&encode(&Msg::Bye { id: 0 }), addr(1), now + LOST_AFTER);
+    assert!(g.pending_welcome.is_none());
+    assert_eq!(g.take_events(), [Event::HostGone]);
+}
+
+#[test]
+fn an_incompatible_restarting_host_can_still_explain_the_refusal() {
+    let hub = Hub::new();
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    offer_slot(&mut g, 1, now);
+    g.handle(&encode(&Msg::Restarting), addr(1), now);
+    let proof = secret().answer(2, None);
+    let build = "0.9.2".to_owned();
+    g.handle(&encode(&Msg::JoinDiag(DiagPacket::HostBuild { proof, build: build.clone() })), addr(1), now);
+    assert_eq!(g.host_build, Some(build));
+    g.handle(&encode(&Msg::Incompatible { proof, reason: Mismatch::Core }), addr(1), now);
+    assert!(g.take_events().contains(&Event::Incompatible(Mismatch::Core)));
+}
+
+#[test]
+fn a_restart_in_the_same_slot_checks_the_profile_before_reporting_host_back() {
+    let hub = Hub::new();
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    g.set_join_profile("0.9.2", &["one.esp".into()]);
+    offer_slot(&mut g, 1, now);
+    finish_profile(&mut g, vec!["one.esp".into()], now);
+    assert_eq!(g.take_events(), [Event::Welcomed(1)]);
+    g.handle(&encode(&Msg::Restarting), addr(1), now);
+    offer_slot(&mut g, 1, now);
+    finish_profile(&mut g, vec!["one.esp".into()], now);
+    assert_eq!(g.take_events(), [Event::HostRestarting, Event::HostBack]);
+    g.handle(&encode(&Msg::Restarting), addr(1), now);
+    offer_slot(&mut g, 1, now);
+    offer_slot(&mut g, 1, now);
+    assert!(g.pending_welcome.as_ref().unwrap().same_slot);
+    finish_profile(&mut g, vec!["other.esp".into()], now);
+    let events = g.take_events();
+    assert!(events.iter().any(|e| matches!(e, Event::JoinRejected(_))));
+    assert!(!events.contains(&Event::HostBack));
+    assert_eq!(g.id(), None);
+}
+
 #[test]
 fn join_diag_wire_packets_round_trip() {
     let mut big_plugins = Vec::new();
@@ -450,4 +577,31 @@ fn late_join_and_renegotiation_suppress_stale_item_uses() {
     assert!(late.send_item_use(use_kind::DRINK));
     host.tick(clock);
     assert_eq!(item_uses(&host.take_events()), vec![crate::item_use::ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
+}
+
+/// A host's restart for a load goes only to a guest that agreed to it (#5908): one without
+/// the feature hears nothing, and finds the host lost as before.
+#[test]
+fn a_restart_is_told_only_to_a_guest_with_the_feature() {
+    for guest_has in [true, false] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !guest_has {
+            guest.offer.without(features::RESTART);
+        }
+        host.set_state(state(1.0));
+        guest.set_state(state(2.0));
+        let mut clock = Instant::now();
+        let has_state = |events: &[Event]| events.iter().any(|e| matches!(e, Event::State { .. }));
+        run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| has_state(&seen[0]) && has_state(&seen[1]));
+        assert_eq!(host.supports(addr(2), features::RESTART), guest_has);
+        let before = host.sent.borrow().clone();
+        host.restarting();
+        if !guest_has {
+            assert_eq!(*host.sent.borrow(), before, "nothing sent to a guest without the feature");
+        }
+        guest.tick(clock);
+        assert_eq!(guest.take_events().contains(&Event::HostRestarting), guest_has);
+    }
 }

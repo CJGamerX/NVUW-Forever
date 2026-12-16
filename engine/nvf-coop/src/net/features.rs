@@ -4,6 +4,9 @@ use super::Reader;
 
 pub(super) const JOIN_DIAG: u32 = 372;
 pub(super) const VOICE: u32 = 32;
+/// The host's restart for a load (#5908): an empty [`super::Msg::Restarting`] on the lane.
+/// A guest without it is never told, and finds the host lost as before.
+pub(super) const RESTART: u32 = 5908;
 pub(super) const ITEM_USE: u32 = 7758;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
@@ -14,6 +17,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
     match id {
         VOICE => Some("Proximity Voice"),
         JOIN_DIAG => Some("Join Diagnostics"),
+        RESTART => Some("Host Restart Notice"),
         6009 => Some("Shared Scene Skip"),
         6661 => Some("Code Mod Sync"),
         7518 => Some("Party Force Greet"),
@@ -111,7 +115,11 @@ impl Offer {
 #[cfg(test)]
 impl Offer {
     pub(crate) fn without_voice(&mut self) {
-        self.features.retain(|f| f.id != VOICE);
+        self.without(VOICE);
+    }
+
+    pub(crate) fn without(&mut self, id: u32) {
+        self.features.retain(|f| f.id != id);
     }
 
     pub(crate) fn without_join_diag(&mut self) {

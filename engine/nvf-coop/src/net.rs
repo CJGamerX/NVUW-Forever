@@ -695,6 +695,11 @@ pub enum Msg {
     /// "Still here", from a game with no state to send (a guest choosing its save).
     Ping,
     Bye { id: u8 },
+    /// From the host to its guests: its game starts again to load a save, and the new run
+    /// hosts the same lobby ([`Link::hand_over`]). A guest waits for it (Hello, as for a host
+    /// lost) and takes nothing more from the old run; only the new run's Welcome (or a
+    /// goodbye) ends the wait (#5908).
+    Restarting,
     /// Every player's name, from the host (the host is id 0): a guest learns the host's
     /// and the other guests' names from it.
     Names { names: Vec<(u8, String)> },
@@ -765,6 +770,7 @@ impl Msg {
             Msg::State { .. } => Kind::State,
             Msg::Ping => Kind::Ping,
             Msg::Bye { .. } => Kind::Bye,
+            Msg::Restarting => Kind::Restarting,
             Msg::Names { .. } => Kind::Names,
             Msg::Look { .. } => Kind::Look,
             Msg::Rel { .. } => Kind::Rel,
@@ -809,6 +815,10 @@ pub enum Event {
     Left(u8),
     /// The host went quiet (guests only); trying to reconnect.
     HostLost,
+    /// The host said its game starts again to load a save (guests only,
+    /// [`Msg::Restarting`]): the host is lost until the new run welcomes this guest
+    /// ([`Event::HostBack`]), and no [`Event::HostLost`] follows for it.
+    HostRestarting,
     /// The host answered again (guests only).
     HostBack,
     /// The host left, or did not answer for [`GRACE`] (guests only).
@@ -888,7 +898,7 @@ impl Event {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
-            Event::Incompatible(_) | Event::JoinRejected(_) | Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
+            Event::Incompatible(_) | Event::JoinRejected(_) | Event::Refused | Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
             Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) => None,
         }
     }
@@ -964,6 +974,9 @@ enum Role {
         last_heard: Instant,
         last_hello: Option<Instant>,
         host_lost: bool,
+        /// The host said its game starts again for a load ([`Msg::Restarting`]): lost until
+        /// the new run's Welcome.
+        restarting: bool,
         /// The host asked who this is (it knows this guest by another address): say
         /// Hello again.
         asked: bool,
@@ -1031,6 +1044,14 @@ struct WorldWire {
     heard_actors: Option<u32>,
 }
 
+/// A profile belongs to one provisional slot. A restart discards its pages and retry timer together.
+struct PendingWelcome {
+    given: u8,
+    same_slot: bool,
+    requested: Instant,
+    assembler: Option<join_diag::ProfileAssembler>,
+}
+
 /// One side of the link, ticked by [`Link`]'s thread (or by hand in tests).
 pub struct Session {
     offer: Offer,
@@ -1073,11 +1094,9 @@ pub struct Session {
     local_profile: crate::join_error::JoinProfile,
     verify_host_profile: bool,
     host_build: Option<String>,
-    pending_welcome: Option<u8>,
+    pending_welcome: Option<PendingWelcome>,
     diag_serial: u32,
     diag_pages: Vec<DiagPacket>,
-    diag_assembler: Option<join_diag::ProfileAssembler>,
-    diag_req_at: Option<Instant>,
     /// The optional item-use lane: local event numbers and duplicate/order check on heard ones.
     item_use_out: ItemUseSender,
     item_use_in: ItemUseReceiver,
@@ -1104,6 +1123,7 @@ impl Session {
             last_heard: Instant::now(),
             last_hello: None,
             host_lost: false,
+            restarting: false,
             asked: false,
             gone: false,
         };
@@ -1143,8 +1163,6 @@ impl Session {
             pending_welcome: None,
             diag_serial: 1,
             diag_pages: join_diag::pack_profile(1, &crate::join_error::JoinProfile::default()),
-            diag_assembler: None,
-            diag_req_at: None,
             item_use_out: ItemUseSender::default(),
             item_use_in: ItemUseReceiver::default(),
         }
@@ -1160,8 +1178,6 @@ impl Session {
         }
         self.host_agreement = None;
         self.pending_welcome = None;
-        self.diag_assembler = None;
-        self.diag_req_at = None;
         self.host_build = None;
         self.item_use_in.clear();
         self.world.hit_copies.clear();
@@ -1686,12 +1702,17 @@ impl Session {
         self.receive(now);
         self.check_peers(now);
         self.send_due_hit_copies(now);
-        if let Role::Guest { candidates, host, token, lobby, name, id, last_heard, last_hello, host_lost, asked, gone } = &mut self.role {
+        if let Role::Guest { candidates, host, token, lobby, name, id, last_heard, last_hello, host_lost, asked, gone, .. } = &mut self.role {
             if *gone {
                 self.world.hit_copies.clear();
                 return;
             }
             let silent = now.saturating_duration_since(*last_heard);
+            // The host may have stopped before sending the last profile page. Return to
+            // Hello even on a first join, where there is no player id to lose yet.
+            if silent >= LOST_AFTER && self.pending_welcome.take().is_some() {
+                self.host_agreement = None;
+            }
             if id.is_some() && !*host_lost && silent >= LOST_AFTER {
                 *host_lost = true;
                 self.host_agreement = None;
@@ -1700,6 +1721,7 @@ impl Session {
                 self.events.push(Event::HostLost);
             }
             if silent >= GRACE {
+                self.pending_welcome = None;
                 *gone = true;
                 self.world.hit_copies.clear();
                 self.events.push(Event::HostGone);
@@ -1707,7 +1729,10 @@ impl Session {
             }
             // Hello until welcomed, and again while the host is lost or asks who this is:
             // the host may have dropped this address, or restarted and forgotten everyone.
-            if (self.host_agreement.is_none() || *host_lost || *asked) && last_hello.is_none_or(|t| now.saturating_duration_since(t) >= HELLO_EVERY) {
+            if self.pending_welcome.is_none()
+                && (self.host_agreement.is_none() || *host_lost || *asked)
+                && last_hello.is_none_or(|t| now.saturating_duration_since(t) >= HELLO_EVERY)
+            {
                 *asked = false;
                 let hello = encode(&Msg::Hello { token: *token, lobby: *lobby, proof: self.admission.hello(), name: name.clone(), offer: self.offer.clone() });
                 // Until one answers, every address the lobby gave; then that one.
@@ -1721,19 +1746,15 @@ impl Session {
             if self.host_agreement.is_none() {
                 return;
             }
-            if self.pending_welcome.is_some()
-                && self.host_agreement.as_ref().is_some_and(|a| a.has(features::JOIN_DIAG))
-                && self.diag_req_at.is_none_or(|t| now.saturating_duration_since(t) >= DIAG_RETRY_EVERY)
-            {
-                if let Some(host_addr) = *host {
-                    let (serial, page) = self
-                        .diag_assembler
-                        .as_ref()
-                        .map(|a| (a.serial, a.first_missing().unwrap_or(0)))
-                        .unwrap_or((0, 0));
-                    self.diag_req_at = Some(now);
-                    self.sock_send(&Msg::JoinDiag(DiagPacket::ProfileReq { serial, page }), host_addr);
+            if let Some(pending) = &mut self.pending_welcome {
+                if now.saturating_duration_since(pending.requested) >= DIAG_RETRY_EVERY {
+                    if let Some(host_addr) = *host {
+                        let (serial, page) = pending.assembler.as_ref().map(|a| (a.serial, a.first_missing().unwrap_or(0))).unwrap_or((0, 0));
+                        pending.requested = now;
+                        self.sock_send(&Msg::JoinDiag(DiagPacket::ProfileReq { serial, page }), host_addr);
+                    }
                 }
+                return;
             }
         }
         let due = self.last_send.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1) / SEND_HZ);
@@ -1878,6 +1899,9 @@ impl Session {
             return;
         }
         if matches!(msg, Msg::Voice(_)) && !self.supports(to, features::VOICE) {
+            return;
+        }
+        if matches!(msg, Msg::Restarting) && !self.supports(to, features::RESTART) {
             return;
         }
         if matches!(msg, Msg::JoinDiag(_))
@@ -2263,7 +2287,7 @@ impl Session {
                 }
             }
             // Dropped by the guard: only the host sends these.
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => {}
+            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } | Msg::Restarting => {}
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => {}
             // Checked by the guard (size, the sender's own id, rate); late and repeated
             // frames end here, the rest wait for [`Session::relay_voice`].
@@ -2330,8 +2354,20 @@ impl Session {
     }
 
     fn guest_handle(&mut self, msg: Msg, from: SocketAddr, now: Instant) {
-        let Role::Guest { host, token, id, last_heard, host_lost, gone, .. } = &mut self.role else { return };
+        let Role::Guest { host, token, id, last_heard, host_lost, restarting, gone, .. } = &mut self.role else { return };
         if *gone {
+            return;
+        }
+        // The host's game starts again for a load (#5908): nothing more of the old run
+        // counts (a state late on the way would say the host is back); the new run's answer
+        // to this guest's Hello ends the wait, and so do a goodbye and a kick.
+        if *restarting
+            && !matches!(
+                msg,
+                Msg::Welcome { .. } | Msg::Full { .. } | Msg::Bye { id: 0 } | Msg::Kicked { .. }
+                    | Msg::Incompatible { .. } | Msg::JoinDiag(DiagPacket::HostBuild { .. })
+            )
+        {
             return;
         }
         // An answer must prove the lobby's secret: one that does not is forged.
@@ -2371,8 +2407,8 @@ impl Session {
             Msg::Incompatible { reason, .. } => {
                 *gone = true;
                 *id = None;
+                *restarting = false;
                 self.pending_welcome = None;
-                self.diag_assembler = None;
                 self.host_agreement = None;
                 self.item_use_in.clear();
                 self.world.hit_copies.clear();
@@ -2388,13 +2424,46 @@ impl Session {
             }
             Msg::Welcome { agreed, .. } => self.host_agreement = Some(agreed.clone()),
             Msg::Full { .. } | Msg::Kicked { .. } => {}
+            Msg::Bye { id: 0 } if *restarting => {}
             _ if self.host_agreement.is_none() => return,
             _ => {}
         }
+        // The lane is taken only from a host that agreed to it (`handle` drops the rest).
+        if matches!(msg, Msg::Restarting) {
+            // Even a provisional slot belongs to the old run. Only players already in
+            // the game need a restart notice; first-time guests simply resume joining.
+            if id.is_some() || self.pending_welcome.is_some() {
+                *restarting = true;
+                *last_heard = now;
+                self.pending_welcome = None;
+                self.host_agreement = None;
+                self.item_use_in.clear();
+                self.world.hit_copies.clear();
+                if id.is_some() {
+                    *host_lost = true;
+                    self.push_event(Event::HostRestarting);
+                }
+            }
+            return;
+        }
         *last_heard = now;
-        let back = std::mem::take(host_lost);
+        let was_restarting = std::mem::take(restarting);
+        if let Msg::Welcome { id: given, agreed, .. } = &msg {
+            if (was_restarting || *host_lost || *id != Some(*given)) && self.verify_host_profile && agreed.has(features::JOIN_DIAG) {
+                // The old slot may now belong to another guest. Do not send its state or
+                // report HostBack while the new host's profile can still be rejected.
+                if self.pending_welcome.as_ref().is_some_and(|p| p.given == *given) {
+                    return;
+                }
+                let same_slot = id.take() == Some(*given);
+                self.pending_welcome = Some(PendingWelcome { given: *given, same_slot, requested: now, assembler: None });
+                self.hear_anew();
+                return;
+            }
+            self.pending_welcome = None;
+        }
         let me = *id;
-        if back {
+        if matches!(msg, Msg::Welcome { .. }) && std::mem::take(host_lost) {
             self.push_event(Event::HostBack);
         }
         match msg {
@@ -2402,23 +2471,14 @@ impl Session {
                 self.handle_profile_page(pkt, from, now);
             }
             Msg::JoinDiag(_) => {}
-            Msg::Welcome { id: given, agreed, .. } => {
+            Msg::Welcome { id: given, .. } => {
                 let Role::Guest { id, .. } = &mut self.role else { return };
                 if *id != Some(given) {
-                    if self.verify_host_profile && agreed.has(features::JOIN_DIAG) {
-                        self.pending_welcome = Some(given);
-                        self.diag_assembler = None;
-                        self.diag_req_at = Some(now);
-                    } else {
-                        // First welcome, or the host restarted and gave a new id: everyone it
-                        // knew is announced again by their states.
-                        *id = Some(given);
-                        self.pending_welcome = None;
-                        for p in std::mem::take(&mut self.peers) {
-                            self.push_event(Event::Left(p.id));
-                        }
-                        self.push_event(Event::Welcomed(given));
+                    *id = Some(given);
+                    for p in std::mem::take(&mut self.peers) {
+                        self.push_event(Event::Left(p.id));
                     }
+                    self.push_event(Event::Welcomed(given));
                 }
                 // A Welcome answers a Hello, and the host starts this guest's stream again
                 // for each one (a known token), or never had it (a host started again): so
@@ -2442,11 +2502,19 @@ impl Session {
                 let Role::Guest { asked, last_hello, .. } = &mut self.role else { return };
                 self.host_agreement = None;
                 self.pending_welcome = None;
-                self.diag_assembler = None;
                 self.item_use_in.clear();
                 self.world.hit_copies.clear();
                 *asked = true;
                 *last_hello = None;
+            }
+            Msg::Bye { id: 0 } => {
+                let Role::Guest { gone, .. } = &mut self.role else { return };
+                *gone = true;
+                self.pending_welcome = None;
+                for p in std::mem::take(&mut self.peers) {
+                    self.push_event(Event::Left(p.id));
+                }
+                self.push_event(Event::HostGone);
             }
             _ if self.pending_welcome.is_some() => {}
             Msg::State { id: peer, seq, state } => {
@@ -2484,14 +2552,6 @@ impl Session {
                 if new {
                     self.push_event(Event::Look { id: peer, look });
                 }
-            }
-            Msg::Bye { id: 0 } => {
-                let Role::Guest { gone, .. } = &mut self.role else { return };
-                *gone = true;
-                for p in std::mem::take(&mut self.peers) {
-                    self.push_event(Event::Left(p.id));
-                }
-                self.push_event(Event::HostGone);
             }
             Msg::Bye { id: peer } => {
                 if let Some(i) = self.peers.iter().position(|p| p.id == peer) {
@@ -2617,35 +2677,36 @@ impl Session {
                     self.push_event(Event::ItemUse(u));
                 }
             }
-            // A guest's messages, for the host only.
-            Msg::Incompatible { .. } | Msg::Hello { .. } | Msg::Ping => {}
+            // A guest's messages, for the host only; the host's restart is taken above.
+            Msg::Incompatible { .. } | Msg::Hello { .. } | Msg::Ping | Msg::Restarting => {}
         }
     }
 
     fn handle_profile_page(&mut self, pkt: DiagPacket, host_addr: SocketAddr, now: Instant) {
-        let Some(given) = self.pending_welcome else {
+        let Some(pending) = &mut self.pending_welcome else {
             return;
         };
         let pkt_serial = match &pkt {
             DiagPacket::ProfilePage { serial, .. } => *serial,
             _ => return,
         };
-        self.diag_req_at = Some(now);
-        let done = match self.diag_assembler.as_mut() {
+        pending.requested = now;
+        let done = match pending.assembler.as_mut() {
             Some(asm) if asm.serial == pkt_serial => asm.take(&pkt),
             _ => {
                 let Some((asm, done)) = join_diag::ProfileAssembler::from_first(&pkt) else {
                     return;
                 };
-                self.diag_assembler = Some(asm);
+                pending.assembler = Some(asm);
                 done
             }
         };
         let Some(assembled) = done else {
             return;
         };
+        let given = pending.given;
+        let same_slot = pending.same_slot;
         let host_profile = assembled.profile;
-        self.diag_assembler = None;
         if !host_profile.build.is_empty() && !self.local_profile.build.is_empty() {
             let host_b = nvf_build::Build::parse(&host_profile.build);
             let guest_b = nvf_build::Build::parse(&self.local_profile.build);
@@ -2683,11 +2744,17 @@ impl Session {
                 return;
             }
         }
-        let Role::Guest { id, .. } = &mut self.role else {
+        let Role::Guest { id, host_lost, .. } = &mut self.role else {
             return;
         };
         self.pending_welcome = None;
         *id = Some(given);
+        if std::mem::take(host_lost) {
+            self.push_event(Event::HostBack);
+        }
+        if same_slot {
+            return;
+        }
         for p in std::mem::take(&mut self.peers) {
             self.push_event(Event::Left(p.id));
         }
@@ -2700,7 +2767,6 @@ impl Session {
             return;
         };
         self.pending_welcome = None;
-        self.diag_assembler = None;
         self.host_agreement = None;
         self.world.hit_copies.clear();
         *id = None;
@@ -2718,6 +2784,21 @@ impl Session {
         }
         self.peers.push(Peer::new(peer, now));
         true
+    }
+
+    /// Tell every guest this host's game starts again to load a save
+    /// ([`Msg::Restarting`]), [`BYE_COPIES`] times, [`BYE_GAP`] apart, as a goodbye goes.
+    /// Nothing on a guest.
+    fn restarting(&self) {
+        if !self.is_host() {
+            return;
+        }
+        for i in 0..BYE_COPIES {
+            if i > 0 {
+                std::thread::sleep(BYE_GAP);
+            }
+            self.to_all(&Msg::Restarting);
+        }
     }
 
     fn relay_bye(&self, id: u8) {
@@ -3060,6 +3141,15 @@ impl Link {
         self.quiet = true;
     }
 
+    /// A host whose game starts again to load a save, its new run hosting the same lobby:
+    /// tells its guests so ([`Msg::Restarting`]), then stops without a Bye, so each guest
+    /// says why it waits and waits for the new run (#5908). On a guest, as
+    /// [`Link::abandon`].
+    pub fn hand_over(mut self) {
+        self.with(|s| s.restarting());
+        self.quiet = true;
+    }
+
     /// Whether dropping this link later says Bye: a host whose game is about to start
     /// again (a load) and whose new run opens its own lobby leaves it on until it ends,
     /// then goes without a Bye, so its guests wait for the new run (lost, not gone);
@@ -3199,6 +3289,12 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             }
         }
         Msg::Bye { id } => b.extend_from_slice(&[5, *id]),
+        // An empty body on the host-restart lane (#5908).
+        Msg::Restarting => {
+            b.push(32);
+            b.extend_from_slice(&features::RESTART.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+        }
         Msg::Rel { epoch, frame } => {
             b.push(30);
             b.extend_from_slice(&epoch.to_le_bytes());
@@ -3613,11 +3709,11 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             Msg::Actors { seq, ms, poses }
         }
         32 => {
-            let (id, body) = extension(b)?;
-            let msg = match id {
-                features::VOICE => Msg::Voice(voice::decode(body)?),
-                features::JOIN_DIAG => Msg::JoinDiag(join_diag::decode(body)?),
-                features::ITEM_USE => Msg::ItemUse(item_use::decode(body)?),
+            let msg = match extension(b)? {
+                (features::VOICE, body) => Msg::Voice(voice::decode(body)?),
+                (features::JOIN_DIAG, body) => Msg::JoinDiag(join_diag::decode(body)?),
+                (features::RESTART, []) => Msg::Restarting,
+                (features::ITEM_USE, body) => Msg::ItemUse(item_use::decode(body)?),
                 _ => return None,
             };
             r.0 = &[];
@@ -3795,6 +3891,7 @@ mod tests {
             Msg::ItemUse(ItemUse { player: 2, seq: 7, kind: item_use::use_kind::DRINK }),
             Msg::ItemUse(ItemUse { player: 0, seq: u16::MAX, kind: item_use::use_kind::INJECT }),
             Msg::Bye { id: 3 },
+            Msg::Restarting,
         ] {
             assert_eq!(decode(&encode(&msg)), Some(msg));
         }
@@ -5262,6 +5359,103 @@ mod tests {
             }
             assert_eq!(seen.contains(&Event::HostGone), !quiet, "quiet {quiet}: {seen:?}");
         }
+    }
+
+    /// A host whose game starts again to load a save says so before it goes (#5908): its
+    /// guest is told once (each copy taken once), is not told the host was lost or gone
+    /// while it waits, and the new run on the same port welcomes it back as the same player.
+    #[test]
+    fn a_host_restarting_for_a_load_is_waited_for_and_comes_back() {
+        let (mut host, mut g, addr) = host_and(1);
+        let mut a = g.pop().unwrap();
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        host.set_state(state(5.0));
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().any(|e| matches!(e, Event::State { .. })));
+        let id = a.id().unwrap();
+
+        // The old run tells its guests and goes without a goodbye.
+        host.restarting();
+        drop(host);
+        let mut seen = run(&mut [&mut a], &mut clock, step, |seen| seen[0].contains(&Event::HostRestarting));
+        for _ in 0..20 {
+            clock += step;
+            a.tick(clock);
+            seen[0].extend(a.take_events());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(seen[0].iter().filter(|e| **e == Event::HostRestarting).count(), 1, "told once: {:?}", seen[0]);
+        assert!(!seen[0].iter().any(|e| matches!(e, Event::HostGone | Event::HostBack)), "{:?}", seen[0]);
+
+        // A long load: past LOST_AFTER the guest is not told the host was lost as well.
+        clock += LOST_AFTER + Duration::from_secs(1);
+        a.tick(clock);
+        let events = a.take_events();
+        assert!(!events.iter().any(|e| matches!(e, Event::HostLost | Event::HostGone)), "{events:?}");
+
+        // The new run hosts on the same port: the guest is back, the same player.
+        let mut host = Session::host(addr.port(), secret()).unwrap();
+        let seen = run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].contains(&Event::HostBack) && seen[0].iter().any(|e| matches!(e, Event::Joined { .. })));
+        assert_eq!(a.id(), Some(id), "the same player again");
+        assert!(!seen[1].iter().any(|e| matches!(e, Event::HostGone | Event::HostRestarting)), "{:?}", seen[1]);
+
+        // A later quiet spell of the new run is a host lost again, as ever.
+        drop(host);
+        clock += LOST_AFTER + Duration::from_secs(1);
+        a.tick(clock);
+        assert!(a.take_events().contains(&Event::HostLost));
+    }
+
+    /// A host whose new run never comes (the load failed and nothing hosts again): the guest
+    /// waits GRACE, then is told the host is gone, so its game says the lobby ended (#5908).
+    #[test]
+    fn a_host_restarting_that_never_comes_back_is_gone_after_grace() {
+        let (mut host, mut g, _) = host_and(1);
+        let mut a = g.pop().unwrap();
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        host.set_state(state(5.0));
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().any(|e| matches!(e, Event::State { .. })));
+        host.restarting();
+        drop(host);
+        run(&mut [&mut a], &mut clock, step, |seen| seen[0].contains(&Event::HostRestarting));
+        clock += GRACE - Duration::from_secs(1);
+        a.tick(clock);
+        assert!(!a.take_events().contains(&Event::HostGone), "not before GRACE");
+        clock += Duration::from_secs(2);
+        a.tick(clock);
+        assert!(a.take_events().contains(&Event::HostGone));
+    }
+
+    /// A Link handed over (a host's load, [`Link::hand_over`]) tells its guest it restarts
+    /// and says no goodbye; a guest's own Restarting is refused by the host's guard and
+    /// changes nothing there.
+    #[test]
+    fn a_handed_over_link_tells_its_guest_and_a_guest_cannot_say_it() {
+        let (mut host, mut g, addr) = host_and(1);
+        let mut a = g.pop().unwrap();
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        host.set_state(state(5.0));
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().any(|e| matches!(e, Event::State { .. })));
+        // The guest says it restarts: only the host may; the host's guest stays.
+        let _ = a.transport.send_to(&encode(&Msg::Restarting), addr);
+        let seen = run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().filter(|e| matches!(e, Event::State { .. })).count() >= 5);
+        assert!(!seen[0].iter().any(|e| matches!(e, Event::Left(_) | Event::Lost(_))), "{:?}", seen[0]);
+        assert!(!seen[1].contains(&Event::HostRestarting), "{:?}", seen[1]);
+
+        Link::new(host).unwrap().hand_over();
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            clock += step;
+            a.tick(clock);
+            seen.extend(a.take_events());
+            if seen.contains(&Event::HostRestarting) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(seen.contains(&Event::HostRestarting) && !seen.contains(&Event::HostGone), "{seen:?}");
     }
 
     /// A guest that stops hearing the host reports it lost, keeps saying Hello, and
