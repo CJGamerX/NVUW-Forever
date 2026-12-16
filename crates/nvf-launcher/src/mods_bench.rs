@@ -190,7 +190,7 @@ pub(crate) fn measure_home(root: &Path) -> BenchReport {
     // Stage 1b: the folder scan of `App::refresh_plugin_notes` (the app's own code; the
     // source lines of `mod-meta/<mod>/source.txt` are left out, as the synthetic home has none).
     let t1 = Instant::now();
-    let scan = scan_mod_folders(&home, &mod_rows, |_| None);
+    let scan = scan_mod_folders(&home, &mod_rows, &Default::default(), |_| None);
     let folder_scan = t1.elapsed();
     let stage1_scan_total = mod_order_read + folder_scan;
     let folder_files = &scan.folder_files;
