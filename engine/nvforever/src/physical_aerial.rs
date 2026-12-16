@@ -232,6 +232,7 @@ pub(crate) fn update_physical_aerial(
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
     cams: Query<(&GlobalTransform, &Projection, Option<&DistanceFog>), With<FlyCam>>,
     mut out: ResMut<MainPhysicalAerial>,
+    mut logged: Local<Option<medium::PhysicalAir>>,
 ) {
     let Some(sky) = sky else {
         out.active = false;
@@ -271,6 +272,11 @@ pub(crate) fn update_physical_aerial(
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let preset = medium::sky_preset(presets.as_deref(), in_studio, &sky);
     let air = medium::PhysicalAir::from_sky(&sky, extinction, fog.color.to_linear().alpha, mean_cover, preset);
+    // Once when first written, then whenever a term has moved more than 5 %.
+    if logged.as_ref().is_none_or(|last| air.moved_from(last)) {
+        info!("{}", air.log_line());
+        *logged = Some(air);
+    }
 
     out.active = true;
     out.atmo_lut = Some(lut_handle);
@@ -498,6 +504,23 @@ fn compute_physical_aerial_lut(
 mod tests {
     use super::*;
     use bevy::render::render_resource::ShaderSize;
+
+    /// The air's description is written only under Physical lighting: its writer
+    /// (`update_physical_aerial`, which fills it) is registered after the plugin's early return
+    /// for Display lighting, and nothing else of physical_aerial/medium.rs is registered (#6469).
+    #[test]
+    fn the_air_medium_is_written_only_under_physical_lighting() {
+        let src = include_str!("physical_aerial.rs").replace('\r', "");
+        let build = &src[src.find("fn build(&self, app: &mut App) {").unwrap()..];
+        let build = &build[..build.find("\n    }\n}").unwrap()];
+        let gate = build.find("if !nvf_assets::authored::physical_pbr() {\n            return;\n        }").expect("the Display lighting return");
+        let writer = build.find("update_physical_aerial").expect("the writer's registration");
+        assert!(gate < writer, "the air's writer is registered after the Display lighting return");
+        assert_eq!(build.matches("medium::").count(), 0, "nothing of the description registered elsewhere");
+        let body = &src[src.find("pub(crate) fn update_physical_aerial(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert_eq!(body.matches("medium::PhysicalAir::from_sky(").count(), 1, "the one place the air is filled");
+    }
 
     #[test]
     fn uniform_layout_is_288_bytes() {

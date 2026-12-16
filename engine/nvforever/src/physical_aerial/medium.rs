@@ -168,6 +168,39 @@ impl PhysicalAir {
         }
     }
 
+    /// The log's line: `air medium: haze land (r, g, b) clouds (r, g, b), Mie <s>/<e> per km g
+    /// <g>, km per unit <k>, mist <overcast>/<rain>/<extinction per km>/<scale height km>`. Both
+    /// haze colours on purpose: the slice that makes them one is judged from them.
+    pub(crate) fn log_line(&self) -> String {
+        let (l, c, m) = (self.haze_rgb, self.clouds.haze_rgb, self.mist);
+        format!(
+            "air medium: haze land ({:.4}, {:.4}, {:.4}) clouds ({:.4}, {:.4}, {:.4}), Mie {:.5}/{:.5} per km g {:.3}, km per unit {:.4e}, mist {:.2}/{:.2}/{:.4}/{:.2}",
+            l.x, l.y, l.z, c.x, c.y, c.z, self.mie_scattering_km, self.mie_extinction_km, self.g, self.km_per_unit, m.x, m.y, m.z, m.w
+        )
+    }
+
+    /// Whether a term of the log's line has moved more than 5 % from `last` (of the larger of
+    /// the two values, at least a small floor, so a colour near black or a mist near none does
+    /// not log every frame).
+    pub(crate) fn moved_from(&self, last: &Self) -> bool {
+        let (a, b) = (self, last);
+        let pairs = [
+            (a.haze_rgb.x, b.haze_rgb.x, 1e-3),
+            (a.haze_rgb.y, b.haze_rgb.y, 1e-3),
+            (a.haze_rgb.z, b.haze_rgb.z, 1e-3),
+            (a.clouds.haze_rgb.x, b.clouds.haze_rgb.x, 1e-3),
+            (a.clouds.haze_rgb.y, b.clouds.haze_rgb.y, 1e-3),
+            (a.clouds.haze_rgb.z, b.clouds.haze_rgb.z, 1e-3),
+            (a.mie_scattering_km, b.mie_scattering_km, 1e-5),
+            (a.g, b.g, 1e-3),
+            (a.km_per_unit, b.km_per_unit, 1e-7),
+            (a.mist.x, b.mist.x, 1e-2),
+            (a.mist.y, b.mist.y, 1e-2),
+            (a.mist.z, b.mist.z, 1e-3),
+        ];
+        pairs.iter().any(|&(x, y, floor)| (x - y).abs() > 0.05 * x.abs().max(y.abs()).max(floor))
+    }
+
     /// The aerial uniform for the main view's matrices.
     pub(crate) fn uniform(&self, world_from_clip: Mat4, unjittered_clip_from_world: Mat4) -> PhysicalAerialUniform {
         PhysicalAerialUniform {
@@ -335,6 +368,29 @@ mod tests {
             (1.15e-6, 28_000.0, 0.72, 9.0, 0.14, None),
             "the march's old literals"
         );
+    }
+
+    /// The log's line names both haze colours and the Mie terms; it is written again only once a
+    /// term has moved more than 5 %.
+    #[test]
+    fn the_air_is_logged_when_it_moves_more_than_five_percent() {
+        let s = sky(17.5, weather(1, 1, false, false, [-10.0, 200_000.0, -10.0, 150_000.0, 0.6, 0.6]));
+        let air = PhysicalAir::from_sky(&s, Vec3::new(-10.0, 200_000.0, 0.6), 1.0, 0.29, Vec2::ONE);
+        let line = air.log_line();
+        assert!(line.starts_with("air medium: haze land ("), "{line}");
+        for part in [") clouds (", "), Mie ", " per km g ", ", km per unit ", ", mist "] {
+            assert!(line.contains(part), "{line}: {part}");
+        }
+        assert!(!air.moved_from(&air));
+        let mut near = air;
+        near.clouds.haze_rgb *= 1.04;
+        assert!(!air.moved_from(&near), "4 %: no line");
+        let mut far = air;
+        far.clouds.haze_rgb.y *= 1.06;
+        assert!(air.moved_from(&far), "6 %: a line");
+        let mut mie = air;
+        mie.mie_scattering_km *= 1.2;
+        assert!(air.moved_from(&mie));
     }
 
     /// The table's Mie terms, against the shader's old arithmetic written out: the ends of the

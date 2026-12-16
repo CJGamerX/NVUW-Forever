@@ -639,6 +639,37 @@ fn every_world_material_compiles_with_physical_aerial_lut() {
     }
 }
 
+/// The air's description (nvforever physical_aerial/medium.rs, #6469) lives in the aerial
+/// uniform that `physical_aerial.wesl` declares. Display lighting's world shaders never read it:
+/// with that file replaced by a module of another shape, each composes to the same text, so
+/// Display lighting compiles the same shaders whatever the description holds.
+#[test]
+fn display_world_shaders_do_not_read_the_air_medium() {
+    const STAND_IN: &str = "// Not the aerial module: a stand-in of another shape (physical_pbr.rs test).\nstruct NvfPhysicalAerialUniform {\n    stand_in: vec4<f32>,\n}\n@group(0) @binding(53) var<uniform> nvf_aerial: NvfPhysicalAerialUniform;\n";
+    let mut real = Compiler::with_ambient_occlusion_hook();
+    let mut stand_in = Compiler::with_ambient_occlusion_hook_and_source("nvforever/physical_aerial.wesl", STAND_IN);
+    for (shader, extra) in [
+        ("nvf_assets/nif_material.wesl", &[][..]),
+        ("nvf_assets/nif_material.wesl", &["MAY_DISCARD"][..]),
+        ("nvforever/terrain.wesl", &[][..]),
+        ("nvforever/grass.wesl", &[][..]),
+        ("nvforever/tree.wesl", &["TREE_LEAVES"][..]),
+        ("bevy_pbr/render/pbr.wesl", &[][..]),
+        ("nvforever/distant_lights.wesl", &["VIEW_TRANSMISSION_TEXTURE"][..]),
+    ] {
+        for fog in [false, true] {
+            let mut defs = extra.to_vec();
+            if fog {
+                defs.push("DISTANCE_FOG");
+            }
+            let a = real.compile(shader, &defs);
+            let b = stand_in.compile(shader, &defs);
+            assert!(a.wgsl == b.wgsl, "{shader} {defs:?}: Display lighting composes the aerial module");
+            assert!(!binds(&a, 53), "{shader} {defs:?}: no aerial uniform under Display lighting");
+        }
+    }
+}
+
 /// Distant lights shader (`distant_lights.wesl`): compiles and validates across Display and
 /// Physical modes, aerial LUT on/off, depth prepass on/off and fog on/off;
 /// binds `nvf_aerial` (53) only under `NVF_PHYSICAL_PBR && NVF_AERIAL_LUT`, omits
