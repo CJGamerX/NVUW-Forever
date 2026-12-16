@@ -1464,6 +1464,30 @@ Jacobian derivatives`:
   CPU and their tests check these lines. It applies to every height map, the authored `_p` and
   game slot-3 maps alike. Drop when upstream bounds grazing parallax monotonically and handles
   UV-space anisotropy/TBN orthonormalization.
+- The same rebuild feeds the NIF main pass's other screen derivatives of the position
+  (#8261's siblings; nvf-assets `nif_material.wesl` imports `parallax_camera_relative_position`,
+  so dropping this change means giving it a copy there). [design] Each site took `dpdx`/`dpdy`
+  (or `fwidth`) of the absolute `in.world_position` and so had the same f32 steps close up; each
+  uses only the derivatives (a direction, a ratio or a cross product), in which the camera's
+  position cancels, so their meaning is unchanged: the hair strand direction (`hair_strand`,
+  into `anisotropy_T`: the strand glint, seen closest in dialogue), the iris shift
+  (`eye_iris_shift`), the mesh-to-terrain blend's face steepness and layer gradients
+  (`mesh_terrain_face_up`, `MeshTerrainInputs`), the skin, leather and weave micro normal
+  (`micro_uv_bump` and the outfit's cotangent frame), the skin curvature's screen-space
+  fallback (a mesh without `VERTEX_UVS_B`), the bounce volume's face normal (nvforever
+  `rtgi_volume.wesl` `nvf_rtgi_face`, the side `nvf_rtgi_side` moves the read to), and the soft
+  intersections' two facings (`soft_fade`: the shape's own at its frag coord, the surface
+  behind rebuilt at the prepass depth, in place of `position_ndc_to_world`). The rebuild is
+  taken once at the top of `nif_fragment`, before any discard, and only in the variants with
+  one of those sites, so every other variant composes the text it did (nvf-assets
+  `position_derivatives_are_camera_relative`, nvf-shader-tests `camera_relative_derivatives.rs`).
+  [observed in code] Every view these materials draw in renders with the vertex stage's own
+  `clip_from_world` (no NIF vertex shader of NVForever's; the first-person arms take their 55
+  degrees by being scaled in the world, nvforever `player_body.rs` `arms_magnification`, and
+  their depth squeeze is written by the fragment, so `in.position.z` is the camera's), and the
+  rebuild reads that view's own uniform: the water reflection, scope, lens, scene-cube and extra
+  cameras alike. [hypothesis] Not seen on screen yet: the hair glint and the micro normal close
+  up should lose blocks of a pixel or two at Mojave coordinates.
 
 Two guards in the same file (#2979): `sample_depth_map` holds the sampled height to 0..1
 before the inversion (`1.0 - clamp(r, 0.0, 1.0)`, comment `NVForever height range`), so a

@@ -212,7 +212,9 @@ fn faithful_keeps_its_composed_text() {
     // for #5647, whose display-patched pbr_lighting (the flashlight's near ramp) the harness now composes and whose display sum carries its own copy of the ramp,
     // and for #8229, whose monotonic grazing denominator and smooth-normal UV Jacobian update vendored `parallax_mapping.wesl` and `pbr_fragment.wesl`,
     // and for #8261, whose only change to the composed text is the parallax Jacobian's camera-relative position rebuild in vendored
-    // `pbr_fragment.wesl` (`parallax_camera_relative_position`, the derivatives no longer taken of `in.world_position`)), with the four sets of definitions
+    // `pbr_fragment.wesl` (`parallax_camera_relative_position`, the derivatives no longer taken of `in.world_position`),
+    // and for #8261's siblings, whose only change to these four is the bounce volume's face taken of that rebuild
+    // (nif_material.wesl `camera_p`, `nvf_rtgi_face(camera_p)`, under NVF_RTGI_VOLUME)), with the four sets of definitions
     // below. Sorting removes cache traversal order. Every mismatch is said at once, with the
     // value the base gives, so a moved base is pinned again in one run.
     let mut wrong = Vec::new();

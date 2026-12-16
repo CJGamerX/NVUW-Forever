@@ -3198,4 +3198,134 @@ mod tests {
             assert!(!has_ao(&d), "{key:?} must stay without AO");
         }
     }
+
+    /// An `@if` condition of nif_material.wesl (`!`, `&&`, `||`, brackets, def names) under
+    /// the defs in `on`.
+    fn gate_holds(gate: &str, on: &[&str]) -> bool {
+        fn or(t: &mut std::iter::Peekable<std::vec::IntoIter<String>>, on: &[&str]) -> bool {
+            let mut v = and(t, on);
+            while t.peek().is_some_and(|x| x == "||") {
+                t.next();
+                v |= and(t, on);
+            }
+            v
+        }
+        fn and(t: &mut std::iter::Peekable<std::vec::IntoIter<String>>, on: &[&str]) -> bool {
+            let mut v = not(t, on);
+            while t.peek().is_some_and(|x| x == "&&") {
+                t.next();
+                v &= not(t, on);
+            }
+            v
+        }
+        fn not(t: &mut std::iter::Peekable<std::vec::IntoIter<String>>, on: &[&str]) -> bool {
+            match t.next().expect("a term").as_str() {
+                "!" => !not(t, on),
+                "(" => {
+                    let v = or(t, on);
+                    assert_eq!(t.next().as_deref(), Some(")"));
+                    v
+                }
+                name => on.contains(&name),
+            }
+        }
+        let spaced = gate.replace('(', " ( ").replace(')', " ) ").replace('!', " ! ");
+        let mut tokens = spaced.split_whitespace().map(str::to_owned).collect::<Vec<_>>().into_iter().peekable();
+        let v = or(&mut tokens, on);
+        assert!(tokens.next().is_none(), "{gate}: read to its end");
+        v
+    }
+
+    /// #8261's siblings: every screen derivative of the fragment's position in the NIF main
+    /// pass is taken of the camera-relative rebuild (bevy_pbr pbr_fragment.wesl
+    /// `parallax_camera_relative_position`), not of the absolute f32 `in.world_position`, whose
+    /// steps (0.0078 units at x ~ 70,000) are a large share of a close-up pixel's footprint:
+    /// the hair strand direction, the iris shift, the mesh-to-terrain blend's steepness fade and
+    /// gradients, the skin, leather and weave micro normal, the skin curvature's fallback, the
+    /// bounce volume's face and the soft fade's two facings. The rebuild is taken once, before
+    /// any discard, and only in the variants that take one of these derivatives: its gate is
+    /// exactly the union of theirs (every def combination is tried), so every other variant
+    /// composes the text it did.
+    #[test]
+    fn position_derivatives_are_camera_relative() {
+        let shader = include_str!("nif_material.wesl").replace("\r\n", "\n");
+        for absolute in ["dpdx(in.world_position", "dpdy(in.world_position", "fwidth(in.world_position", "dpdx(world_pos", "dpdy(world_pos", "position_ndc_to_world"] {
+            assert!(!shader.contains(absolute), "#8261: {absolute}");
+        }
+        // The condition of the `@if(...)` the statement's line starts with, to its matching bracket.
+        let gate_of = |statement: &str| -> String {
+            let line = shader.lines().map(str::trim).find(|l| l.contains(statement)).unwrap_or_else(|| panic!("{statement}"));
+            let inner = line.strip_prefix("@if(").unwrap_or_else(|| panic!("{statement}: no gate"));
+            let mut depth = 1;
+            let end = inner
+                .char_indices()
+                .find(|&(_, c)| {
+                    depth += match c { '(' => 1, ')' => -1, _ => 0 };
+                    depth == 0
+                })
+                .unwrap_or_else(|| panic!("{statement}: the gate's end"))
+                .0;
+            assert!(inner[end + 1..].contains(statement), "{statement}: on the gate's line");
+            inner[..end].to_owned()
+        };
+        let rebuild = "let camera_p = parallax_camera_relative_position(in.position);";
+        assert_eq!(shader.matches(rebuild).count(), 1);
+        let sites = [
+            "let terrain_wdx = dpdx(camera_p);",
+            "let terrain_wdy = dpdy(camera_p);",
+            "nvf_rtgi_face(camera_p);",
+            "let skin_curv_raw = length(fwidth(skin_n_unit)) / max(length(fwidth(camera_p)), 1e-4);",
+            "let eye_shift = eye_iris_shift(in.uv, dpdx(camera_p), dpdy(camera_p), dpdx(in.uv), dpdy(in.uv), select(-eye_n, eye_n, is_front), eye_v);",
+            "let hair_dp_dx = dpdx(camera_p);",
+            "let hair_dp_dy = dpdy(camera_p);",
+            "let detail_dp_dx = dpdx(camera_p);",
+            "let detail_dp_dy = dpdy(camera_p);",
+        ];
+        // Taken where the other derivatives are: nif_fragment's top level, before the
+        // visibility dither, every discard and every block; each site after it.
+        let fragment = shader.find("\nfn nif_fragment(").expect("nif_fragment");
+        let opening = ") -> FragmentOutput {";
+        let body = &shader[fragment + shader[fragment..].find(opening).unwrap() + opening.len()..];
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("nif_fragment: {needle}"));
+        let taken = at(rebuild);
+        for later in ["visibility_range_dither(in.position", "discard;", "{"] {
+            assert!(taken < at(later), "the rebuild before {later}");
+        }
+        for site in sites {
+            assert!(taken < at(site) && at(site) < at("discard;"), "{site}: after the rebuild, before any discard");
+            assert_eq!(shader.matches(site).count(), 1, "{site}");
+        }
+        let code_uses: usize = shader.lines().filter(|l| !l.trim_start().starts_with("//")).map(|l| l.matches("camera_p").count()).sum();
+        assert_eq!(code_uses, 1 + 9 + 1, "camera_p: its one statement and the sites' uses (the iris shift's two in one), no other");
+        // The soft fade's facings: the surface behind at the prepass depth, the shape's own at
+        // its frag coord, both camera-relative.
+        let soft = &shader[shader.find("fn soft_fade(").expect("soft_fade")..];
+        let soft = &soft[..soft.find("\n}\n").expect("its end")];
+        for statement in [
+            "let scene = parallax_camera_relative_position(vec4(frag_coord.xy, max(depth, 1e-7), 1.0));",
+            "let own = parallax_camera_relative_position(frag_coord);",
+            "let scene_n = cross(dpdx(scene), dpdy(scene));",
+            "let own_n = cross(dpdx(own), dpdy(own));",
+        ] {
+            assert!(soft.contains(statement), "{statement}");
+            assert_eq!(gate_of(statement), "!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS", "{statement}");
+        }
+        // The gates: the rebuild exists exactly where a site uses it, the import exactly where
+        // the rebuild or the soft fade's facings do.
+        let import = gate_of("import bevy_pbr::render::pbr_fragment::parallax_camera_relative_position;");
+        let own_gate = gate_of(rebuild);
+        let site_gates: Vec<String> = sites.iter().map(|&s| gate_of(s)).collect();
+        let soft_gate = gate_of("let own = parallax_camera_relative_position(frag_coord);");
+        let defs = ["PREPASS_PIPELINE", "MESH_TERRAIN_BLEND", "NVF_RTGI_VOLUME", "NVF_SKIN_SSS", "NVF_EYE", "NVF_HAIR", "NVF_OUTFIT", "VERTEX_UVS_A", "VERTEX_UVS_B", "NVF_SOFT_FADE", "DEPTH_PREPASS"];
+        for bits in 0u32..1 << defs.len() {
+            let on: Vec<&str> = defs.iter().enumerate().filter(|&(i, _)| bits & (1u32 << i) != 0).map(|(_, d)| *d).collect();
+            let used = site_gates.iter().any(|g| gate_holds(g, &on));
+            assert_eq!(gate_holds(&own_gate, &on), used, "{on:?}: the rebuild where a site uses it, and only there");
+            assert_eq!(gate_holds(&import, &on), used || gate_holds(&soft_gate, &on), "{on:?}: the import");
+        }
+        // None of the defs: no rebuild, no import (the default variants' text is unchanged;
+        // nvf-shader-tests camera_relative_derivatives.rs composes it).
+        assert!(!gate_holds(&import, &["VERTEX_UVS_A", "VERTEX_UVS_B", "DEPTH_PREPASS"]));
+        assert!(gate_holds("!A && (B || (C && !D))", &["B"]) && !gate_holds("!A && (B || (C && !D))", &["A", "B"]) && !gate_holds("(C && !D)", &["C", "D"]));
+    }
 }
