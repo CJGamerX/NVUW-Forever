@@ -365,6 +365,11 @@ to the player.
   under a holder of their own that swings, a rigged one's root swings. [owner
   2026-12-15: the town houses' doors did not move when only models with the sequences
   and a rig were asked]
+- The hinge is the frame edge away from the handle, which the model shows as the
+  thickest slice across its width (`nvgoodspringshomeextdoor.nif`: a knob 7.1 units out
+  of one face, the leaf centred on its origin); with no clear handle, the edge nearest
+  the model's origin (the animated house doors' origin is at their hinge). [design,
+  #8227]
 - The swing touches nothing else: not the door's open state, its collision bodies, the
   simulation (`nvf_play::doors::Doors`), its locks or its sounds. §2's rule that
   teleport doors stay static is otherwise unchanged; this pose is the one exception,

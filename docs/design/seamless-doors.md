@@ -220,9 +220,12 @@ the model: a door with or without an "Open" sequence moves the same way, and no 
 it is posed. Outward because the far side is not drawn: an inward crack showed black
 through the gap and the leaf clipping its frame [owner 2026-12-15]. It never touches
 the door's open state, its collision bodies, the simulation, `nvf_play::doors::Doors`,
-its locks or its sounds, and the door is closed again from the swap on. Which edge is
-the hinge is a guess (the data does not say): on a door that hinges on the other edge
-the crack opens at its hinge side instead, still a crack [design, #8227].
+its locks or its sounds, and the door is closed again from the swap on. The hinge is the
+frame edge away from the door's handle, found in its model as the slice across its width
+where it is thickest (a knob or lever stands out of the leaf: nvf-assets
+`PreparedModel::handle`); a model with no clear handle hinges on the edge nearest its
+origin (an animated door's origin is at its hinge) [design, #8227; the owner, 2026-12-15:
+doors opened from their handle side].
 
 While a black holds (from E, or from a cut found not drawn, until the black starts to
 clear: `Crossing::holds_world`) the game is held as behind a loading screen: its clock
@@ -388,9 +391,9 @@ All [design, #5771]; `AJAR_SECS`, `AJAR_FADE_FROM`, `AJAR_FADE_SECS` and `LEAF_A
 - Co-op sessions keep the loading screens. [owner 2026-12-04]
 - A load door without bounds (a DOOR record with no OBND whose model has none) gets
   the fade with no door motion under Fade, door opens a little. [design, #8227]
-- Which edge of the opening is the hinge is not in the data: the swing is about one
-  fixed edge of the frame, so on a door hinged on the other edge the crack opens at
-  its hinge side. [design, #8227]
+- A door whose model shows no clear handle (no slice clearly thicker than the leaf)
+  and whose origin is at the leaf's middle can hinge on the wrong edge: the crack then
+  opens at the handle side. [design, #8227]
 - Doors already drawn when the Door transition row is switched to Fade, door opens a
   little swing once their cell streams again; until then they stand as drawn.
   [design, #8227]
