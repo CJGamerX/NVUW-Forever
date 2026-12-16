@@ -1,7 +1,7 @@
 //! Repository catalogs and the launcher-owned code-mod install boundary.
 
 mod install;
-pub(crate) use install::{has_package_manifests, lock as lock_home};
+pub(crate) use install::{has_package_manifests, lock as lock_home, metadata as checked_metadata};
 mod version;
 pub(crate) mod view;
 
@@ -221,6 +221,11 @@ fn add_source(input: &str) -> Result<Repo, String> {
     let repo = query.strip_prefix("github=").unwrap_or_default();
     // The only encoded character needed by this query is the repository separator.
     repo.replace("%2F", "/").replace("%2f", "/").try_into()
+}
+
+pub(crate) fn writable_home(home: &fnv_install::EngineHome) -> bool {
+    let ini = std::fs::read_to_string(home.config_file()).unwrap_or_default();
+    fnv_install::guard_write(&home.root, install::game_install(&ini).as_ref()).is_ok()
 }
 
 pub(crate) fn cli_source(
