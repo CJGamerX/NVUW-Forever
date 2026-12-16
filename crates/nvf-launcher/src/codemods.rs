@@ -139,6 +139,10 @@ const PERMISSION_KINDS: &[(&str, Group, bool)] = {
         ("physics.rig", Game, true),
         ("debug.draw", Looks, false),
         ("anim.assets", Looks, false),
+        ("audio.radio", Looks, false),
+        ("combat.vats", Game, true),
+        ("camera.cinematic", Looks, false),
+        ("world.destruct", Game, true),
     ]
 };
 
