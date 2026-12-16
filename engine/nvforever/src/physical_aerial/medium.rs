@@ -112,19 +112,34 @@ pub(crate) struct PhysicalAir {
     pub(crate) low_air_along_ray: bool,
 }
 
-/// The aid's value (`NVF_PLAY_DEBUG_LOW_AIR`): `0` (spaces trimmed) the old far air floor, by the
-/// end's height alone; anything else, or none, the low air gathered along the ray.
-pub(crate) fn parse_low_air(text: Option<&str>) -> bool {
-    text.is_none_or(|t| t.trim() != "0")
+/// The aid's value (`NVF_PLAY_DEBUG_LOW_AIR`, spaces trimmed, read as a number): exactly 0 (`0`,
+/// `0.0`) `Some(false)`, the old far air floor by the end's height alone; 1 (and unset)
+/// `Some(true)`, the low air gathered along the ray; anything else `None`, not understood (the
+/// look stays on and the caller warns).
+pub(crate) fn parse_low_air(text: Option<&str>) -> Option<bool> {
+    let Some(text) = text else { return Some(true) };
+    match text.trim().parse::<f32>() {
+        Ok(v) if v == 0.0 => Some(false),
+        Ok(v) if v == 1.0 => Some(true),
+        _ => None,
+    }
 }
 
 /// Whether the far air floor gathers the low air along a rising ray this run: always in a build
 /// without developer aids; `NVF_PLAY_DEBUG_LOW_AIR=0` turns it off in one that has them, for
-/// before/after stills on one executable (read once; logged when off).
+/// before/after stills on one executable (read once; logged when off, warned when the value is
+/// not 0 or 1).
 pub(crate) fn low_air_along_ray() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_low_air(crate::dev_aids::var("NVF_PLAY_DEBUG_LOW_AIR").as_deref());
+        let text = crate::dev_aids::var("NVF_PLAY_DEBUG_LOW_AIR");
+        let on = parse_low_air(text.as_deref()).unwrap_or_else(|| {
+            warn!(
+                "NVF_PLAY_DEBUG_LOW_AIR={:?}: only 0 (the old far air floor) and 1 (the default) are understood; the low air along the ray stays on",
+                text.as_deref().unwrap_or_default()
+            );
+            true
+        });
         if !on {
             info!("air medium: the far air floor by the end's height alone, as before the low air along the ray (NVF_PLAY_DEBUG_LOW_AIR=0)");
         }
@@ -469,17 +484,23 @@ mod tests {
         );
     }
 
-    /// The comparison switch (`NVF_PLAY_DEBUG_LOW_AIR`): only `0` turns the low air along the
-    /// ray off; unset (and every build without developer aids, where the aid reads as unset)
-    /// keeps the look on. It is read through the developer aids alone.
+    /// The comparison switch (`NVF_PLAY_DEBUG_LOW_AIR`): only a value of exactly 0 turns the low
+    /// air along the ray off; 1 and unset (and every build without developer aids, where the aid
+    /// reads as unset) keep the look on; any other value is not understood (on, with a warning).
+    /// It is read through the developer aids alone.
     #[test]
     fn the_low_air_switch_is_on_unless_the_aid_says_0() {
-        assert!(parse_low_air(None), "unset: on");
-        for off in ["0", " 0 ", "0\n"] {
-            assert!(!parse_low_air(Some(off)), "{off:?}: off");
+        assert_eq!(parse_low_air(None), Some(true), "unset: on");
+        for off in ["0", " 0 ", "0\n", "0.0", "00", "-0"] {
+            assert_eq!(parse_low_air(Some(off)), Some(false), "{off:?}: exactly zero, off");
         }
-        for on in ["1", "", "off", "00", "0.0", "yes"] {
-            assert!(parse_low_air(Some(on)), "{on:?}: on");
+        for on in ["1", " 1 ", "1.0"] {
+            assert_eq!(parse_low_air(Some(on)), Some(true), "{on:?}: on");
+        }
+        // A depth (as a trial's variable of this name took), a word or nothing is not understood:
+        // the look stays on with a warning.
+        for unknown in ["", "off", "yes", "2.5", "0.5", "1.75", "3", "NaN"] {
+            assert_eq!(parse_low_air(Some(unknown)), None, "{unknown:?}: not understood");
         }
         let src = include_str!("medium.rs").replace('\r', "");
         let read = ["crate::dev_aids::var(\"NVF_PLAY_DEBUG_", "LOW_AIR\")"].concat();

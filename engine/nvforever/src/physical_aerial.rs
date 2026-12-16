@@ -770,6 +770,17 @@ mod tests {
         assert_eq!(src.matches(&gather).count(), 1, "the gathering, once");
         assert!(at(gate) < at("for(varz:u32=0u;z<LUT_Z;z++){"), "the gate is set before the slices");
         assert!(at(old) < at(&gather) && at(&gather) < at(light), "old floor, then the gathering, then the added light");
+        // `mid_rise` is the middle of this slice, (prev_d + cur_d) / 2: it rests on the slice's
+        // end and length as the march defines them, and on `prev_d` having moved to this
+        // slice's end before the floor (`cur_d - 0.5 * seg_d`, not `prev_d`, is read there).
+        let cur_d = "letw_end=(f32(z)+0.5)/f32(LUT_Z);letcur_d=d_max*w_end*w_end;";
+        let seg_d = "letseg_d=max(cur_d-prev_d,0.0);";
+        let advance = "prev_d=cur_d;";
+        for line in [cur_d, seg_d, advance] {
+            assert_eq!(src.matches(line).count(), 1, "shader, once: {line}");
+        }
+        let floor = at("letfloor_fog_t=");
+        assert!(at(cur_d) < at(seg_d) && at(seg_d) < at(advance) && at(advance) < floor, "cur_d, seg_d, then prev_d = cur_d, all before the floor");
     }
 
     /// With NVWastelandClear's fog (near -10, far 200,000, power 0.6) and an aerial scale of

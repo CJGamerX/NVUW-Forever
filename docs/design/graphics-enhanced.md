@@ -5948,9 +5948,10 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
   *Low air along a rising ray* (#6469, [design]): the floor's low-air weight used to be
   taken at the end of the sightline alone (`low_air` by the end's rise above the eye), so a
   ray whose end climbed out of the low air lost its whole floor, however much low air it
-  had crossed first: a low cloud above a far ridge kept its full contrast against the sky
-  while the ridge below it was hazed [documented: the shader's arithmetic before this
-  change]. Now, for a ray that rises, the table gathers the floor slice by slice: across
+  had crossed first [documented: the shader's arithmetic before this change]; in pictures,
+  a low cloud above a far ridge kept its contrast against the sky while the ridge below it
+  was hazed [observed: in a trial build, see below]. Now, for a ray that rises, the table
+  gathers the floor slice by slice: across
   each of its 32 distance slices only the increase of the weather's level (the fog curve
   times its alpha, `AIR_FLOOR_SHARE` and the 30,000 to 80,000 unit ramp) is weighted by the
   low air at that slice's middle and added to what the ray gathered before; the sum is held
@@ -5962,20 +5963,29 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
   added only for the extra extinction needed to reach it, as before. Level and falling rays
   take the old line unchanged (their every slice is in the low air already). The layer's
   depth is the existing one (the rise constants used as they are) [design: chosen by
-  picture over the layer 1.75 and 3 times as deep, which took too much of the shade out of
-  nearby cloud banks]. Its scope is the one outdoor
+  picture over the layer 1.75 and 3 times as deep; in the trial the deeper layers took
+  almost nothing more from the small low bank and took contrast mostly out of the larger,
+  higher cloud bank]. Its scope is the one outdoor
   Physical table, in every worldspace, read alike by the land (`physical_aerial.wesl`) and
   the clouds (`medium_trace.wesl` `medium_apply_aerial`, whose coverage weighting is
-  unchanged); only the Mojave was looked at. In a trial build on one noon view, the
-  display-luma spread (90th minus 10th percentile, 0-255) in fixed rectangles went from
-  27.6 to 20.8 on a small cloud bank above the ridge and from 95.3 to 87.9 on the large
-  bank, with the distant ridge and the foreground unchanged [observed: a trial build of the
-  same arithmetic, not a measurement of this code]. Known limits: the water's mirror has
+  unchanged); only the Mojave was looked at. The light the floor adds is the land's haze
+  colour (`weather_fog`, above), so higher clouds that used to get no floor now fade toward
+  the land's colour; that was looked at only at noon, not at dusk or by night. In a trial
+  build on one noon view, the display-luma spread (90th minus 10th percentile, 0-255) in
+  fixed rectangles went from 27.6 to 20.8 on a small cloud bank above the ridge and from
+  95.3 to 87.9 on the large bank, with the distant ridge and the foreground unchanged
+  [observed: a trial build of the same arithmetic on another tree, with the cloud height at
+  2.5 times the default and developer lab settings for the cloud light; not a measurement
+  of this code]. The shipped cloud height is the default (1 times), where lower clouds sit
+  on flatter rays that the old floor already covered in part, so the effect there is
+  likely smaller [hypothesis]: the approved look has not been seen at the shipped cloud
+  height. Known limits: the water's mirror has
   its own distance fade and does not read this table, so reflected clouds keep the old
   contrast; wind-blown dust, when it comes, must not count this baseline haze twice
   [hypothesis]. Developer-aid builds turn it off with `NVF_PLAY_DEBUG_LOW_AIR=0` (the old
-  floor, bit for bit, for before/after stills on one executable; logged once); a build
-  without the aids always has it on.
+  floor, bit for bit, for before/after stills on one executable; logged once; `1` is the
+  default, and any other value is warned about once and leaves it on); a build without the
+  aids always has it on.
 - *The air's description* (#6469 slice 1a, [design]): every input of the aerial table and
   the terms the archetype clouds add to the air on their own are filled once a frame in one
   place, physical_aerial/medium.rs `PhysicalAir::from_sky`, called from
