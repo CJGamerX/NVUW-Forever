@@ -197,6 +197,7 @@ mod atmo_luts;
 mod cloud_archetypes;
 mod physical_aerial;
 mod physical_aerial_hook;
+mod environment_light;
 mod physical_ibl;
 mod lut;
 mod tone_presets;
