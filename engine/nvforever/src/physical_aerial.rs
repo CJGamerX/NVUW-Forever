@@ -13,7 +13,7 @@
 //!   volumetric clouds (`@group(1)` on `medium_trace.wesl`) sample the exact same 3D LUT so
 //!   clouds, distant ridges, and the physical sky horizon converge seamlessly.
 
-use crate::atmo_luts::{AtmoLutState, ATMO_H0};
+use crate::atmo_luts::AtmoLutState;
 use crate::fly::FlyCam;
 use crate::sky::SkyState;
 use bevy::asset::{embedded_asset, load_internal_asset, uuid_handle};
@@ -39,6 +39,8 @@ use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderStartup, R
 use bevy::shader::Shader;
 use fnv_world::sky::smoothstep;
 use std::sync::atomic::{AtomicU8, Ordering};
+
+mod medium;
 
 /// Frustum aerial LUT dimensions (`32 × 16 × 32` `Rgba16Float`, 128 KiB VRAM).
 pub const AERIAL_LUT_X: u32 = 32;
@@ -248,55 +250,17 @@ pub(crate) fn update_physical_aerial(
     let world_from_clip = rot * clip_from_view.inverse();
     let unjittered_clip_from_world = clip_from_view * transform.to_matrix().inverse();
 
-    let clearness = sky.physical_sky_clearness();
-    let phys_weight = smoothstep(0.10, 0.85, clearness);
-    let sun_dir = sky.sun_dir().normalize_or(Vec3::Y);
-    let fog_near = extinction.x;
-    let fog_far = extinction.y.max(fog_near + 1.0);
-    let fog_power = extinction.z.max(0.01);
-    let fog_alpha = fog.color.to_linear().alpha.clamp(0.0, 1.0);
-    let weather_fog_rgb = Vec3::from_array(sky.physical_horizon_color());
+    // The air's one description (physical_aerial/medium.rs, #6469): the camera's fog, the
+    // clouds' cover and the visual preset's sky terms, as sky.rs `update_sky` takes them outdoors
+    // for the fog colour; `(1, 1)` without a preset and in the creator's studio.
     let mean_cover = cover.as_deref().and_then(|p| p.0.as_ref()).map_or(0.0, |c| c.mean_cover.clamp(0.0, 1.0));
-    let mist_cur = mist_params(
-        clearness,
-        mean_cover,
-        sky.weather.classification,
-        sky.weather.rainy,
-        sky.weather.precipitation_model.is_some(),
-    );
-    let mist = if let Some(prev) = sky.look.prev.as_ref().filter(|_| sky.look.fade < 1.0) {
-        let mist_prev = mist_params(
-            clearness,
-            mean_cover,
-            prev.classification,
-            prev.rainy,
-            prev.precipitation_model.is_some(),
-        );
-        mist_prev.lerp(mist_cur, sky.look.fade.clamp(0.0, 1.0))
-    } else {
-        mist_cur
-    };
-    // The visual preset's sky brightness and saturation, as sky.rs `update_sky` takes them
-    // outdoors for the fog colour; `(1, 1)` without a preset and in the creator's studio.
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
-    let preset = presets.as_deref().map_or(Vec4::new(1.0, 1.0, 0.0, 0.0), |t| {
-        let v = t.effective_values(in_studio);
-        let sun_elev = sky.sun_elevation();
-        Vec4::new(v.lighting.resolve(false, sun_elev).sky, v.atmosphere.resolve(false, sun_elev).sky_saturation, 0.0, 0.0)
-    });
+    let preset = medium::sky_preset(presets.as_deref(), in_studio, &sky);
+    let air = medium::PhysicalAir::from_sky(&sky, extinction, fog.color.to_linear().alpha, mean_cover, preset);
 
     out.active = true;
     out.atmo_lut = Some(lut_handle);
-    out.uniform = PhysicalAerialUniform {
-        world_from_clip,
-        unjittered_clip_from_world,
-        sun_dir: sun_dir.extend(clearness),
-        params: Vec4::new(AERIAL_MAX_DISTANCE, effective_km_per_unit(fog_far), phys_weight, fog_alpha),
-        weather_fog: weather_fog_rgb.extend(fog_near),
-        weather_range: Vec4::new(fog_far, fog_power, ATMO_H0, 1.0),
-        mist,
-        preset,
-    };
+    out.uniform = air.uniform(world_from_clip, unjittered_clip_from_world);
 }
 
 #[derive(Resource, Default)]

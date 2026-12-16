@@ -3888,6 +3888,55 @@ fn fine_terms_logging(sky: &crate::sky::SkyState) -> bool {
     sky.look.stretched && sky.look.prev.is_some()
 }
 
+/// Phase- and MoonlightNVSE-modulated lunar illumination weight of the archetype clouds (full
+/// moon 1.0, new moon 0.18; 0.12 without a moon).
+fn archetype_moon_weight(sky: &crate::sky::SkyState) -> f32 {
+    if sky.climate.has_moon() {
+        let lit = crate::night_sky::lit_share(sky.moon_phase());
+        ((0.18 + 0.82 * lit) * sky.moon_brightness_multiplier()).clamp(0.0, 2.0)
+    } else {
+        0.12
+    }
+}
+
+/// Atmospheric Rayleigh scatter of moonlight at night (matching the night sky dome so shadowed
+/// cloud cores stay velvety midnight slate-blue instead of crushing to pitch black).
+fn archetype_lunar_sky(sun_dir: Vec3, daylight_sun: [f32; 3], moon_phase_w: f32) -> Vec3 {
+    let night_moon_w = smoothstep(-0.085, -0.14, sun_dir.y);
+    Vec3::from_array(daylight_sun) * (0.15 * moon_phase_w * night_moon_w)
+}
+
+/// The archetype clouds' horizon sky colour (`CloudArchetypeUniform::sky_horizon` rgb, before
+/// a visual preset's grade, which the march applies): the physical dome across the sun, at a low
+/// sun leaning toward the dome toward the sun, plus the moonlit sky's share at night. The cloud
+/// uniform's writer and the physical air's description (physical_aerial/medium.rs `CloudAir`,
+/// the far clouds' haze) take it from here, so the two are the same value [design, #6469].
+pub(crate) fn archetype_sky_horizon(sky: &crate::sky::SkyState) -> Vec3 {
+    let sun_dir = sky.sun_dir().normalize_or(Vec3::Y);
+    archetype_sky_horizon_from(sky, sun_dir, &sky.physical_cloud_light(), sky.sky_scale(), archetype_moon_weight(sky))
+}
+
+/// [`archetype_sky_horizon`] from the terms the cloud uniform's writer has already read.
+fn archetype_sky_horizon_from(
+    sky: &crate::sky::SkyState,
+    sun_dir: Vec3,
+    daylight: &crate::sky::CloudDaylight,
+    sky_scale: f32,
+    moon_phase_w: f32,
+) -> Vec3 {
+    let across_horizon = Vec3::from_array(daylight.horizon) * sky_scale;
+    // At low sun / twilight, sample the engine's own physical sky toward the setting sun so
+    // cloud undersides naturally pick up the crimson/coral/magenta sunset horizon glow.
+    let low_glow = smoothstep(0.28, -0.01, sun_dir.y) * smoothstep(-0.10, -0.04, sun_dir.y);
+    let sun_horiz_dir = (Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or(Vec3::X) * 0.995 + Vec3::Y * 0.095).normalize();
+    let sunward_horizon = Vec3::from_array(sky.physical_dome(
+        sky.color(fnv_world::sky::ColorType::Horizon),
+        sun_horiz_dir,
+    )) * sky_scale;
+    let sky_horizon_raw = across_horizon.lerp(sunward_horizon, 0.70 * low_glow);
+    sky_horizon_raw + archetype_lunar_sky(sun_dir, daylight.sun, moon_phase_w) * 1.15
+}
+
 #[allow(clippy::too_many_arguments)]
 fn update_cloud_archetype_uniform(
     sky: Option<Res<crate::sky::SkyState>>,
@@ -3951,13 +4000,7 @@ fn update_cloud_archetype_uniform(
 
     let daylight = sky.physical_cloud_light();
     let sky_scale = sky.sky_scale();
-    // Phase- and MoonlightNVSE-modulated lunar illumination weight (full moon 1.0, new moon 0.18).
-    let moon_phase_w = if sky.climate.has_moon() {
-        let lit = crate::night_sky::lit_share(sky.moon_phase());
-        ((0.18 + 0.82 * lit) * sky.moon_brightness_multiplier()).clamp(0.0, 2.0)
-    } else {
-        0.12
-    };
+    let moon_phase_w = archetype_moon_weight(&sky);
     // The light turns from the sun's side to the moon's at sun y -0.085: it fades to nothing
     // there and back, so the turn is never seen as a jump [design].
     let turn_fade = smoothstep(0.0, 0.03, (sun_dir.y + 0.085).abs());
@@ -3981,25 +4024,13 @@ fn update_cloud_archetype_uniform(
         Vec3::from_array(daylight.sun) * (0.56 * moon_phase_w * cloud_lab().night) * turn_fade
     };
     let sky_upper_raw = Vec3::from_array(daylight.upper) * sky_scale;
-    let across_horizon = Vec3::from_array(daylight.horizon) * sky_scale;
-    // At low sun / twilight, sample the engine's own physical sky toward the setting sun so
-    // cloud undersides naturally pick up the crimson/coral/magenta sunset horizon glow.
-    let low_glow = smoothstep(0.28, -0.01, sun_dir.y) * smoothstep(-0.10, -0.04, sun_dir.y);
-    let sun_horiz_dir = (Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize_or(Vec3::X) * 0.995 + Vec3::Y * 0.095).normalize();
-    let sunward_horizon = Vec3::from_array(sky.physical_dome(
-        sky.color(fnv_world::sky::ColorType::Horizon),
-        sun_horiz_dir,
-    )) * sky_scale;
-    let sky_horizon_raw = across_horizon.lerp(sunward_horizon, 0.70 * low_glow);
-    // Atmospheric Rayleigh scatter of moonlight at night (matching the night sky dome so shadowed
-    // cloud cores stay velvety midnight slate-blue instead of crushing to pitch black).
-    let night_moon_w = smoothstep(-0.085, -0.14, sun_dir.y);
-    let lunar_sky = Vec3::from_array(daylight.sun) * (0.15 * moon_phase_w * night_moon_w);
+    let lunar_sky = archetype_lunar_sky(sun_dir, daylight.sun, moon_phase_w);
     // The clouds take the sun's and the sky's own colours at every hour (no fixed tints): the
     // weather and the sky model set them, a visual preset may change them.
     let sun_rgb = cloud_sun_rgb;
     let sky_upper = sky_upper_raw + lunar_sky * 0.85;
-    let sky_horizon = sky_horizon_raw + lunar_sky * 1.15;
+    // The physical air's description reads the same colour (physical_aerial/medium.rs `CloudAir`).
+    let sky_horizon = archetype_sky_horizon_from(&sky, sun_dir, &daylight, sky_scale, moon_phase_w);
     // Warm Mojave sand/red-rock desert ground bounce under clouds (never cold blue-grey!).
     let mojave_albedo = Vec3::new(0.36, 0.27, 0.19);
     let ground_bounce = mojave_albedo * (sun_rgb * sun_dir.y.max(0.08) * 0.95 + sky_horizon * 0.58);
