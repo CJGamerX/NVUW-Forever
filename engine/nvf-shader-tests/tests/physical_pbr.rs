@@ -683,8 +683,8 @@ fn first_difference(a: &str, b: &str) -> String {
 /// uniform that `physical_aerial.wesl` declares. Display lighting's world shaders never import
 /// that module (only the physical aerial hook, distant_lights.wesl under `NVF_PHYSICAL_PBR &&
 /// NVF_AERIAL_LUT` and the cloud trace do): with the file replaced by a module of another shape
-/// each composes to the same declarations (compared in sorted order: the WESL compiler may link
-/// whole modules in another order on each composition, see [`declarations`]), none of the
+/// each composes to the same lines (compared in sorted order: the WESL compiler may link modules
+/// and their items in another order on each composition), none of the
 /// uniform's fields or the stand-in's appears in the text, and binding 53 is not declared.
 #[test]
 fn display_world_shaders_do_not_read_the_air_medium() {
@@ -707,16 +707,18 @@ fn display_world_shaders_do_not_read_the_air_medium() {
             }
             let a = real.compile(shader, &defs);
             let b = stand_in.compile(shader, &defs);
-            let (da, db) = (declarations(&a.wgsl), declarations(&b.wgsl));
-            if da != db {
-                let i = da.iter().zip(&db).position(|(x, y)| x != y).unwrap_or(da.len().min(db.len()));
+            // Line by line in sorted order: the WESL compiler links modules, and items inside them,
+            // in an order that can change from one composition to the next, so only the set of
+            // lines is compared (seen on a run: the same 564 lines and 26,620 bytes in two orders).
+            let (mut la, mut lb): (Vec<&str>, Vec<&str>) = (a.wgsl.lines().collect(), b.wgsl.lines().collect());
+            la.sort_unstable();
+            lb.sort_unstable();
+            if la != lb {
                 panic!(
-                    "{shader} {defs:?}: Display lighting composes other declarations with the aerial module replaced; {}; first differing declaration ({} and {} declarations): {:?} against {:?}",
+                    "{shader} {defs:?}: Display lighting composes other lines with the aerial module replaced; {}; {} and {} declarations",
                     first_difference(&a.wgsl, &b.wgsl),
-                    da.len(),
-                    db.len(),
-                    da.get(i).map(|d| d.lines().next().unwrap_or("")),
-                    db.get(i).map(|d| d.lines().next().unwrap_or("")),
+                    declarations(&a.wgsl).len(),
+                    declarations(&b.wgsl).len(),
                 );
             }
             for name in ["weather_range", "air_haze", "air_mie", "air_beam", "air_sun"] {

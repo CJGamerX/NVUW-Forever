@@ -119,8 +119,8 @@ pub(crate) struct PhysicalAir {
 pub(crate) fn parse_low_air(text: Option<&str>) -> Option<bool> {
     let Some(text) = text else { return Some(true) };
     match text.trim().parse::<f32>() {
-        Ok(v) if v == 0.0 => Some(false),
-        Ok(v) if v == 1.0 => Some(true),
+        Ok(0.0) => Some(false),
+        Ok(1.0) => Some(true),
         _ => None,
     }
 }
