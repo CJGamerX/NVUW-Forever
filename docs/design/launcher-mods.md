@@ -177,7 +177,8 @@ When the launcher window gets focus back while the Mods page is open, the page d
   it is ready (`app/scan.rs`). Reading the profiles is quick and happens when the scan is
   taken [design].
 - It waits while the game, the benchmark or an install runs, a row is being dragged, or a
-  rename, removal, separator, profile deletion or Apply question is open; it runs after [design].
+  rename, removal, separator, profile deletion or Apply question is open, or the home folder
+  is being copied; it runs after. Selected mods stay selected [design].
 - Coming back to the Mods page from another page does the same, so a refresh deferred while
   the page was shut is not lost [design].
 - A scan that found what the page already shows changes nothing and says nothing. Otherwise

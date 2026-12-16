@@ -3,6 +3,7 @@
 //! takes its result on the UI thread, so the list on screen stays until the new one is ready.
 
 use super::{data_plugin_files, loose_plugins, mod_file_keys, top_level_names, App, ModRow, Page};
+use crate::mod_select::ModSelection;
 use fnv_install::{guard_write, plugins, write_whole, EngineHome, GameInstall};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -146,6 +147,16 @@ pub(super) fn add_found_rows(rows: &mut Vec<ModRow>, found: &[String], on: bool)
     added
 }
 
+/// Keeps a selected row selected when [`add_found_rows`] is about to give it its folder's new
+/// letter case: the selection goes by the row's exact name.
+fn select_new_case(selected: &mut ModSelection, rows: &[ModRow], found: &[String]) {
+    for row in rows.iter().filter(|r| !r.separator) {
+        if let Some(name) = found.iter().find(|f| f.eq_ignore_ascii_case(&row.name) && **f != row.name) {
+            selected.rename(&row.name, name);
+        }
+    }
+}
+
 impl App {
     /// The rows' folder names, for [`scan`].
     pub(super) fn scan_names(&self) -> Vec<String> {
@@ -238,7 +249,7 @@ impl App {
 
     /// Why a refresh by itself waits: the game or an install runs, or the player is in the
     /// middle of something that points at a row by its place (a drag, a rename, a removal, a
-    /// separator, a profile deletion).
+    /// separator, a profile deletion), or the home folder is being copied.
     fn auto_refresh_blocked(&self) -> bool {
         self.child.is_some()
             || self.bench.is_some()
@@ -251,6 +262,7 @@ impl App {
             || self.separator_edit.is_some()
             || self.profile_delete_ask
             || self.apply_ask
+            || self.home_job.is_some()
     }
 
     /// Once a frame. Notes the window getting focus back, and on the Mods page, when nothing
@@ -345,6 +357,7 @@ impl App {
                 self.auto_wanted = true;
             } else if let Some(home) = self.home.clone() {
                 let first = !home.root.join("mod-order.txt").is_file();
+                select_new_case(&mut self.mod_selected, &self.mod_rows, &s.found);
                 let new = add_found_rows(&mut self.mod_rows, &s.found, first);
                 let was_missing = self.mod_missing.clone();
                 if new > 0 || s.print != self.scan_print {
@@ -409,6 +422,19 @@ mod tests {
         // A scan by the rows alone looks for nothing else.
         assert!(scan(&home, None, &names, false).new_folders.is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_selected_row_stays_selected_when_its_folder_changes_letter_case() {
+        let mut rows = vec![ModRow::module("Pack".into(), true), ModRow::module("Other".into(), true)];
+        let mut selected = ModSelection::default();
+        selected.click(crate::mod_select::ClickKind::Plain, "Pack", &["Pack", "Other"]);
+        let found = ["PACK".to_string(), "Other".to_string()];
+        select_new_case(&mut selected, &rows, &found);
+        assert_eq!(add_found_rows(&mut rows, &found, false), 0);
+        assert_eq!(rows[0].name, "PACK");
+        assert!(selected.contains("PACK") && !selected.contains("Other"));
+        assert_eq!(selected.len(), 1);
     }
 
     #[test]
