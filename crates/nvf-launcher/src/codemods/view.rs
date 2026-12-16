@@ -62,6 +62,31 @@ struct DeveloperPopup {
     refused_f8: bool,
 }
 
+/// The filter row's fixed widths, so it stays one row in the smallest window.
+const SOURCE_WIDTH: f32 = 150.0;
+const STATUS_WIDTH: f32 = 144.0;
+const SORT_WIDTH: f32 = 132.0;
+
+/// A combo box exactly `width` wide, its selected text cut with an ellipsis.
+fn filter_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    width: f32,
+    selected: String,
+    menu: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let size = egui::vec2(width, ui.spacing().interact_size.y);
+    ui.allocate_ui(size, |ui| {
+        egui::ComboBox::from_id_salt(id)
+            .width(width)
+            .truncate()
+            .selected_text(selected)
+            .show_ui(ui, menu)
+            .response
+    })
+    .inner
+}
+
 /// The order of the cards; official mods come first in both.
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum SortBy {
@@ -506,14 +531,17 @@ impl Browser {
     fn filters(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            egui::ComboBox::from_id_salt("codemod-source")
-                .selected_text(self.source_filter.as_ref().map_or("All sources", |r| &r.0))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.source_filter, None, "All sources");
-                    for repo in &self.sources {
-                        ui.selectable_value(&mut self.source_filter, Some(repo.clone()), &repo.0);
-                    }
-                });
+            let source = self.source_filter.as_ref().map(|r| r.0.clone());
+            let shown = source.clone().unwrap_or_else(|| "All sources".to_owned());
+            let response = filter_combo(ui, "codemod-source", SOURCE_WIDTH, shown, |ui| {
+                ui.selectable_value(&mut self.source_filter, None, "All sources");
+                for repo in &self.sources {
+                    ui.selectable_value(&mut self.source_filter, Some(repo.clone()), &repo.0);
+                }
+            });
+            if let Some(source) = source {
+                response.on_hover_text(source);
+            }
             let choices = [
                 (StatusFilter::All, "All statuses"),
                 (StatusFilter::Compatible, "Compatible"),
@@ -525,24 +553,23 @@ impl Browser {
                 .iter()
                 .find(|(s, _)| *s == self.state_filter)
                 .map_or("", |(_, name)| *name);
-            egui::ComboBox::from_id_salt("codemod-status")
-                .selected_text(name)
-                .show_ui(ui, |ui| {
-                    for (status, name) in choices {
-                        ui.selectable_value(&mut self.state_filter, status, name);
-                    }
-                });
+            filter_combo(ui, "codemod-status", STATUS_WIDTH, name.to_owned(), |ui| {
+                for (status, name) in choices {
+                    ui.selectable_value(&mut self.state_filter, status, name);
+                }
+            })
+            .on_hover_text(name);
             let sorts = [
                 (SortBy::Name, "Sort by name"),
                 (SortBy::Source, "Sort by source"),
             ];
-            egui::ComboBox::from_id_salt("codemod-sort")
-                .selected_text(sorts[usize::from(self.sort == SortBy::Source)].1)
-                .show_ui(ui, |ui| {
-                    for (sort, name) in sorts {
-                        ui.selectable_value(&mut self.sort, sort, name);
-                    }
-                });
+            let shown = sorts[usize::from(self.sort == SortBy::Source)].1;
+            filter_combo(ui, "codemod-sort", SORT_WIDTH, shown.to_owned(), |ui| {
+                for (sort, name) in sorts {
+                    ui.selectable_value(&mut self.sort, sort, name);
+                }
+            })
+            .on_hover_text(shown);
             self.more_filters_button(ui);
             if self.filtered() && ui.button("Clear filters").clicked() {
                 self.clear_filters();
@@ -567,6 +594,10 @@ impl Browser {
             return;
         }
         let counts = self.permission_counts();
+        // The list runs to the window's bottom before it scrolls: under the button are the
+        // tier row, the line and the pop-up's margins.
+        let below = ui.ctx().content_rect().bottom() - button.rect.bottom();
+        let height = (below - 56.0).max(120.0);
         egui::Popup::from_response(&button)
             .open_bool(&mut self.more_filters)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -581,10 +612,14 @@ impl Browser {
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt("codemod-permissions")
-                    .max_height(200.0)
+                    .max_height(height)
                     .show(ui, |ui| {
                         ui.selectable_value(&mut self.permission_filter, None, "All permissions");
                         for (&(permission, words), count) in PERMISSIONS.iter().zip(counts) {
+                            // Only what a mod on this tab has, and the one selected.
+                            if count == 0 && self.permission_filter != Some(permission) {
+                                continue;
+                            }
                             ui.selectable_value(
                                 &mut self.permission_filter,
                                 Some(permission),

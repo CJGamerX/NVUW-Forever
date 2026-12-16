@@ -322,7 +322,7 @@ fn back_keeps_the_scroll_position_the_search_and_the_filters() {
     let (_temp, home, mut browser) = developer_browser();
     browser.catalogs = vec![made_up("Community/CodeMods", 120, |_| {})];
     browser.search = "made-up".into();
-    browser.tier_filter = Some(Tier::Visual);
+    browser.tier_filter = Some(Tier::Gameplay);
     let mut window = Window::new();
     window.settle(&mut browser, &home);
     let over = egui::pos2(450.0, 450.0);
@@ -352,7 +352,7 @@ fn back_keeps_the_scroll_position_the_search_and_the_filters() {
     assert!(browser.selected.is_none());
     assert_eq!(mod_names(&window.settle(&mut browser, &home)), before);
     assert_eq!(browser.search, "made-up");
-    assert!(browser.tier_filter == Some(Tier::Visual));
+    assert!(browser.tier_filter == Some(Tier::Gameplay));
 }
 
 #[test]
@@ -849,19 +849,22 @@ fn the_tier_comes_from_the_permissions_not_the_index() {
         });
         catalog.unwrap().mods[0].current.tier_shown()
     };
-    assert!(tier(&[], "gameplay") == Tier::Visual);
+    assert!(tier(&[], "visual") == Tier::Gameplay);
+    assert!(tier(&["config"], "visual") == Tier::Gameplay);
+    assert!(tier(&["ui"], "visual") == Tier::Gameplay);
     assert!(
         tier(
-            &["config", "visual.bones", "visual.nif-data", "visual.world"],
+            &["visual.bones", "visual.nif-data", "visual.world"],
             "gameplay"
         ) == Tier::Visual
     );
-    assert!(tier(&["visual.bones", "save"], "visual") == Tier::Gameplay);
-    assert!(tier(&["weather.write"], "visual") == Tier::Gameplay);
-    assert!(tier(&["something.new"], "visual") == Tier::Gameplay);
+    assert!(tier(&["visual.bones", "ui", "config"], "gameplay") == Tier::Visual);
+    assert!(tier(&["visual.bones", "events"], "visual") == Tier::Gameplay);
+    assert!(tier(&["visual.bones", "something.new"], "visual") == Tier::Gameplay);
 
     let (_temp, _home, mut browser) = developer_browser();
     browser.catalogs = vec![made_up("Community/CodeMods", 2, |i| {
+        i["mods"][0]["permissions"] = serde_json::json!(["visual.bones"]);
         i["mods"][1]["permissions"] = serde_json::json!(["game.write"]);
     })];
     browser.tier_filter = Some(Tier::Gameplay);
@@ -1039,4 +1042,98 @@ fn changed_files_under_the_installed_version_offer_neither_install_nor_update() 
         shows(&words, "Hotfix") && !shows(&words, "Changed without a new version"),
         "{words:?}"
     );
+}
+
+#[test]
+fn the_filter_row_stays_one_row_with_everything_set() {
+    let long = format!("{}/{}", "a-very-long-owner".repeat(2), "and-its-repository".repeat(5));
+    for source in [OFFICIAL, long.as_str()] {
+        let (_temp, home, mut browser) = developer_browser();
+        browser.catalogs = vec![made_up(OFFICIAL, 3, |_| {}), made_up(&long, 4, |_| {})];
+        browser.sources = browser.catalogs.iter().map(|(r, _)| r.clone()).collect();
+        // The third party's fourth mod is no copy; its others add the hidden-copies line.
+        installed(&home, "mod-000", OFFICIAL, "1.0.0");
+        installed(&home, "mod-003", &long, "1.0.0");
+        browser.source_filter = Some(Repo::try_from(source.to_owned()).unwrap());
+        browser.state_filter = StatusFilter::UpdateAvailable;
+        browser.sort = SortBy::Source;
+        browser.tier_filter = Some(Tier::Gameplay);
+        browser.permission_filter = Some("config");
+
+        let words = Window::new().settle(&mut browser, &home);
+        let row = at(&words, "Sort by source");
+        for text in [source, "More filters (2)", "Clear filters"] {
+            assert!((at(&words, text) - row).abs() < 4.0, "{text}: {words:?}");
+        }
+        assert_eq!(mod_names(&words).len(), 1, "{words:?}");
+        // The card's status, its lowest line, is inside the window.
+        assert_eq!(
+            words.iter().filter(|(w, _)| w == "Update available").count(),
+            2,
+            "{words:?}"
+        );
+    }
+}
+
+#[test]
+fn permission_counts_are_of_the_tab_shown_and_empty_ones_are_left_out() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 3, |i| {
+        i["mods"][1]["permissions"] = serde_json::json!(["config", "save"]);
+    })];
+    installed(&home, "mod-000", "Community/CodeMods", "2.0.0");
+    browser.tab = Tab::Installed;
+    let mut window = Window::new();
+    window.click(&mut browser, &home, "More filters");
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, "Has settings (1)"), "{words:?}");
+    assert!(
+        !words.iter().any(|(w, _)| w.starts_with("Keeps data in your saves")),
+        "{words:?}"
+    );
+
+    // The selected one is listed even when no mod on the tab has it.
+    browser.permission_filter = Some("save");
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, "Keeps data in your saves (0)"), "{words:?}");
+}
+
+#[test]
+fn changed_files_under_an_earlier_version_are_said_and_a_higher_one_is_still_offered() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![made_up("Community/CodeMods", 1, |i| {
+        let mut old = i["mods"][0].clone();
+        old.as_object_mut().unwrap().remove("id");
+        old["version"] = serde_json::json!("1.0.0");
+        old["tag"] = serde_json::json!("v1");
+        old["download_url"] = serde_json::json!(
+            "https://github.com/Community/CodeMods/releases/download/v1/mod-000.zip"
+        );
+        i["mods"][0]["previous_versions"] = serde_json::json!([old]);
+    })];
+    installed(&home, "mod-000", "Community/CodeMods", "1.0.0");
+    let folder = home.root.join("codemods/mod-000");
+    std::fs::write(folder.join(".nvforever-source.sha256"), "1".repeat(64)).unwrap();
+
+    let mut window = Window::new();
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, "Update available"), "{words:?}");
+    let words = details_of(&mut browser, &home, &mut window);
+    assert!(
+        shows(&words, "Changed without a new version") && shows(&words, "Update"),
+        "{words:?}"
+    );
+
+    // Pinned, nothing is offered: the card says the files changed.
+    std::fs::write(
+        folder.join(".nvforever-source.json"),
+        r#"{"repo":"Community/CodeMods","version":"1.0.0","pinned":true}"#,
+    )
+    .unwrap();
+    browser.local = None;
+    browser.selected = None;
+    window.details_only = false;
+    window.size = egui::vec2(900.0, 560.0);
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, "Changed without a new version"), "{words:?}");
 }

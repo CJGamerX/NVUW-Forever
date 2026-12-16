@@ -40,7 +40,7 @@ pub(super) fn card_status(repo: &Repo, entry: &Entry, installed: Option<&Receipt
         } else {
             CardStatus::UpdateAvailable
         }
-    } else if owned.is_some_and(|r| r.changed(&entry.current)) {
+    } else if owned.is_some_and(|r| changed_listed(r, entry)) {
         CardStatus::Changed
     } else if let Some(receipt) = owned {
         CardStatus::Installed(receipt.version.clone())
@@ -49,6 +49,13 @@ pub(super) fn card_status(repo: &Repo, entry: &Entry, installed: Option<&Receipt
     } else {
         CardStatus::Nothing
     }
+}
+
+/// Whether the source lists other files under the installed version, current or earlier.
+fn changed_listed(receipt: &Receipt, entry: &Entry) -> bool {
+    std::iter::once(&entry.current)
+        .chain(&entry.previous_versions)
+        .any(|release| receipt.changed(release))
 }
 
 /// What one card stands for.
@@ -144,7 +151,17 @@ impl Browser {
         })
     }
 
-    /// How many of the listed mods have each permission, in `PERMISSIONS`' order.
+    /// Whether the tab shown holds `source`'s mod `id`.
+    fn on_tab(&self, repo: &Repo, id: &str) -> bool {
+        self.tab == Tab::Browse
+            || self
+                .local
+                .as_ref()
+                .and_then(|l| l.installed.get(id))
+                .is_some_and(|r| r.as_ref().is_none_or(|r| r.repo.matches(repo)))
+    }
+
+    /// How many of the tab's mods have each permission, in `PERMISSIONS`' order.
     pub(super) fn permission_counts(&self) -> Vec<usize> {
         let official = self.official_ids();
         let listed: Vec<_> = self
@@ -152,6 +169,7 @@ impl Browser {
             .iter()
             .filter_map(|(repo, c)| Some((repo, c.as_ref().ok()?)))
             .flat_map(|(repo, c)| c.mods.iter().map(move |e| (repo, e)))
+            .filter(|(repo, e)| self.on_tab(repo, &e.id))
             .filter(|(repo, e)| self.show_copies || !self.is_copy(&official, repo, &e.id))
             .collect();
         PERMISSIONS
@@ -200,13 +218,7 @@ impl Browser {
         for (repo, catalog) in &self.catalogs {
             let Ok(catalog) = catalog else { continue };
             for entry in &catalog.mods {
-                let here = self.tab == Tab::Browse
-                    || self
-                        .local
-                        .as_ref()
-                        .and_then(|l| l.installed.get(&entry.id))
-                        .is_some_and(|r| r.as_ref().is_none_or(|r| r.repo.matches(repo)));
-                if here && self.visible(repo, entry, &search) {
+                if self.on_tab(repo, &entry.id) && self.visible(repo, entry, &search) {
                     items.push(Item::Listed(repo, entry));
                 }
             }
@@ -430,13 +442,19 @@ impl Browser {
             .inner
     }
 
-    /// `NVF_LAUNCHER_PAGE=codemods:<spec>`, for screenshots: `installed`, `filters` or
-    /// `details:<id>`.
+    /// `NVF_LAUNCHER_PAGE=codemods:<spec>`, for screenshots: `installed`, `filters`,
+    /// `filtered:<owner/repo>` (every filter set, with that source) or `details:<id>`.
     pub(crate) fn aid(&mut self, spec: &str) {
         if spec == "installed" {
             self.tab = Tab::Installed;
         } else if spec == "filters" {
             self.more_filters = true;
+        } else if let Some(source) = spec.strip_prefix("filtered:") {
+            self.source_filter = Repo::try_from(source.to_owned()).ok();
+            self.state_filter = StatusFilter::UpdateAvailable;
+            self.sort = SortBy::Source;
+            self.tier_filter = Some(Tier::Gameplay);
+            self.permission_filter = Some("config");
         } else if let Some(id) = spec.strip_prefix("details:") {
             self.open_id = Some(id.to_owned());
         }
@@ -495,10 +513,14 @@ impl Browser {
                 .find(|r| r.info.version == *v)
         });
         let reviewed = entry.map(|entry| old.unwrap_or(&entry.current));
-        // Nothing is installed from a source that changed the installed version's files.
+        // Nothing is installed over the installed version when its current files changed. An
+        // earlier version's changed files are only reported: a higher number is still offered.
         let changed = entry
             .zip(owned)
             .is_some_and(|(entry, receipt)| receipt.changed(&entry.current));
+        let reported = entry
+            .zip(owned)
+            .is_some_and(|(entry, receipt)| changed_listed(receipt, entry));
         ui.horizontal_wrapped(|ui| {
             ui.heading(entry.map_or(id.as_str(), |e| &e.current.info.name));
             let (Some(entry), Some(reviewed)) = (entry, reviewed) else {
@@ -554,7 +576,7 @@ impl Browser {
                 "This ID is already installed from another source or outside the browser.",
             );
         }
-        if changed {
+        if reported {
             ui.colored_label(theme::p().bad, CHANGED);
         }
         if let (Some(entry), Some(reviewed)) = (entry, reviewed) {
@@ -715,7 +737,7 @@ pub(super) fn badge(ui: &mut egui::Ui, repo: &Repo) {
 
 /// One permission in its plain words; a strong one says so.
 fn permission_line(ui: &mut egui::Ui, permission: &str, words: &str) {
-    let strong = permission_kind(permission).is_some_and(|(.., strong)| strong);
+    let strong = permission_kind(permission).is_some_and(|(_, strong)| strong);
     if strong {
         ui.label(format!("{words} (changes your game or saves)"))
     } else {
@@ -759,7 +781,7 @@ fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local, added: &
     for (group, heading) in Group::ALL {
         let mut lines = own()
             .filter(|(p, _)| !added.contains(*p))
-            .filter(|(p, _)| permission_kind(p).is_some_and(|(_, g, _)| g == group))
+            .filter(|(p, _)| permission_kind(p).is_some_and(|(g, _)| g == group))
             .peekable();
         if lines.peek().is_some() {
             ui.label(RichText::new(heading).color(theme::p().weak));

@@ -36,9 +36,10 @@ Template repository** to make your own copyable template.
 
 Use ASCII letters, digits, dots, underscores and hyphens in release tags. Keep
 older release assets online so players can still pin or roll back. Increment a
-mod's SemVer version whenever its package bytes change: the launcher installs
-nothing from a source that lists other files under the version a player already
-has. A suggestion, not a rule: raise only the last number for a fix (players see
+mod's SemVer version whenever its package bytes change: the launcher does not
+update a mod whose source lists other files under the version a player has, so
+they get the new files once the number rises (or by uninstalling and installing
+again). A suggestion, not a rule: raise only the last number for a fix (players see
 a hotfix) and a bigger one for anything else (they see an update). Each release carries
 forward the version history of the mods in the previous catalog. Leave
 `release.toml` out to use the inferred tier and an empty changelog, or add one
