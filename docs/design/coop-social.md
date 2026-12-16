@@ -263,12 +263,12 @@ ends. Issue #7762 (superseding #6567).
   guest's screen to match the host's world, so they can be taken again; turn Shared loot on before
   starting a shared run if strict one-time world loot is desired. Switching it off ends everyone's
   view of a container; each player keeps the copy they have.
-- **Limits.** Items carry their form and count only: a weapon's condition and mods are not carried, so
-  a shared container's guns come out of it at the guest's own full condition. The host applies a
-  guest's put by base and count (`Inventories::put`, `add_item`), so a weapon's condition and mods
-  are lost in the host's copy: a worn or modded gun a guest puts in is a plain one there, and another
-  player who takes it gets that plain one (known gap; #7761, items keep their condition and mods when
-  they move between players, is the related issue). What the original's
+- **Limits.** Shared-loot container moves carry only the base form and count. A worn or
+  modded weapon put into a shared container loses its condition and mods in the host's
+  copy. Another player taking it gets the plain weapon at full condition. #7781 (feature
+  7761), now on main, carries `ItemData` on `Loose` for player drops and pickups.
+  Carrying `ItemData` on shared-loot container moves is a follow-up.
+  What the original's
   scripts see of a guest's take (an item-removed script, a theft's crime) is the guest's own game's, as
   before; the host's world applies the move as a plain add and remove, so a script on the container is
   not run on the host for a guest's take. A guest's put is checked for item form, wire count
