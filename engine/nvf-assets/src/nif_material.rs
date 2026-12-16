@@ -3257,7 +3257,7 @@ mod tests {
     #[test]
     fn position_derivatives_are_camera_relative() {
         let shader = include_str!("nif_material.wesl").replace("\r\n", "\n");
-        for absolute in ["dpdx(in.world_position", "dpdy(in.world_position", "fwidth(in.world_position", "dpdx(world_pos", "dpdy(world_pos", "position_ndc_to_world"] {
+        for absolute in ["dpdx(in.world_position", "dpdy(in.world_position", "fwidth(in.world_position", "dpdx(world_pos", "dpdy(world_pos", "fwidth(world_pos", "position_ndc_to_world"] {
             assert!(!shader.contains(absolute), "#8261: {absolute}");
         }
         // The condition of the `@if(...)` the statement's line starts with, to its matching bracket.
@@ -3349,6 +3349,7 @@ mod tests {
         }
         for line in [
             "let uv = (uv_transform * vec3(terrain_world_uv(world.xyz, repeat), 1.0)).xy;",
+            "let mip_scale = exp2(view.mip_bias);",
             "let duv_dx = (uv_transform * vec3(terrain_world_uv(dp_dx, repeat), 0.0)).xy;",
             "let duv_dy = (uv_transform * vec3(terrain_world_uv(dp_dy, repeat), 0.0)).xy;",
             "return TerrainFootprint(uv, duv_dx * mip_scale, duv_dy * mip_scale);",
