@@ -828,14 +828,17 @@ mod tests {
 
     #[test]
     fn haze_shader_and_rust_agree_on_the_lattice_period() {
-        // The noise lives in the ground dust's module (ground_dust.wesl) and reaches the pass linked.
-        let (module, linked) = (crate::ground_dust::tests::MODULE, local_linked());
-        for text in [module, linked.as_str()] {
-            assert!(text.contains(&format!("const HAZE_LATTICE_PERIOD: f32 = {HAZE_LATTICE_PERIOD:.1};")));
-            for (cell, _) in HAZE_LAYERS {
-                assert!(text.contains(&format!("world_xz * (1.0 / {cell:.1})")), "{cell}");
-            }
+        // The noise lives in the ground dust's module (ground_dust.wesl).
+        let module = crate::ground_dust::tests::MODULE;
+        assert!(module.contains(&format!("const HAZE_LATTICE_PERIOD: f32 = {HAZE_LATTICE_PERIOD:.1};")));
+        for (cell, _) in HAZE_LAYERS {
+            assert!(module.contains(&format!("world_xz * (1.0 / {cell:.1})")), "{cell}");
         }
+        // Linked, the pass calls the module's patches with the uniform's drift, and the noise is
+        // defined once (no copy left behind in the pass).
+        let linked = local_linked();
+        assert!(linked.lines().any(|l| l.trim() == "wisp = haze_wisps(p.xz, local_lights.haze_drift);"));
+        assert_eq!(linked.matches("fn value_noise_2d_periodic(").count(), 1);
     }
 
     #[test]

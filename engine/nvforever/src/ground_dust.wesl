@@ -6,8 +6,8 @@
 // very same dust; the froxel grid's local pass is its only user today. The valley and water
 // mist shares the near fade's weight, the patches and the phase (its own density and colour
 // stay in medium_air_local.wesl). `ground_dust_near_weight` is the fade's complement, for the
-// near pass: the two weights sum to 1 at every distance, so the hand-over adds no seam
-// (docs/design/volumetric-medium.md "Ground dust: the shared density"). Unused for now.
+// near pass: the two weights sum to 1 at every distance (docs/design/volumetric-medium.md
+// "Ground dust: the shared density"). Unused for now.
 // No bindings, no imports and no conditions of its own. ground_dust.rs mirrors the weights and
 // pins these constants; medium_air_local.rs the lattice period and the layers' cells.
 
@@ -76,7 +76,8 @@ fn ground_dust_colour(sun_lit: vec3<f32>, amb_lit: vec3<f32>) -> vec3<f32> {
 }
 
 // The near fade: the froxel grid's share of the dust (and of the mist) `dist` units from the
-// camera, 0 up to `near_start`, 1 from `near_start` x GROUND_DUST_NEAR_FADE_RATIO.
+// camera, 0 up to `near_start`, 1 from `near_start` x GROUND_DUST_NEAR_FADE_RATIO. The caller
+// floors the start: the grid's pass passes max(haze_ambient.w, 50.0) (medium_air_local.wesl:236).
 fn ground_dust_grid_weight(dist: f32, near_start: f32) -> f32 {
     return smoothstep(near_start, near_start * GROUND_DUST_NEAR_FADE_RATIO, dist);
 }

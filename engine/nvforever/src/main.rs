@@ -2820,8 +2820,6 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_plugins((medium_air_grid::MediumAirPlugin, medium_air_light::AirLightPlugin))
     // Its solid cores of blended shapes (most only while the light is drawn).
     .add_plugins(solid_cores::SolidCoresPlugin)
-    // The ground dust's shared module (ground_dust.wesl), imported by the light in the air's local pass.
-    .add_plugins(ground_dust::GroundDustPlugin)
     // The sun visibility factor: cloud and terrain shadows on the sun (off until a producer sets it).
     // Physical lighting's image-based light from the sky (graphics-enhanced.md §3.25); idle
     // without the row.

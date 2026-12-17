@@ -16,4 +16,4 @@ forbid = [
   { re = 'pipeline \d+ failed after \d+ ms: medium_air_local', label = "the local pass's pipeline failed (the pipeline log)" },
   { text = "Caught rendering error", label = "a rendering (validation) error" },
 ]
-note = "Written 2026-12-17 for #7083 slice 1 (the ground dust's shared module); not run yet by its writer."
+note = "Written 2026-12-17 for #7083 slice 1 (the ground dust's shared module). [observed: 2026-12-17, RTX 5070 Ti] passed: the local pass's pipeline became ready 2.2 s after it was asked for."

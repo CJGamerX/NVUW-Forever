@@ -1602,8 +1602,12 @@ of sun_visibility_lookup.wesl are):
   1 minus the grid's weight). The mist shares the fade, the patches and the phase; its own density
   and colour, the dust's height band and the far fade stay in the pass.
 - **Who uses it.** The grid's local pass alone. The code was moved word for word and the pass
-  computes the same expressions in the same order, so the picture should not change [hypothesis
-  until stills taken with and without the move match].
+  computes the same expressions in the same order, so the picture should not change [observed:
+  2026-12-17, RTX 5070 Ti, 1280x720, Goodsprings, Physical lighting with Volumetric light on, a
+  build of ef23045876 shot twice and the branch once per scene, four scenes (07:00 looking east,
+  17:30 looking west, noon, 17:30 with desert haze, aerial perspective and volumetric clouds)]: the
+  branch differs from the base in 0.00 to 0.32 % of pixels by more than 2 levels, and the base from
+  itself in 0.00 to 0.34 %; no scene sets the branch apart.
 - **Why the complement.** #7083's near dust is a pass of its own in front of the grid. It is to
   evaluate this same density weighted by `ground_dust_near_weight`, so across the fade's band (320
   to 1,088 units today) the grid's share and the near pass's add up to 1 at every distance, and a

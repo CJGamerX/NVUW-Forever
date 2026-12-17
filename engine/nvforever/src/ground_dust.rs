@@ -1,14 +1,15 @@
 //! The ground dust's shared density (#7083 slice 1): `ground_dust.wesl`, the noise, height
 //! fall-off, phase, colour and near fade of the ground dust that the froxel grid's local pass
 //! draws (medium_air_local.wesl imports it as `nvforever::ground_dust`; the mist shares the
-//! fade). A later near pass evaluates the same dust with the complementary weight, so the two
-//! meet with no seam [design: docs/design/volumetric-medium.md "Ground dust: the shared
-//! density"]. Nothing here changes the picture: the grid's pass is the module's only user.
+//! fade). A later near pass is to evaluate the same dust with the complementary weight; the two
+//! weights sum to 1 [design: docs/design/volumetric-medium.md "Ground dust: the shared
+//! density"]. The grid's pass is the module's only user.
 //!
 //! This file registers the module and mirrors its two weights; the near fade's start is
-//! medium_air_local.rs `HAZE_NEAR_FADE` (the uniform's `haze_ambient.w`). The mirror has no
-//! caller outside the tests until the near pass, so the dead code lint is off outside them for
-//! its three functions alone.
+//! medium_air_local.rs `HAZE_NEAR_FADE` (the uniform's `haze_ambient.w`). The mirror (its three
+//! functions and the floor constant) has no caller outside the tests until the near pass, so the
+//! dead code lint is off outside them for those items alone. `MediumAirPlugin`
+//! (medium_air_grid.rs), which loads the local pass, adds [`GroundDustPlugin`].
 
 use bevy::asset::{load_internal_asset, uuid_handle};
 use bevy::prelude::*;
@@ -16,6 +17,8 @@ use fnv_world::sky::smoothstep;
 
 /// ground_dust.wesl, imported by medium_air_local.wesl as `nvforever::ground_dust`.
 const SHADER: Handle<Shader> = uuid_handle!("3087be3c-7f0c-4416-b82d-73635c73f519");
+/// The module's asset path, which gives its import path `nvforever::ground_dust`.
+pub(crate) const SHADER_PATH: &str = "embedded://nvforever/ground_dust.wesl";
 
 /// The dust is full this many times the near fade's start from the camera [design, #6130].
 /// Must match `GROUND_DUST_NEAR_FADE_RATIO` in ground_dust.wesl.
@@ -54,7 +57,7 @@ pub struct GroundDustPlugin;
 
 impl Plugin for GroundDustPlugin {
     fn build(&self, app: &mut App) {
-        load_internal_asset!(app, SHADER, "ground_dust.wesl", |s, _| Shader::from_wesl(s, "embedded://nvforever/ground_dust.wesl"));
+        load_internal_asset!(app, SHADER, "ground_dust.wesl", |s, _| Shader::from_wesl(s, SHADER_PATH));
     }
 }
 
@@ -65,11 +68,11 @@ pub(crate) mod tests {
 
     pub(crate) const MODULE: &str = include_str!("ground_dust.wesl");
 
-    /// Made-up fade starts (world units, at or above the pass's floor), and the grid's own,
-    /// with the distances to try against each: 0, the start, the end, between them and far
+    /// The pass's floor, made-up fade starts above it (world units) and the grid's own, with
+    /// the distances to try against each: 0, the start, the end, between them and far
     /// beyond.
     fn cases() -> Vec<(f32, Vec<f32>)> {
-        [75.0_f32, 100.0, 333.0, 1_000.0, HAZE_NEAR_FADE]
+        [GROUND_DUST_NEAR_START_MIN, 75.0, 100.0, 333.0, 1_000.0, HAZE_NEAR_FADE]
             .into_iter()
             .map(|start| {
                 assert!(start >= GROUND_DUST_NEAR_START_MIN, "{start}: below the pass's floor");
@@ -140,6 +143,9 @@ pub(crate) mod tests {
         assert!(module_has(&format!("const GROUND_DUST_NEAR_FADE_RATIO: f32 = {GROUND_DUST_NEAR_FADE_RATIO:.1};")));
         assert!(module_has("return smoothstep(near_start, near_start * GROUND_DUST_NEAR_FADE_RATIO, dist);"));
         assert!(module_has("return 1.0 - ground_dust_grid_weight(dist, near_start);"));
+        // The weights' parameters in the mirror's order (distance, then the fade's start).
+        assert!(module_has("fn ground_dust_grid_weight(dist: f32, near_start: f32) -> f32 {"));
+        assert!(module_has("fn ground_dust_near_weight(dist: f32, near_start: f32) -> f32 {"));
         // The pass's floor on the fade start, applied at its call site.
         let floor = format!("let near_start = max(local_lights.haze_ambient.w, {GROUND_DUST_NEAR_START_MIN:.1});");
         assert!(include_str!("medium_air_local.wesl").lines().any(|l| l.trim() == floor), "{floor}");
@@ -170,11 +176,12 @@ pub(crate) mod tests {
         });
         let mut assets = Assets::<Shader>::default();
         let mut local = None;
-        for (name, source) in [("ground_dust.wesl", MODULE), ("medium_air_local.wesl", include_str!("medium_air_local.wesl"))] {
-            let shader = Shader::from_wesl(source.to_string(), format!("embedded://nvforever/{name}"));
+        // The module under the plugin's own path; the pass under the one its pipeline loads.
+        for (path, source) in [(SHADER_PATH, MODULE), ("embedded://nvforever/medium_air_local.wesl", include_str!("medium_air_local.wesl"))] {
+            let shader = Shader::from_wesl(source.to_string(), path);
             let id = assets.add(shader.clone()).id();
             cache.set_shader(id, shader);
-            if name == "medium_air_local.wesl" {
+            if path != SHADER_PATH {
                 local = Some(id);
             }
         }
