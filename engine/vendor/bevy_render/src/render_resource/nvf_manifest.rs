@@ -432,8 +432,6 @@ impl RayStats {
 
 /// The pipeline list of this run (module notes). Shared by `PipelineCache` and nvforever.
 pub struct PipelineManifest {
-    /// Called once on each dedicated list worker when the process-wide pool starts.
-    pub list_worker_start: fn(),
     run: AtomicU32,
     entries: Mutex<HashMap<Box<[u8]>, Arc<Entry>>>,
     queue: Mutex<Queue>,
@@ -471,7 +469,6 @@ impl Default for PipelineManifest {
 impl PipelineManifest {
     pub fn new() -> Self {
         Self {
-            list_worker_start: || {},
             run: AtomicU32::new(1),
             entries: Mutex::default(),
             queue: Mutex::default(),

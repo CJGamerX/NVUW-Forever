@@ -1328,7 +1328,7 @@ impl PipelineCache {
         }
         // Without a list pool (macOS) the list is built in `process_queue` under loading
         // screens, after the game's own pipelines (`nvf_build_list_inline`).
-        let Some(pool) = nvf_list_pool(manifest.list_worker_start) else {
+        let Some(pool) = nvf_list_pool() else {
             return;
         };
         if self.synchronous_pipeline_compilation {
@@ -1874,7 +1874,7 @@ fn nvf_list_threads(cores: usize) -> usize {
     not(target_os = "macos"),
     feature = "multi_threaded"
 ))]
-fn nvf_list_pool(start: fn()) -> Option<&'static bevy_tasks::TaskPool> {
+fn nvf_list_pool() -> Option<&'static bevy_tasks::TaskPool> {
     static POOL: std::sync::OnceLock<bevy_tasks::TaskPool> = std::sync::OnceLock::new();
     // `NVF_PIPELINE_THREADS=0` is upstream's path: no pool of the list's either (its builds
     // would otherwise make the game's tasks wait for them on the async compute pool).
@@ -1886,7 +1886,6 @@ fn nvf_list_pool(start: fn()) -> Option<&'static bevy_tasks::TaskPool> {
         bevy_tasks::TaskPoolBuilder::new()
             .num_threads(threads)
             .thread_name("Pipeline List Pool".into())
-            .on_thread_spawn(start)
             .build()
     }))
 }
@@ -1896,7 +1895,7 @@ fn nvf_list_pool(start: fn()) -> Option<&'static bevy_tasks::TaskPool> {
     not(target_os = "macos"),
     feature = "multi_threaded"
 )))]
-fn nvf_list_pool(_: fn()) -> Option<&'static bevy_tasks::TaskPool> {
+fn nvf_list_pool() -> Option<&'static bevy_tasks::TaskPool> {
     None
 }
 
