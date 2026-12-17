@@ -27,6 +27,7 @@ const CELL_UNVISITED: u32 = 0x201;
 const ARMOR_A: u32 = 0x800;
 const ARMOR_B: u32 = 0x801;
 const ARMOR_C: u32 = 0x806;
+const PIPBOY_ARMOR: u32 = 0x807;
 const HAT: u32 = 0x802;
 const GLASSES: u32 = 0x803;
 const REPAIR_ITEM_A: u32 = 0x804;
@@ -41,6 +42,7 @@ const NPC_LIST: u32 = 0x822;
 const LEVELED_NPC_REF: FormId = FormId(0x303);
 
 const SLOT_UPPER_BODY: u32 = 1 << 2; // 4
+const SLOT_PIPBOY: u32 = 1 << 6; // 64
 const SLOT_HAT: u32 = 1 << 10; // 1024
 const SLOT_EYEGLASSES: u32 = 1 << 11; // 2048
 
@@ -125,6 +127,7 @@ fn plugin_bytes() -> Vec<u8> {
         armo(ARMOR_A, "TestArmorA", SLOT_UPPER_BODY, 0, 10.0, 100, 500, 6.0, Some(REPAIR_LIST_A)),
         armo(ARMOR_B, "TestArmorB", SLOT_UPPER_BODY, 0, 12.0, 100, 0, 10.0, None),
         armo(ARMOR_C, "TestArmorC", SLOT_UPPER_BODY, 0, 14.0, 100, 0, 15.0, None),
+        armo(PIPBOY_ARMOR, "TestPipBoy", SLOT_PIPBOY, 0x40, 0.0, 100, 0, 0.0, None),
         armo(HAT, "TestHat", SLOT_HAT, 0, 1.0, 50, 0, 1.0, None),
         armo(GLASSES, "TestGlasses", SLOT_HAT, 0, 0.5, 50, 0, 1.0, None),
         armo(REPAIR_ITEM_A, "TestRepairPartA", SLOT_UPPER_BODY, 0, 5.0, 50, 0, 2.0, None),
@@ -478,6 +481,31 @@ fn armor_with_zero_equipment_slots_mask_cannot_be_equipped() {
     q(&mut g, "SetEquipmentSlotsMask 0 TestArmorA");
     assert!(matches!(g.world.equip(p, FormId(ARMOR_A)), Err(fnv_sim::world::SimError::NotEquippable(_))));
     assert!(!g.world.peek(p).unwrap().inventory.as_ref().unwrap().is_equipped(FormId(ARMOR_A)));
+}
+
+#[test]
+fn scripted_equip_keeps_authored_pipboy_equipped_when_slots_mask_is_zeroed() {
+    let f = fixture();
+    let mut g = game(&f);
+    let p = FormId::PLAYER_REF;
+    g.world.add_item(p, FormId(PIPBOY_ARMOR), 1).unwrap();
+    g.world.add_item(p, FormId(ARMOR_A), 1).unwrap();
+
+    // Power Armor Pip-Boy hiding/holo-panel mods mask the Pip-Boy to slot 0, unequip,
+    // and re-equip it via script before restoring slot 64 on OnMenuOpen.
+    q(
+        &mut g,
+        "player.EquipItem TestPipBoy 0 1\n\
+         player.UnequipItem TestPipBoy 0 1\n\
+         SetEquipmentSlotsMask 0 TestPipBoy\n\
+         player.EquipItem TestPipBoy 0 1",
+    );
+    assert_eq!(g.world.effective_slots(FormId(PIPBOY_ARMOR)), Some(0));
+    assert_eq!(num(&mut g, "player.GetEquipped TestPipBoy"), 1.0);
+
+    // Regular armor masked to slot 0 remains unequippable even via scripted EquipItem.
+    q(&mut g, "SetEquipmentSlotsMask 0 TestArmorA\nplayer.EquipItem TestArmorA 0 1");
+    assert_eq!(num(&mut g, "player.GetEquipped TestArmorA"), 0.0);
 }
 
 #[test]

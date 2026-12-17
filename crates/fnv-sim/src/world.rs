@@ -2195,8 +2195,12 @@ impl<'a> World<'a> {
             return Err(SimError::NotEquippable(item));
         }
         // Armour with a zero biped slots mask (e.g. SetEquipmentSlotsMask 0) cannot be
-        // equipped [observed 2026-11-25: w6d7p2_31_set_equipment_slots_mask_settled].
-        if it.kind == ItemKind::Armor && self.effective_slots(item).unwrap_or(0) == 0 {
+        // equipped [observed 2026-11-25: w6d7p2_31_set_equipment_slots_mask_settled],
+        // except scripted `EquipItem` on authored Pip-Boy devices (bit 6 / `0x40`), which
+        // Power Armor Pip-Boy hiding and holo-panel mods temporarily mask to `0` and
+        // re-equip before restoring bit 6 on `OnMenuOpen` [design].
+        let authored_pipboy = it.slots.is_some_and(|s| s & (1 << 6) != 0);
+        if it.kind == ItemKind::Armor && self.effective_slots(item).unwrap_or(0) == 0 && !(allow_broken && authored_pipboy) {
             return Err(SimError::NotEquippable(item));
         }
         // A live unit (a planted explosive, `Extra::live`) is not the actor's to equip.
