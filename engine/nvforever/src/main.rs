@@ -63,6 +63,7 @@ mod codemod_anim;
 mod codemod_anim_ik;
 mod codemod_motion;
 mod codemod_motion_debug;
+mod codemod_destruct;
 mod codemod_rig;
 mod codemod_ui_menus;
 mod codemod_devtools;
@@ -198,6 +199,7 @@ mod lights;
 mod photo_lights;
 mod atmo_luts;
 mod cloud_archetypes;
+mod cloud_height;
 mod physical_aerial;
 mod physical_aerial_hook;
 mod physical_ibl;
@@ -4002,6 +4004,10 @@ fn install_code_mods(
         app.insert_resource(bridge4a);
         app.add_plugins(codemod_motion::CodemodMotionPlugin);
         app.add_plugins(codemod_rig::CodemodRigPlugin);
+        let bridge4b = nvf_play::codemod_p4b::Phase4bBridge::new();
+        launch.set_phase4b_bridge(bridge4b.clone());
+        app.insert_resource(bridge4b);
+        app.add_plugins(codemod_destruct::CodemodDestructPlugin);
         codemod_visual::install(app, &mut launch);
         app.insert_resource(launch);
     }
