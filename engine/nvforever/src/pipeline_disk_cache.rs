@@ -402,7 +402,10 @@ impl Plugin for PipelineDiskCachePlugin {
         // rt_shadows/render.rs); else kept in the file, never replayed.
         let list = kept.list.then(|| {
             let file = dir.join(LIST_FILE);
-            let list = Arc::new(PipelineManifest::new());
+            // [design] Lower only the dedicated replay workers' priority on Windows.
+            let mut list = PipelineManifest::new();
+            list.list_worker_start = crate::lodgen::lowest_thread_priority;
+            let list = Arc::new(list);
             let (reading, path) = (list.clone(), file.clone());
             IoTaskPool::get()
                 .spawn(async move {
