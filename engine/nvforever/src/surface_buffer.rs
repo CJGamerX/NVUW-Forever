@@ -5,8 +5,11 @@
 //! are listed once, in vendored bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS`; their encoding
 //! is nvf_assets `surface_buffer.wesl`'s: the normal, roughness and a mark, and the weight the
 //! forward shading gave the view's reflection cube, written by the NIF main pass where it read the
-//! cube (an authored material, nvf_assets nif_material.wesl); every other shader writes zero ("no
-//! data").
+//! cube (an authored material, nvf_assets nif_material.wesl). Since #8634 slice a every opaque
+//! material of the main opaque pass (the NIF material, the landscape, grass, trees, the code mods'
+//! material and Bevy's own) writes its lit normal and roughness, mark 0, and the bounce light's
+//! kind in target 1's alpha (`Kind`, the tests' mirror); unlit, first-person, blended and transmissive draws, and
+//! the sky, write zero ("no data"). When the buffer is on is unchanged by that slice.
 //!
 //! The readers: the screen-space reflections ([`reflect`], the row Screen-space reflections
 //! (experimental), off in every preset), and the developer view ([`view`], its developer aid). The
