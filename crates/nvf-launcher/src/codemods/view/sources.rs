@@ -88,6 +88,8 @@ impl Browser {
             }
         }
         let rows = self.rows();
+        // Room the Check result takes below the list, so the panel stays inside the window.
+        let below = if self.panel.as_ref().is_some_and(|p| p.checked.is_some()) { 130.0 } else { 0.0 };
         let can_change = self.can_change();
         let locked = self.game_running().then(|| {
             if self.developer_game() {
@@ -109,7 +111,7 @@ impl Browser {
             }
             egui::ScrollArea::vertical()
                 .id_salt("codemod-sources")
-                .max_height((ui.ctx().content_rect().height() - 330.0).max(80.0))
+                .max_height((ui.ctx().content_rect().height() - 290.0 - below).max(80.0))
                 .show(ui, |ui| {
                     for row in &rows {
                         source_row(ui, row, can_change, &mut pressed);
@@ -131,14 +133,15 @@ impl Browser {
                     ui.spinner();
                     ui.label("Checking…");
                 }
+                pressed.close = ui.button("Close").clicked();
             });
             match &panel.checked {
                 Some((typed, Ok(found))) if *typed == current => {
                     ui.label(format!(
-                        "{} · {} · {} mods",
+                        "{} · {} · {}",
                         found.catalog.name,
                         found.repo.0,
-                        found.catalog.mods.len() + found.catalog.unreadable.len()
+                        mod_count(found.catalog.mods.len() + found.catalog.unreadable.len())
                     ));
                     if !found.repo.verified() {
                         ui.colored_label(theme::p().gold, THIRD_PARTY);
@@ -153,7 +156,6 @@ impl Browser {
                 }
                 None => {}
             }
-            pressed.close = ui.button("Close").clicked();
         });
         if pressed.close || response.should_close() {
             self.panel = None;
@@ -326,6 +328,10 @@ impl Browser {
     }
 }
 
+fn mod_count(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "mod" } else { "mods" })
+}
+
 fn source_row(ui: &mut egui::Ui, row: &Row, can_change: bool, pressed: &mut Pressed) {
     ui.horizontal_wrapped(|ui| {
         badge(ui, &row.repo);
@@ -341,17 +347,12 @@ fn source_row(ui: &mut egui::Ui, row: &Row, can_change: bool, pressed: &mut Pres
         } else if row.checking {
             ui.colored_label(theme::p().weak, "Checking…");
         } else {
-            let mods = row.mods.map_or_else(|| "No catalog".to_owned(), |n| format!("{n} mods"));
+            let mods = row.mods.map_or_else(|| "No catalog".to_owned(), mod_count);
             ui.label(match &row.updated {
                 Some(updated) => format!("{mods} · {updated}"),
                 None => mods,
             });
         }
-    });
-    if let Some(error) = &row.error {
-        ui.colored_label(theme::p().bad, error);
-    }
-    ui.horizontal(|ui| {
         let label = if row.on { "Switch off" } else { "Switch on" };
         if ui.add_enabled(can_change, egui::Button::new(label)).clicked() {
             pressed.switch = Some((row.repo.clone(), !row.on));
@@ -364,4 +365,7 @@ fn source_row(ui: &mut egui::Ui, row: &Row, can_change: bool, pressed: &mut Pres
             pressed.remove = Some(row.repo.clone());
         }
     });
+    if let Some(error) = &row.error {
+        ui.colored_label(theme::p().bad, error);
+    }
 }
