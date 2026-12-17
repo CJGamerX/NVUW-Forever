@@ -1474,6 +1474,45 @@ pub struct HourJump {
     pub to: f32,
 }
 
+/// The official masters: the game, its four story add-ons, Gun Runners' Arsenal and the
+/// Courier's Stash packs [observed: the Data folder of FNV 1.4.0.525 with every add-on].
+pub const OFFICIAL_MASTERS: [&str; 10] = [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm",
+];
+
+/// The load-order indices of the official masters among `load_order` (file names, any
+/// case; a plugin's index is its place in the order, the top byte of its form IDs):
+/// [`Game::story_plugins`].
+pub fn story_plugins_of<S: AsRef<str>>(load_order: &[S]) -> Vec<u8> {
+    load_order
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| *i < 0xFF && OFFICIAL_MASTERS.iter().any(|m| p.as_ref().eq_ignore_ascii_case(m)))
+        .map(|(i, _)| i as u8)
+        .collect()
+}
+
+#[cfg(test)]
+mod story_plugin_tests {
+    use super::story_plugins_of;
+
+    #[test]
+    fn the_official_masters_are_the_story_and_mods_are_not() {
+        let order = ["FalloutNV.esm", "DeadMoney.esm", "SomeMod.esm", "caravanpack.esm", "gunrunnersarsenal.esm", "YUP.esm"];
+        assert_eq!(story_plugins_of(&order), vec![0, 1, 3, 4]);
+        assert!(story_plugins_of::<&str>(&[]).is_empty());
+    }
+}
+
 /// A message box waiting for a button (`ShowMessage` of a message with buttons).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageBox {
@@ -2633,8 +2672,13 @@ pub struct Game<'a> {
     /// would otherwise never take it out [design].
     pub guest_own_quests: BTreeSet<FormId>,
     /// The load-order indices whose quests are the host's story ([`Game::world_logic_off`]):
-    /// the official masters. A mod's quest scripts keep running on a guest (its menus,
-    /// form-list edits a guest's looks read).
+    /// the official masters ([`story_plugins_of`], set from the load order by
+    /// [`Game::new`]). A mod's quest scripts keep running on a guest (its menus,
+    /// form-list edits a guest's looks read). Before, nothing set it, so a guest ran every
+    /// story quest's script in the host's world: a guest whose own save had They Went
+    /// That-a-Way at stage 50 looted Jessup's note, its own VMQ01QuestScript set stage 100
+    /// with its RewardXP 1000, and the host's completion gave it 1000 again (user report,
+    /// Assault Tiger, v0.10.0; rel-0.10.0 run lqx3) [design: a found bug].
     pub story_plugins: Vec<u8>,
     /// Co-op replication, the host's: the cell each guest stands in, where the guests are
     /// away from the host ([`Game::set_coop_cells`]). The cells around each load for
@@ -4285,7 +4329,7 @@ impl<'a> Game<'a> {
             coop_deaths_taken_back: BTreeMap::new(),
             world_logic_off: false,
             guest_own_quests: BTreeSet::new(),
-            story_plugins: Vec::new(),
+            story_plugins: story_plugins_of(&data.load_order),
             coop_cells: BTreeSet::new(),
             own_cells: BTreeSet::new(),
             coop_game: false,
