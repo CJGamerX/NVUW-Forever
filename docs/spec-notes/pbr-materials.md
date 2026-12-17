@@ -957,7 +957,7 @@ start that asked for it and has none says why in one line, `scene cube: off (...
   not a value the code holds to the world camera's (after a fall-back whose synthetic fill
   is not yet on the GPU the world camera can hold the sky's pair at the preset's scale while
   faces still draw at the unit). The identity holds term by term, not for the picture:
-  under Physical lighting several parts of the light sit on the world camera's view alone,
+  under Physical lighting several parts of the light sit on the world camera's view and not on the capture camera's,
   so the same surface can come out otherwise in the reflection [hypothesis: from the code
   (the per-view bindings of `engine/nvforever/src/physical_aerial.rs`, `ssao.rs`,
   `rtgi_volume/gpu.rs`, `sun_visibility.rs`); no capture under Physical lighting has been

@@ -6890,8 +6890,8 @@ never sees itself. With the display-value lighting nothing changes.
   specular captured, ...` comes at each bind and fall-back; the summary's `scene capture` count is
   1 in a Physical run with the capture and 0 with the display-value lighting.
 - **Without a pack**, Physical lighting with Scene now installs the capture and waits, as the
-  display-value lighting does without a pack: the blend shader and its pipeline are set up, no
-  camera is made, `scene cube: still waiting after 30 s ...` is logged, and the env-light aid's
+  display-value lighting does without a pack: the blend shader is loaded (its pipeline is queued
+  only at a first fade, scene_cube.rs `blend_cubes`), no camera is made, `scene cube: still waiting after 30 s ...` is logged, and the env-light aid's
   line ends `scene capture: not available ...` in place of `none in this run`. No picture changes.
 
 ## 4. Tried and dropped
