@@ -57,6 +57,11 @@ pub(super) fn sync_lobby_settings(mut coop: ResMut<Coop>, lobby: Option<ResMut<L
             rt.game.coop_hit_companions.clear();
         }
     }
+    // Shared faction standing is the host's world's rule (`stand_ins`, `replication`).
+    let shared = host && lobby.own_on("shared-faction-standing");
+    if coop.shared_standing != shared {
+        coop.shared_standing = shared;
+    }
     if guest {
         // Before the host's word: its defaults, read-only.
         let heard = coop.host_lobby.clone().unwrap_or_default();
