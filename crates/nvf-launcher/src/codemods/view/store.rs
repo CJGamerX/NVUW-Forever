@@ -405,6 +405,7 @@ impl Browser {
                 UNREADABLE
             }
             Some((_, Err(_))) => "Its source could not be read.",
+            None if self.is_off(source) => "Its source is switched off.",
             None if self.refresh.is_some() => "Its source is still being read.",
             _ => "Its source no longer lists this mod.",
         }
@@ -423,7 +424,7 @@ impl Browser {
             return "Checking sources…";
         }
         if !self.catalogs.is_empty() && self.catalogs.iter().all(|(_, c)| c.is_err()) {
-            return "No source could be read. Open Sources for the reason, then press Refresh.";
+            return "No source could be read. Open Manage sources for the reason, then press Refresh.";
         }
         let none_listed = self
             .catalogs
@@ -597,6 +598,7 @@ impl Browser {
             .and_then(|(_, r)| r.as_ref().ok())
             .and_then(|c| c.mods.iter().find(|e| e.id == id));
         let mut action = None;
+        let offline = self.offline_line(&repo);
         let switchable = owned.is_some() && local.package(&id).is_some();
         // What a rollback may go to: the offered release too when the installed one is above it
         // (it has become too new for this build), then the older readable ones; only ones that
@@ -656,7 +658,7 @@ impl Browser {
             let button = egui::Button::new(RichText::new(label).color(theme::p().on_gold))
                 .fill(theme::p().gold);
             if ui
-                .add_enabled(can_change && reviewed.compatible(), button)
+                .add_enabled(can_change && reviewed.compatible() && offline.is_none(), button)
                 .clicked()
             {
                 action = Some(Action::Install {
@@ -674,6 +676,9 @@ impl Browser {
         });
         if entry.is_none() {
             ui.label(self.why_unlisted(&id, &repo));
+        }
+        if let Some(line) = &offline {
+            ui.colored_label(theme::p().weak, line);
         }
         if let Some(why) = owned.and_then(|_| local.packages.get(&id)?.broken.as_deref()) {
             ui.colored_label(theme::p().bad, why);

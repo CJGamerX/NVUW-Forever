@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn deep_link_opens_a_confirmation_in_the_browser_before_persisting_or_fetching() {
+fn deep_link_opens_the_panel_with_the_repository_filled_in_and_fetches_nothing() {
     let uri = std::ffi::OsString::from("nvforever://add-source?github=Community/CodeMods");
     let handoff = cli_source(["--add-source".into(), uri]).unwrap();
     let mut browser = Browser::from_cli(handoff);
@@ -21,17 +21,17 @@ fn deep_link_opens_a_confirmation_in_the_browser_before_persisting_or_fetching()
             ..Default::default()
         };
         let out = ctx.run_ui(input, |ui| browser.page(ui, Some(&home), ""));
+        painted.clear();
         for shape in &out.shapes {
             collect_words(&shape.shape, &mut painted);
         }
         out.drop_without_applying_deltas();
     }
-    assert!(painted
-        .iter()
-        .any(|text| text == "Third-Party Source (Community/CodeMods)"));
-    assert!(painted.iter().any(|text| text == "Add this source"));
-    assert!(painted.iter().any(|text| text == "Cancel"));
-    assert!(browser.refresh.is_none());
+    assert!(painted.iter().any(|text| text == "Manage sources"));
+    assert!(painted.iter().any(|text| text == "Community/CodeMods"));
+    assert!(painted.iter().any(|text| text == "Check"));
+    assert!(!painted.iter().any(|text| text == "Add"), "Add waits for Check");
+    assert!(browser.refresh.is_none() && browser.panel.as_ref().unwrap().checking.is_none());
     assert!(!home.root.exists());
 }
 
@@ -457,7 +457,7 @@ fn an_empty_grid_says_why() {
     browser.refresh = None;
     let repo = Repo::try_from("Community/CodeMods".to_owned()).unwrap();
     browser.catalogs = vec![(repo, Err("GitHub returned HTTP 404".into()))];
-    assert_eq!(browser.empty_message(), "No source could be read. Open Sources for the reason, then press Refresh.");
+    assert_eq!(browser.empty_message(), "No source could be read. Open Manage sources for the reason, then press Refresh.");
     browser.catalogs = vec![made_up("Community/CodeMods", 0, |_| {})];
     assert_eq!(browser.empty_message(), "No code mods are listed yet.");
     browser.catalogs = vec![made_up("Community/CodeMods", 1, |_| {})];
@@ -829,7 +829,7 @@ fn the_toolbar_does_not_wrap_inside_a_phrase() {
     browser.refresh = Some(receive);
     let mut window = Window::new();
     let words = window.settle(&mut browser, &home);
-    let toolbar = words.iter().find(|(w, _)| w == "Add Source…").unwrap().1.y;
+    let toolbar = words.iter().find(|(w, _)| w == "Manage sources…").unwrap().1.y;
     let checking = words
         .iter()
         .find(|(w, _)| w == "Checking…")
