@@ -11,8 +11,8 @@
 //   (Cigolle et al. 2014, "A Survey of Efficient Representations for Independent Unit
 //   Vectors", JCGT 3(2)), each axis from [-1, 1] to [0, 1]: 10 + 10 bits.
 // - b: the perceptual roughness the forward shading used (0 to 1): 10 bits.
-// - a: the mark (2 bits, k / 3): which cube the forward shading reflected there. 0 nothing
-//   written (no data: the normal and roughness mean nothing); [`MARK_VIEW_CUBE`] the view's
+// - a: the mark (2 bits, k / 3): which cube the forward shading reflected there. 0 no cube
+//   (the normal and roughness hold where target 1's kind is above 0); [`MARK_VIEW_CUBE`] the view's
 //   reflection cube alone; [`MARK_PROBES`] Bevy's light-probe lookup with room probes in the
 //   view (the view's cube, or a room probe whose box holds the fragment blended over it); 3 is
 //   kept for a later writer (the sky's diffuse cube along the reflection, which Physical

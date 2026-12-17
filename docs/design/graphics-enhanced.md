@@ -6336,7 +6336,8 @@ encodes and decodes). Every value 0 means "no data".
   (Cigolle et al. 2014, JCGT 3(2)), each axis from [-1, 1] to [0, 1].
 - **The roughness** is the perceptual roughness the shading used, after every change the NIF
   fragment makes (outfit, desert specular anti-aliasing, mesh terrain blend, macro variation).
-- **The mark**, 2 bits (k / 3): 0 no data (the normal and roughness mean nothing); 1 the view's
+- **The mark**, 2 bits (k / 3): 0 no cube (the normal and roughness hold where target 1's kind
+  is above 0); 1 the view's
   reflection cube alone; 2 Bevy's light-probe array with room probes in the view (nvforever
   `reflection_sky/room_probes.rs`): the view's cube, or a room probe whose box holds
   the fragment, blended over it; 3 kept for a later writer (Physical lighting's pairing gives
@@ -6380,7 +6381,8 @@ encodes and decodes). Every value 0 means "no data".
   - **The general writer** (slice a): every opaque or alpha-tested material drawn in the main
     opaque pass writes, in its lit branch right after its lighting call, the normal it was lit
     with (`pbr_input.N`) and the perceptual roughness it was lit with, mark 0, W 0 and its kind:
-    the NIF main pass (objects, actors, the distant LOD and the mesh terrain blend; solid),
+    the NIF main pass (objects, actors, solid decals, the distant LOD and the mesh terrain blend;
+    solid),
     the landscape (`terrain.wesl`, after the layers fold, the Physical macro variation and its
     specular anti-aliasing; solid), grass (`grass.wesl`: the ground's normal, or under Physical
     lighting the tuft's, `grass_canopy_normal` under `GRASS_TUFT_NORMALS`, grass.rs; foliage), leaf cards and tree billboards (`tree.wesl`, whose fragment
@@ -6407,10 +6409,12 @@ encodes and decodes). Every value 0 means "no data".
     writer's end acts only where the mark is set. That the general writer comes first and the
     reflection writer passes the kind: nvf-shader-tests `surface_buffer`.
 - **No data** (kind 0, every channel 0) stays where nothing lit and opaque was drawn
-  [design]: the sky (the targets are cleared); unlit shapes (signs, glow cards, the unlit
+  [design]: the sky (its dome draws in the opaque pass and writes zero; behind it the targets
+  keep their clear value); unlit shapes (signs, glow cards, the unlit
   branch of the NIF, code mods' and Bevy's materials: a picture, not a lit surface a reader
   could take light from); the first-person shapes (below); every blended, additive,
-  multiplied or transmissive draw (water, refraction, glass, decals, clouds, the sky, distant
+  multiplied or transmissive draw (water, refraction, glass, blended decals, clouds, the sky's
+  blended layers, distant
   lights), whose pipelines never carry the key bit; the depth prepass and shadow passes, which
   never have the def; the landscape's surface bake (its own camera). A shader that returns
   `FragmentOutput` and writes nothing writes zero (a WGSL `var` is zero-initialised;
@@ -6459,16 +6463,18 @@ encodes and decodes). Every value 0 means "no data".
   0.45: 7.9%, under 0.6: 9.0%, under 0.75: 11.5%; traced at reach 0.60: 9.0%; with bounce data:
   70.0% (foliage 9.0%)` (`; the screen-space reflections do not run` in place of the reach's part
   where they do not). That count is what the reader's tuning starts from, and the bounce share
-  is the coverage slice b's reader will start from (values made up here: nothing of slice a has
-  run).
+  is the coverage slice b's reader will start from (values made up here).
 - **Cost**: the targets sit inside the `main_opaque_pass_3d` span; the resolve has its span
   `nvf_surface_resolve`. Not measured yet. Smoke: `surface-buffer-off`,
   `surface-buffer-on-single-sample`, `surface-buffer-on-msaa`, `surface-buffer-view-msaa`,
   `surface-buffer-view-bounce` (#8634: the bounce data's share at Goodsprings at noon, at or above
   a floor of 55 %; [observed: 2026-12-17, RTX 5070 Ti, 1280x720 at 4x] 85.0 %, foliage 7.5 %).
-  The general writers' cost with the reflections on (where nothing reads what they add) is not
-  measured yet [design: to be measured before slice b, main against the branch, with the reflections
-  on].
+  The general writers' cost with the reflections on (where nothing reads what they add)
+  [observed: 2026-12-17, RTX 5070 Ti, 1920x1080, Goodsprings, main against the branch, three
+  alternated runs each, medians of 33 samples]: `main_opaque_pass_3d` 1.12 ms against 1.11 ms at
+  4x multisampling and 0.92 ms against 0.87 ms with none, the whole frame's GPU time 2.44 against
+  2.45 ms and 2.06 against 1.93 ms: no difference outside the runs' own spread. Not measured on
+  an integrated GPU yet.
 
 **The reader: screen-space reflections** (slice S3; `surface_buffer/reflect.rs`,
 `surface_reflections.wesl`, `surface_reflections_downsample.wesl`,
