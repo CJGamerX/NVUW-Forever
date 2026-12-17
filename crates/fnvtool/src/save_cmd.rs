@@ -86,12 +86,14 @@ pub fn run(cmd: SaveCmd) -> anyhow::Result<Value> {
             let table = FunctionTable::load(&fp).with_context(|| fp.display().to_string())?;
 
             let plugins = open_load_order(&lo)?;
-            let plugin_entries: Vec<PluginEntry> = lo
-                .plugins
+            // The names the arguments stand for (a load-order text file expanded), so the
+            // header lists every plugin the save loads, not just the first argument (#8446).
+            let names = lo.resolved()?;
+            let plugin_entries: Vec<PluginEntry> = names
                 .iter()
                 .zip(&plugins)
-                .map(|(arg_name, plugin)| {
-                    let path = lo.data_dir.join(arg_name);
+                .map(|(name, plugin)| {
+                    let path = lo.data_dir.join(name);
                     let size = std::fs::metadata(&path).map_or(0, |m| m.len());
                     PluginEntry { name: plugin.name.clone(), size }
                 })
@@ -144,6 +146,37 @@ pub fn run(cmd: SaveCmd) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #8446: the converted save's header lists every plugin the load order names, so a
+    /// load-order text file (expanded by `resolved`) gives every plugin, not just the
+    /// first argument. The one-plugin bug (`lo.plugins` zipped against the opened list)
+    /// would leave the header with a single entry here.
+    #[test]
+    fn convert_lists_every_plugin_of_a_load_order_text_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Base.esm"), crate::esm_cmd::tests::minimal_plugin()).unwrap();
+        std::fs::write(dir.path().join("Addon.esp"), crate::esm_cmd::tests::minimal_plugin()).unwrap();
+        std::fs::write(dir.path().join("plugins.txt"), "Base.esm\nAddon.esp\n").unwrap();
+        let lo = LoadOrderArgs { data_dir: dir.path().to_path_buf(), plugins: vec!["plugins.txt".into()] };
+        let plugins = open_load_order(&lo).unwrap();
+        let names = lo.resolved().unwrap();
+        let entries: Vec<PluginEntry> = names
+            .iter()
+            .zip(&plugins)
+            .map(|(name, plugin)| {
+                let size = std::fs::metadata(lo.data_dir.join(name)).map_or(0, |m| m.len());
+                PluginEntry { name: plugin.name.clone(), size }
+            })
+            .collect();
+        // Every plugin the list names is in the header, in order.
+        let got: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(got, ["Base.esm", "Addon.esp"]);
+        // The remap the converter builds from these names keeps every saved form (none missing).
+        let saved = vec![PluginEntry { name: "Base.esm".into(), size: 0 }, PluginEntry { name: "Addon.esp".into(), size: 0 }];
+        let current: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+        let remap = fnv_save::PluginRemap::from_names(&saved, &current);
+        assert!(remap.missing().is_empty(), "every plugin maps: {:?}", remap.missing());
+    }
 
     #[test]
     fn inspect_fos_refuses_non_fos_file() {
