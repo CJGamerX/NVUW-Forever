@@ -399,7 +399,7 @@ impl Browser {
     }
 
     /// Why a mod has no entry to take its name and description from.
-    fn why_unlisted(&self, id: &str, source: &Repo) -> &'static str {
+    pub(super) fn why_unlisted(&self, id: &str, source: &Repo) -> &'static str {
         match self.catalogs.iter().find(|(repo, _)| source.matches(repo)) {
             Some((_, Ok(catalog))) if catalog.unreadable.iter().any(|other| other == id) => {
                 UNREADABLE

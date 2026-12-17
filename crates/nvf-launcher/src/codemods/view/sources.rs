@@ -170,7 +170,7 @@ impl Browser {
     }
 
     /// Start Check: read the repository's catalog and save nothing.
-    fn check_source(&mut self, ctx: &egui::Context) {
+    pub(super) fn check_source(&mut self, ctx: &egui::Context) {
         let Some(panel) = &mut self.panel else { return };
         panel.from_link = false;
         let typed = panel.input.trim().to_owned();
@@ -200,7 +200,7 @@ impl Browser {
     }
 
     /// Add what Check found, if the text still is what was checked.
-    fn add_checked(&mut self, home: &EngineHome) {
+    pub(super) fn add_checked(&mut self, home: &EngineHome) {
         if let Err(error) = unless_running(&self.running, self.developer_game(), self.developer.mode) {
             self.note = Some((error, true));
             return;
@@ -228,7 +228,7 @@ impl Browser {
     }
 
     /// Switch a source on or off. Off: its catalog leaves the page at once; installed mods stay.
-    fn switch_source(&mut self, home: &EngineHome, ctx: &egui::Context, repo: &Repo, on: bool) {
+    pub(super) fn switch_source(&mut self, home: &EngineHome, ctx: &egui::Context, repo: &Repo, on: bool) {
         if let Err(error) = unless_running(&self.running, self.developer_game(), self.developer.mode) {
             self.note = Some((error, true));
             return;
@@ -250,7 +250,7 @@ impl Browser {
         self.note = None;
     }
 
-    fn ask_remove(&mut self, repo: &Repo) {
+    pub(super) fn ask_remove(&mut self, repo: &Repo) {
         if let Err(error) = unless_running(&self.running, self.developer_game(), self.developer.mode) {
             self.note = Some((error, true));
             return;
