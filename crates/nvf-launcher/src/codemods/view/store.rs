@@ -530,7 +530,9 @@ impl Browser {
     /// `NVF_LAUNCHER_PAGE=codemods:<spec>`, for screenshots: `installed`, `filters`,
     /// `filtered:<owner/repo>` (every filter set, with that source), `details:<id>`,
     /// `on:<id>` or `off:<id>` (the Installed tab with that button pressed), or `running:`
-    /// before any of these (as if the game ran).
+    /// before any of these (as if the game ran). `sources` opens the Manage sources panel,
+    /// `sources:<owner/repo>` with that repository checked, `remove:<owner/repo>` the prompt
+    /// for removing that source.
     pub(crate) fn aid(&mut self, spec: &str) {
         if let Some(rest) = spec.strip_prefix("running:") {
             self.aid_running = true;
@@ -552,6 +554,16 @@ impl Browser {
             self.sort = SortBy::Source;
             self.tier_filter = Some(Tier::Gameplay);
             self.permission_filter = Some("config");
+        } else if spec == "sources" {
+            self.panel = Some(Panel::default());
+        } else if let Some(source) = spec.strip_prefix("sources:") {
+            self.panel = Some(Panel {
+                input: source.to_owned(),
+                check_now: true,
+                ..Panel::default()
+            });
+        } else if let Some(source) = spec.strip_prefix("remove:") {
+            self.remove_aid = Repo::try_from(source.to_owned()).ok();
         } else if let Some(id) = spec.strip_prefix("details:") {
             self.open_id = Some(id.to_owned());
         }
@@ -574,7 +586,7 @@ impl Browser {
 
     /// Whether sources are still being read (a screenshot waits for them).
     pub(crate) fn loading(&self) -> bool {
-        self.refresh.is_some()
+        self.refresh.is_some() || self.panel.as_ref().is_some_and(|p| p.checking.is_some())
     }
 
     /// Everything about the selected mod, under its name and main button.

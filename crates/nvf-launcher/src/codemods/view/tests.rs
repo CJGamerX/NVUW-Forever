@@ -1964,3 +1964,22 @@ fn switching_a_source_on_and_off_is_one_atomic_write() {
     browser.switch_source(&home, &ctx, &repo_of("Bad/One"), false);
     assert!(!browser.is_off(&repo_of("Bad/One")));
 }
+
+#[test]
+fn the_screenshot_aid_opens_the_panel_a_check_or_the_removal_prompt() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.aid("sources");
+    assert!(browser.panel.as_ref().is_some_and(|p| p.input.is_empty() && !p.check_now));
+    browser.aid("sources:Already/Listed");
+    browser.sources = vec![repo_of("Already/Listed")];
+    Window::new().settle(&mut browser, &home);
+    let panel = browser.panel.as_ref().unwrap();
+    assert!(!panel.check_now && panel.checking.is_none(), "an existing source is not fetched");
+    assert!(panel.checked.as_ref().is_some_and(|(_, r)| r.is_err()));
+    browser.panel = None;
+    removal_home(&mut browser, &home);
+    browser.aid("remove:Community/CodeMods");
+    assert!(browser.removal.is_none());
+    Window::new().settle(&mut browser, &home);
+    assert!(browser.removal.as_ref().is_some_and(|r| r.mods.len() == 1));
+}

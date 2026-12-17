@@ -36,6 +36,8 @@ pub(crate) struct Browser {
     offline: Vec<(Repo, Offline)>,
     /// The Manage sources panel.
     panel: Option<Panel>,
+    /// Screenshot aid: the source whose removal prompt opens once the installed mods are read.
+    remove_aid: Option<Repo>,
     removal: Option<Removal>,
     operation: Option<Receiver<Result<Done, String>>>,
     /// A game or benchmark the launcher started runs; shared with the worker thread.
@@ -184,6 +186,8 @@ struct Panel {
     checked: Option<(String, Result<Checked, String>)>,
     /// Opened by a link: nothing is fetched until Check.
     from_link: bool,
+    /// Screenshot aid: press Check on the first frame.
+    check_now: bool,
 }
 
 /// Removing a source: its installed mods, and what to do with them.

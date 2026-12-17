@@ -97,7 +97,10 @@ impl Browser {
             }
         });
         let Some(panel) = &mut self.panel else { return };
-        let mut pressed = Pressed::default();
+        let mut pressed = Pressed {
+            check: std::mem::take(&mut panel.check_now),
+            ..Pressed::default()
+        };
         let response = egui::Modal::new(egui::Id::unique("manage-codemod-sources")).show(ctx, |ui| {
             ui.set_width(520.0f32.min(ui.ctx().content_rect().width() - 48.0));
             ui.heading("Manage sources");
@@ -123,7 +126,7 @@ impl Browser {
             let current = panel.input.trim().to_owned();
             ui.horizontal(|ui| {
                 let idle = panel.checking.is_none() && !current.is_empty();
-                pressed.check = ui.add_enabled(idle, egui::Button::new("Check")).clicked();
+                pressed.check |= ui.add_enabled(idle, egui::Button::new("Check")).clicked();
                 if panel.checking.is_some() {
                     ui.spinner();
                     ui.label("Checking…");
@@ -271,6 +274,11 @@ impl Browser {
     }
 
     pub(super) fn removal_dialog(&mut self, ctx: &egui::Context, home: &EngineHome, ini: &str) {
+        if self.local.is_some() {
+            if let Some(repo) = self.remove_aid.take() {
+                self.ask_remove(&repo);
+            }
+        }
         let Some(removal) = &self.removal else { return };
         let ids: Vec<String> = removal.mods.iter().map(|(id, _)| id.clone()).collect();
         let dependents = self.local.as_ref().map_or_else(Vec::new, |l| l.dependents_of(&ids));
