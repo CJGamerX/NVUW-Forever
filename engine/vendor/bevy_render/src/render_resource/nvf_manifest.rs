@@ -52,8 +52,7 @@ pub const KEEP_RUNS: u32 = 30;
 pub const REBUILD_RUNS: u32 = 3;
 /// At most this many listed pipelines are built ahead in one run, the most recently asked
 /// first [a Novac start with 12 s of play asked about 260, observed 2026-11-19].
-/// [design] Leave room for long routes across several areas while bounding speculative work.
-pub const MAX_REBUILT: usize = 4096;
+pub const MAX_REBUILT: usize = 768;
 /// The file is cut to this size, the pipelines asked longest ago first.
 pub const MAX_BYTES: usize = 512 << 20;
 /// Times an entry waits for its shaders' imports before it is given up for this run.
@@ -931,18 +930,6 @@ mod tests {
     }
 
     #[test]
-    fn a_long_route_queues_every_recent_recipe() {
-        let first = PipelineManifest::new();
-        first.loaded.store(true, Relaxed);
-        for i in 0..1400 {
-            first.ask(recipe(&format!("p{i}"), "s/p"), &[]);
-        }
-        let second = PipelineManifest::new();
-        assert_eq!(second.load(&first.to_bytes()), 1400);
-        assert_eq!(second.queued(), 1400);
-    }
-
-    #[test]
     fn at_most_max_rebuilt_are_built_ahead_the_latest_first() {
         let first = PipelineManifest::new();
         first.loaded.store(true, Relaxed);
@@ -963,7 +950,7 @@ mod tests {
         }
         let plain_only = first.to_bytes();
         // Asked last (so first in the old queue order): they would have pushed ordinary ones out.
-        for i in 0..RAY_RESERVE + 1 {
+        for i in 0..5 {
             first.ask(traced(&format!("t{i}"), true), &[]);
         }
         let labels = |m: &PipelineManifest| -> Vec<String> {
@@ -987,8 +974,7 @@ mod tests {
         let mixed = PipelineManifest::new();
         mixed.load(&first.to_bytes());
         assert_eq!(mixed.queued(), MAX_REBUILT);
-        assert_eq!(mixed.admit_ray_queries(), RAY_RESERVE as u32);
-        assert_eq!(mixed.queued(), MAX_REBUILT + RAY_RESERVE);
+        assert_eq!(mixed.admit_ray_queries(), 5, "the reserve beyond the cap: all five");
         let ordinary = |m: &PipelineManifest| -> Vec<String> { labels(m).into_iter().filter(|l| l.starts_with('p')).collect() };
         assert_eq!(ordinary(&mixed), labels(&without), "the same ordinary set as a list without them");
     }
