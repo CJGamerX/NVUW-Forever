@@ -599,11 +599,13 @@ impl Browser {
         let mut action = None;
         let switchable = owned.is_some() && local.package(&id).is_some();
         // What a rollback may go to: the offered release too when the installed one is above it
-        // (it has become too new for this build), then the older readable ones.
+        // (it has become too new for this build), then the older readable ones; only ones that
+        // run here.
         let releases = || {
             entry
                 .into_iter()
                 .flat_map(|e| std::iter::once(&e.current).chain(&e.previous_versions))
+                .filter(|r| r.compatible())
         };
         let history = |old: &&Release| {
             owned.is_some_and(|receipt| {
