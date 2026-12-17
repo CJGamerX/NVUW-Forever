@@ -54,7 +54,13 @@ Graphics, the launcher on High performance [design].
   default known (the built-in copy) the rule holds, so the launcher never greys or hides a row
   the game may not. No tab the launcher shows can have every row hidden (only the game's
   Controls tab can). Greying the game decides from the machine (the
-  GPU, DLSS's files, a run's command line) is the game's alone; a choice that is an action, not a value (Download DLSS… on
+  GPU, DLSS's files, a run's command line) is the game's alone. One hint stands in for it
+  (#8367): on the four ray-traced rows the game's known-crash rule (#8069, AMD integrated
+  graphics under Windows) may refuse, a line names the rule and the key
+  `rt-ignore-known-crash` where it may apply, the rows not greyed
+  (`nvf_settings_layout::known_crash::hint_applies`: a Windows build not under Wine, the key
+  off, the card the game will use AMD's). The launcher lists cards by PCI IDs and cannot tell
+  integrated from discrete, so the line also shows for a lone discrete AMD card; a choice that is an action, not a value (Download DLSS… on
   the Upscaler row), is not in it. A row whose INI value the game's row takes is drawn from the
   game's row before the launcher's own lists (`src/display.rs`), which stay for the rows the INI
   keeps by another word than the choice's name (Display sync `variable`, Language `en`, …). Before the game has written one (a first start, a game
@@ -416,7 +422,11 @@ on fixture folders and a fixture zip/tar.gz (no real release is downloaded by an
   installed (`hand_over_to_wanted_channel`; never after `--channel`, `--updated` or
   `--rolled-back`). On Nightly the version is the build id (`20261212.1`), shown as
   "Nightly 12 Dec 2026" with a NIGHTLY mark; its updater compares build ids and keeps one
-  previous nightly as `update/previous/v<build id>/`. Remove Nightly (Stable's Version card,
+  previous nightly as `update/previous/v<build id>/`. The nightly's Version card also has
+  **Choose a nightly…** (#8081): every nightly still published on NVForever-Nightly (the
+  newest 7), newest first, the running one marked; the kept one rolls back at once, any other
+  goes through the update dialog ("Run Nightly 12 Dec 2026 in place of …", Install it), so the
+  one it replaces is kept and the next start offers the newest again. Remove Nightly (Stable's Version card,
   after a question) deletes `nightly/` and the nightly cache; its saves stay in
   `saves/Nightly`.
 - **Crates.** `zip` 9 (MIT; deflate only, no AES/bzip2/lzma/zstd), `tar` 0.4 (MIT/Apache-2.0,

@@ -617,6 +617,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x106C, "GetWeaponAnimType", Impl(actor::get_weapon_anim_type)),
             (0x111E, "IsSneaking", Impl(senses::is_sneaking)),
             (0x1032, "GetTalkedToPC", Impl(misc::get_talked_to_pc)),
+            (0x10AC, "GetTalkedToPCParam", Impl(misc::get_talked_to_pc_param)),
             (0x1245, "ShowLoveTesterMenuParams", Impl(misc::show_love_tester_menu)),
             (0x1173, "ShowBarterMenu", Impl(misc::show_barter_menu)),
             (0x1123, "PlayMagicShaderVisuals", Impl(misc::play_magic_shader_visuals)),
@@ -910,8 +911,10 @@ pub fn lookup(opcode: u16) -> Option<&'static Kind> {
 /// Script-extender functions (catalogue `family: "extender"`), by catalogue name. The
 /// game files give them no opcodes: a running extender assigns them (script-functions.md
 /// §2), so they are dispatched by name, like [`console_registry`], once the extender
-/// compiler and table give them numbers (docs/design/extender-compat.md). Empty until the
-/// first one is built. A test checks each name against the catalogue.
+/// compiler and table give them numbers (docs/design/extender-compat.md). Empty: the
+/// extender functions that are built are dispatched by name in `crate::nvse` and listed in
+/// its registry ([`crate::nvse::extender_registry`], checked against the code by the test
+/// `extender_registry`, #7895). A test checks each name here against the catalogue.
 pub fn ext_registry() -> &'static [(&'static str, Kind)] {
     &[]
 }
