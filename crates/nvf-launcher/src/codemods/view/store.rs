@@ -700,6 +700,9 @@ impl Browser {
                 .and_then(|_| local.package(&id))
                 .map(|had| &reviewed.info.permissions - &had.permissions)
                 .unwrap_or_default();
+            for newer in &entry.newer {
+                ui.colored_label(theme::p().bad, newer.line());
+            }
             inspect_release(ui, reviewed, local, &added);
             if !changed && entry.previous_versions.iter().any(|old| history(&old)) {
                 ui.strong("Older versions");
