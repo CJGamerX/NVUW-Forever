@@ -1041,13 +1041,19 @@ fn fetch(repo: &Repo, mut url: String, file: &str, cap: u64) -> Result<Vec<u8>, 
 }
 
 fn fetch_catalog(repo: &Repo) -> Result<Catalog, String> {
+    fetch_index(repo).map(|(catalog, _)| catalog)
+}
+
+/// The catalog and the index bytes it was read from (which the browser keeps for offline use).
+fn fetch_index(repo: &Repo) -> Result<(Catalog, Vec<u8>), String> {
     let bytes = fetch(
         repo,
         format!("{}/releases/latest/download/{INDEX}", repo.url()),
         INDEX,
         MAX_METADATA,
     )?;
-    Catalog::parse(&bytes, repo)
+    let catalog = Catalog::parse(&bytes, repo)?;
+    Ok((catalog, bytes))
 }
 
 #[cfg(test)]
