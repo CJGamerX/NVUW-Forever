@@ -6877,10 +6877,12 @@ never sees itself. With the display-value lighting nothing changes.
   lighting; under Physical lighting each also changes the unit set, so it can show as a step in
   the reflection's brightness [hypothesis on its size: not measured yet].
 - **The capture waits for its light**: under Physical lighting scene_cube.rs `drive` draws no face
-  until the capture camera holds its light (the wait for the synthetic cube can pass on the black
-  synthetic pair before the sky's first rebuild, since it compares only the specular), and logs
-  `scene cube: still waiting for the capture camera's environment light ...` once after 600
-  frames.
+  until the capture camera holds its light, and logs `scene cube: still waiting for the capture
+  camera's environment light ...` once after 600 frames. A defensive guard: physical_ibl.rs
+  publishes the sky's cubes in the first frame's Update, before the light is written in
+  PostUpdate, so in the game the capture camera is lit in the frame it is made; only the table
+  would let a capture start on the black synthetic pair first (the wait for the synthetic cube
+  compares the specular alone).
 - **Sun shadows** stay out of the capture under Physical lighting too (§8.9 item 2).
 - **Log**: the paired line `...; paired with physical diffuse IBL)` is not logged on a fall-back
   from a capture (environment_light.rs `tells_pairing`), so it keeps its meaning and count in

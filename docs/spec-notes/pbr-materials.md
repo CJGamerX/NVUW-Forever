@@ -886,10 +886,13 @@ start that asked for it and has none says why in one line, `scene cube: off (...
   capture takes only the specular's place, beside the sky's diffuse light; that pair needs
   the reflection gate too, whose pairing lets only the authored fragments that opt in read
   the view's specular [documented: `engine/nvforever/src/environment_light.rs` `table`,
-  `Avail::has`]. The wait for the synthetic cube compares only the specular, so under
-  Physical lighting it can pass before the sky's first rebuild; then no face is drawn until
-  the capture camera holds its light (`drive`; one line, `scene cube: still waiting for the
-  capture camera's environment light ...`, after 600 frames) [documented: `scene_cube.rs`].
+  `Avail::has`]. Under Physical lighting no face is drawn until the capture camera holds its
+  light (`drive`; one line, `scene cube: still waiting for the capture camera's environment
+  light ...`, after 600 frames) [documented: `scene_cube.rs`]. The guard is defensive: in
+  the game the sky's cubes are published in the first frame's Update, before the light is
+  written in PostUpdate, so the capture camera is lit in the frame it is made [documented:
+  `engine/nvforever/src/physical_ibl.rs` `update_physical_ibl`]; only the table would allow a
+  capture to start first, the wait for the synthetic cube comparing the specular alone.
   Without a pack, Physical lighting with Scene installs the capture and waits, as the
   display-value lighting does: no camera is made and no picture changes [design].
 - **What is captured.** [documented: `scene_cube.rs`] A camera of its own at the world

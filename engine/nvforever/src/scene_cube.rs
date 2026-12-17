@@ -936,7 +936,8 @@ fn drive(
         camera.is_active = false;
         stop_filtering(&mut state, &mut commands);
         state.phase = Phase::Off("the blend pipeline failed");
-        // environment_light.rs shows the synthetic cube again once nothing is bound.
+        // environment_light.rs shows the synthetic cube again once nothing is bound (under
+        // Physical lighting its specular, beside the sky's diffuse light).
         if fly.is_some() && synthetic.is_some() && state.bound.is_some() {
             state.fallbacks += 1;
         }
@@ -951,7 +952,8 @@ fn drive(
     };
     let Some((_, attached)) = synthetic else {
         // The world camera lost its synthetic cube (replaced, or a new camera): drop ours too
-        // until the synthetic one is back (environment_light.rs then gives the camera no light).
+        // until the synthetic one is back (environment_light.rs then gives the camera no light
+        // with the display-value lighting, the sky's own pair under Physical lighting).
         camera.is_active = false;
         abort_in_flight(&mut state, &mut commands);
         if state.bound.is_some() {
@@ -979,7 +981,7 @@ fn drive(
         state.shown.room_changed();
         state.stage = Stage::Idle;
         // environment_light.rs shows the synthetic cube again once nothing is bound, written
-        // or not.
+        // or not (under Physical lighting its specular, beside the sky's diffuse light).
         if !first && state.bound.is_some() {
             state.bound = None;
             state.fallbacks += 1;
@@ -1070,9 +1072,15 @@ fn drive(
                 return;
             }
             // A lit capture camera draws no face before its light is on it (module notes,
-            // "Capture"): environment_light.rs gives it once the sky's cubes are published,
-            // which a capture can precede (the world camera's synthetic cube is attached
-            // before the sky's first rebuild too).
+            // "Capture"); a defensive guard [design]. In the game the sky's cubes come first:
+            // physical_ibl.rs `update_physical_ibl` runs in Update with no run condition, its
+            // first frame always rebuilds (`needs_rebuild(None)`) and publishes `SkyLight`'s
+            // cubes, and `write_lights` runs later, in PostUpdate, so the world camera's first
+            // light already holds the sky's diffuse and the capture camera is lit in the frame
+            // it is spawned in [documented: physical_ibl.rs]. Only the table would allow the
+            // other order: the wait for the synthetic cube compares the specular alone, which
+            // its last pair, black diffuse beside the synthetic specular, also has (the tests
+            // start there).
             if capture_lit && !capture_has_light {
                 camera.is_active = false;
                 state.light_waits += 1;
