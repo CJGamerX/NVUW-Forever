@@ -505,18 +505,21 @@ fn the_writers_occlusion_is_the_lightings() {
 }
 
 /// nvforever's passes over the buffer: the first-sample resolve, the developer view in each of
-/// its channels and the count.
+/// its channels (the bounce light's kind, #8634, among them) and the count, which binds both
+/// targets.
 #[test]
 fn the_buffer_passes_compose() {
     let mut compiler = Compiler::with_ambient_occlusion_hook();
     let resolve = compiler.compile("nvforever/surface_buffer_resolve.wesl", &[]);
     assert!(resolve.module.entry_points.iter().any(|e| e.name == "resolve" && e.stage == naga::ShaderStage::Fragment));
-    for def in ["VIEW_NORMAL", "VIEW_ROUGHNESS", "VIEW_MARK", "VIEW_WEIGHT"] {
+    for def in ["VIEW_NORMAL", "VIEW_ROUGHNESS", "VIEW_MARK", "VIEW_WEIGHT", "VIEW_BOUNCE"] {
         let view = compiler.compile("nvforever/surface_buffer_view.wesl", &[def]);
         assert!(view.module.entry_points.iter().any(|e| e.name == "view" && e.stage == naga::ShaderStage::Fragment), "{def}");
     }
     let count = compiler.compile("nvforever/surface_buffer_count.wesl", &[]);
     assert!(count.module.entry_points.iter().any(|e| e.name == "count" && e.stage == naga::ShaderStage::Compute));
+    let textures = count.module.global_variables.iter().filter(|(_, v)| matches!(count.module.types[v.ty].inner, naga::TypeInner::Image { .. })).count();
+    assert_eq!(textures, 2, "the count reads target 0 and target 1");
 }
 
 /// The buffer's reader (slice S3): the screen-space reflection pass on a single-sample view and
