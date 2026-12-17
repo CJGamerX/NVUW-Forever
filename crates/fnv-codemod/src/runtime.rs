@@ -99,7 +99,13 @@ const GAMEPLAY_HOSTCALL_FUEL: usize = 2 * 1024 * 1024;
 /// uploaded feature matrices (docs/design/code-mods-0.4-animation.md §5.2).
 pub const MOTION_HOSTCALL_FUEL: usize = 4 * 1024 * 1024;
 pub const EPOCH_PERIOD: Duration = Duration::from_micros(500);
-const VISUAL_EPOCHS: u64 = 2;
+/// A visual tick's target (about 1 ms): the frame's visual budget starts a mod's
+/// tick only with this much left.
+const VISUAL_TARGET_EPOCHS: u64 = 2;
+/// Where a visual tick is stopped (about 8 ms of wall time). Wall time includes time
+/// the OS runs other work, so a tick past the target on a busy machine is not stopped:
+/// only a runaway one (#8093).
+const VISUAL_EPOCHS: u64 = 16;
 /// Cooperative epoch budget (`4 * 500 us`, guaranteed `>= 1.5 ms`, max `2 ms`) in `AudioDecideSet`
 /// so a 50-sound batch completes even at phase boundary while infinite loops trap promptly.
 const AUDIO_EPOCHS: u64 = 4;
@@ -497,7 +503,8 @@ pub struct Host {
     /// other than time raises it, as the tests share one engine whose epoch every
     /// parallel test's frame advances (#7120).
     visual_epochs: u64,
-    #[cfg(test)]
+    /// Epochs an audio-decide pass may run ([`AUDIO_EPOCHS`]); raised the same way, by a
+    /// test that checks something other than time (#8394).
     audio_epochs: u64,
     #[cfg(test)]
     audio_epoch_gate: Option<Arc<AtomicBool>>,
@@ -685,7 +692,6 @@ impl Host {
             saved: BTreeMap::new(),
             visual_start: 0,
             visual_epochs: VISUAL_EPOCHS,
-            #[cfg(test)]
             audio_epochs: AUDIO_EPOCHS,
             #[cfg(test)]
             audio_epoch_gate: None,
@@ -2252,7 +2258,37 @@ impl Host {
         let added: Vec<_> = plan.order.iter().filter(|id| !self.gameplay_active(id)).cloned().collect();
         let selected = Plan { order: added.clone(), disabled: BTreeMap::new(), warnings: Vec::new() };
         let failed = self.load_plan_in_game(discovery, &selected, vfs, game);
-        for id in added.iter().filter(|id| !failed.contains_key(*id)) {
+        self.deliver_late_game_loaded(&added, &failed, game);
+        Some(failed)
+    }
+
+    /// Stop every guest and load `plan` from `discovery` again, in the plan's own order
+    /// (developer mode's refresh, #8186): changes of order, replaced packages and new ones
+    /// apply. Saved storage and each mod's instance generation carry on. Returns the mods
+    /// that failed to load; the others run.
+    pub fn restart_plan_in_game(
+        &mut self,
+        discovery: &Discovery,
+        plan: &Plan,
+        vfs: Option<&Vfs>,
+        game: &mut Game<'_>,
+    ) -> BTreeMap<String, String> {
+        self.saved = self.retire_all_in_game(game);
+        self.mods.clear();
+        self.registry = Registry::default();
+        let failed = self.load_plan_in_game(discovery, plan, vfs, game);
+        self.deliver_late_game_loaded(&plan.order, &failed, game);
+        failed
+    }
+
+    /// The game-loaded notification for mods that started during a running game.
+    fn deliver_late_game_loaded(
+        &mut self,
+        ids: &[String],
+        failed: &BTreeMap<String, String>,
+        game: &mut Game<'_>,
+    ) {
+        for id in ids.iter().filter(|id| !failed.contains_key(*id)) {
             if self.mods.iter().find(|m| m.id == *id).and_then(|m| m.gameplay.as_ref())
                 .is_some_and(|tier| GuestCall::GameLoaded.is_exported(tier))
             {
@@ -2260,7 +2296,6 @@ impl Host {
             }
             self.deliver_game_loaded_to(game, id);
         }
-        Some(failed)
     }
 
     /// Deliver the restored game's lifecycle notification in load order.
@@ -2683,6 +2718,16 @@ impl Host {
     #[cfg(any(test, feature = "test-support"))]
     pub fn lift_visual_time_limit(&mut self) {
         self.visual_epochs = u64::MAX / 2;
+    }
+
+    /// Lets every audio-decide pass run without its wall-clock limit ([`AUDIO_EPOCHS`]),
+    /// for a test in another crate that checks something other than time: as with
+    /// [`Host::lift_visual_time_limit`], every parallel test advances the one engine's
+    /// epoch, so a busy runner stopped a test mod's `on-sounds-start` and the test read
+    /// its sound unchanged (`voice::tests` in nvf-play, #8394).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lift_audio_time_limit(&mut self) {
+        self.audio_epochs = u64::MAX / 2;
     }
 
     #[cfg(test)]
@@ -3219,7 +3264,7 @@ impl Host {
             let Some(tier) = visual.as_mut() else {
                 continue;
             };
-            if budget.saturating_sub(elapsed()) < EPOCH_PERIOD * VISUAL_EPOCHS as u32 {
+            if budget.saturating_sub(elapsed()) < EPOCH_PERIOD * VISUAL_TARGET_EPOCHS as u32 {
                 break;
             }
             tier.set_time(self.time);
@@ -3286,7 +3331,6 @@ impl Host {
                 continue;
             }
 
-            #[cfg(test)]
             let audio_epochs = self.audio_epochs;
             #[cfg(test)]
             let epoch_gate = self.audio_epoch_gate.clone();
@@ -3308,7 +3352,7 @@ impl Host {
                     tier.store.set_epoch_deadline(audio_epochs);
                 }
                 #[cfg(not(test))]
-                tier.store.set_epoch_deadline(AUDIO_EPOCHS);
+                tier.store.set_epoch_deadline(audio_epochs);
                 tier.store.data_mut().in_audio_decide = true;
                 tier.store.data().scope.begin();
                 let outcome = contain_host_panic(|| {
