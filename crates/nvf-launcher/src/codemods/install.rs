@@ -16,7 +16,10 @@ const BROWSER: &str = ".codemod-browser";
 const OFF: &str = "sources-off.json";
 /// Each source's last catalog, one file per source, under `BROWSER` [design].
 const CATALOGS: &str = "catalogs";
-/// The most a saved catalog's file may hold: the index (at most `MAX_METADATA`, escaped) and its date.
+/// The most a saved catalog's file may hold: the index (at most `MAX_METADATA`) and its date, the
+/// index written as a JSON string. Valid JSON at most doubles when escaped (`"`, `\` and line
+/// breaks become two bytes; anything else stays as it is, a raw control character being invalid),
+/// so a largest index fits with room to spare [design].
 const MAX_SAVED: u64 = 4 * MAX_METADATA;
 const MANIFEST: u64 = 64 * 1024;
 /// Where the game keeps which code mods are on and the permissions accepted for each
@@ -67,7 +70,9 @@ pub(super) fn add_repo(home: &EngineHome, repo: Repo) -> Result<(), String> {
 }
 
 pub(super) fn remove_repo(home: &EngineHome, repo: &Repo) -> Result<(), String> {
-    edit_sources(home, |repos| {
+    // One lock for the registry and the off-list, so a busy lock cannot leave one done.
+    let _lock = lock(home)?;
+    edit_sources_locked(home, |repos| {
         if repo.verified() {
             return Err("The stock source is part of NVForever.".into());
         }
@@ -76,9 +81,8 @@ pub(super) fn remove_repo(home: &EngineHome, repo: &Repo) -> Result<(), String> 
     })?;
     // What was kept for it is of no use now; a leftover is harmless, so a failure is not one.
     let _ = fs::remove_file(saved_path(home, repo));
-    let _lock = lock(home)?;
     if sources_off(home).is_ok_and(|off| off.iter().any(|r| r.matches(repo))) {
-        let _ = write_off(home, |off| off.retain(|r| !r.matches(repo)));
+        let _ = write_off(home, &[], |off| off.retain(|r| !r.matches(repo)));
     }
     Ok(())
 }
@@ -101,8 +105,18 @@ pub(super) fn sources_off(home: &EngineHome) -> Result<Vec<Repo>, String> {
     }
 }
 
-fn write_off(home: &EngineHome, edit: impl FnOnce(&mut Vec<Repo>)) -> Result<(), String> {
-    let mut off = sources_off(home)?;
+/// Rewrite the off-list. A file that cannot be parsed is replaced, starting from `known` (what
+/// the page believes is off) instead of failing on every press; a file that cannot be read still fails.
+fn write_off(
+    home: &EngineHome,
+    known: &[Repo],
+    edit: impl FnOnce(&mut Vec<Repo>),
+) -> Result<(), String> {
+    let path = home.root.join(BROWSER).join(OFF);
+    let mut off = match read_local(&path, MAX_METADATA).map_err(string)? {
+        None => Vec::new(),
+        Some(bytes) => serde_json::from_slice::<Off>(&bytes).map_or_else(|_| known.to_vec(), |o| o.off),
+    };
     edit(&mut off);
     let body = serde_json::to_vec(&Off { off }).map_err(string)?;
     make_dir(&home.root.join(BROWSER)).map_err(string)?;
@@ -110,9 +124,14 @@ fn write_off(home: &EngineHome, edit: impl FnOnce(&mut Vec<Repo>)) -> Result<(),
 }
 
 /// Switch a source on or off: one locked, atomic write that changes nothing when it fails.
-pub(super) fn set_source_on(home: &EngineHome, repo: &Repo, on: bool) -> Result<(), String> {
+pub(super) fn set_source_on(
+    home: &EngineHome,
+    known: &[Repo],
+    repo: &Repo,
+    on: bool,
+) -> Result<(), String> {
     let _lock = lock(home)?;
-    write_off(home, |off| {
+    write_off(home, known, |off| {
         off.retain(|r| !r.matches(repo));
         if !on {
             off.push(repo.clone());
@@ -201,6 +220,14 @@ fn edit_sources(
     edit: impl FnOnce(&mut Vec<Repo>) -> Result<(), String>,
 ) -> Result<(), String> {
     let _lock = lock(home)?;
+    edit_sources_locked(home, edit)
+}
+
+/// `edit_sources` for a caller that holds the lock.
+fn edit_sources_locked(
+    home: &EngineHome,
+    edit: impl FnOnce(&mut Vec<Repo>) -> Result<(), String>,
+) -> Result<(), String> {
     let mut repos = sources(home)?;
     edit(&mut repos)?;
     if repos.len() > 32 {

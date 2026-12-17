@@ -91,6 +91,7 @@ impl Browser {
         // Room the Check result takes below the list, so the panel stays inside the window.
         let below = if self.panel.as_ref().is_some_and(|p| p.checked.is_some()) { 130.0 } else { 0.0 };
         let can_change = self.can_change();
+        let can_switch = can_change && self.refresh.is_none();
         let locked = self.game_running().then(|| {
             if self.developer_game() {
                 None
@@ -114,7 +115,7 @@ impl Browser {
                 .max_height((ui.ctx().content_rect().height() - 290.0 - below).max(80.0))
                 .show(ui, |ui| {
                     for row in &rows {
-                        source_row(ui, row, can_change, &mut pressed);
+                        source_row(ui, row, can_change, can_switch, &mut pressed);
                         ui.separator();
                     }
                 });
@@ -219,11 +220,14 @@ impl Browser {
         }
         match install::add_repo(home, found.repo.clone()) {
             Ok(()) => {
-                let _ = install::save_catalog(home, &found.repo, &found.index, &install::today());
+                let kept = install::save_catalog(home, &found.repo, &found.index, &install::today());
                 panel.input.clear();
                 self.sources.push(found.repo.clone());
                 self.catalogs.push((found.repo, Ok(found.catalog)));
-                self.note = Some(("Source added.".into(), false));
+                self.note = Some(match kept {
+                    Ok(()) => ("Source added.".into(), false),
+                    Err(error) => (format!("Source added, but its catalog could not be kept: {error}"), true),
+                });
             }
             Err(error) => {
                 panel.checked = Some((typed, Ok(found)));
@@ -238,7 +242,11 @@ impl Browser {
             self.note = Some((error, true));
             return;
         }
-        if let Err(error) = install::set_source_on(home, repo, on) {
+        if self.refresh.is_some() {
+            self.note = Some(("Sources are being read. Switch one when that is done.".into(), true));
+            return;
+        }
+        if let Err(error) = install::set_source_on(home, &self.off, repo, on) {
             self.note = Some((error, true));
             return;
         }
@@ -332,7 +340,7 @@ fn mod_count(n: usize) -> String {
     format!("{n} {}", if n == 1 { "mod" } else { "mods" })
 }
 
-fn source_row(ui: &mut egui::Ui, row: &Row, can_change: bool, pressed: &mut Pressed) {
+fn source_row(ui: &mut egui::Ui, row: &Row, can_change: bool, can_switch: bool, pressed: &mut Pressed) {
     ui.horizontal_wrapped(|ui| {
         badge(ui, &row.repo);
         let name = ui.strong(&row.name);
@@ -354,7 +362,11 @@ fn source_row(ui: &mut egui::Ui, row: &Row, can_change: bool, pressed: &mut Pres
             });
         }
         let label = if row.on { "Switch off" } else { "Switch on" };
-        if ui.add_enabled(can_change, egui::Button::new(label)).clicked() {
+        let switch = ui.add_enabled(can_switch, egui::Button::new(label));
+        if can_change && !can_switch {
+            switch.clone().on_disabled_hover_text("Sources are being read.");
+        }
+        if switch.clicked() {
             pressed.switch = Some((row.repo.clone(), !row.on));
         }
         let removable = !row.repo.verified();

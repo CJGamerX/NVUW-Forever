@@ -426,6 +426,9 @@ impl Browser {
         if !self.catalogs.is_empty() && self.catalogs.iter().all(|(_, c)| c.is_err()) {
             return "No source could be read. Open Manage sources for the reason, then press Refresh.";
         }
+        if !self.sources.is_empty() && self.sources.iter().all(|r| self.is_off(r)) {
+            return "Every source is switched off. Open Manage sources to switch one on.";
+        }
         let none_listed = self
             .catalogs
             .iter()

@@ -1983,3 +1983,76 @@ fn the_screenshot_aid_opens_the_panel_a_check_or_the_removal_prompt() {
     Window::new().settle(&mut browser, &home);
     assert!(browser.removal.as_ref().is_some_and(|r| r.mods.len() == 1));
 }
+
+#[test]
+fn a_switch_waits_for_a_load_and_a_result_for_a_source_switched_off_is_dropped() {
+    let (_temp, home, mut browser) = panel_browser();
+    let ctx = egui::Context::default();
+    let other = repo_of("Community/CodeMods");
+    // A load in flight: the switch is refused and nothing is written.
+    let (send, receive) = mpsc::channel();
+    browser.refresh = Some(receive);
+    browser.switch_source(&home, &ctx, &other, false);
+    assert!(!browser.is_off(&other) && browser.note.as_ref().unwrap().1);
+    assert!(install::sources_off(&home).unwrap().is_empty());
+    let mut window = Window::new();
+    window.size = egui::vec2(1180.0, 900.0);
+    window.settle(&mut browser, &home);
+    assert!(browser.refresh.is_some(), "the load goes on");
+
+    // A result that arrives for a source that is off is not shown.
+    browser.off.push(other.clone());
+    browser.catalogs.clear();
+    let (repo, catalog) = made_up("Community/CodeMods", 3, |_| {});
+    send.send((repo, catalog, None, None)).unwrap();
+    let (repo, catalog) = made_up("Good/One", 1, |_| {});
+    send.send((repo, catalog, None, None)).unwrap();
+    let mut ui_window = Window::new();
+    ui_window.settle(&mut browser, &home);
+    assert!(!browser.catalogs.iter().any(|(r, _)| r.matches(&other)));
+    assert!(browser.catalogs.iter().any(|(r, _)| r.matches(&repo_of("Good/One"))), "the rest of the load stays");
+}
+
+#[test]
+fn a_panel_opened_from_a_link_knows_the_sources_and_check_refuses_one_already_added() {
+    let (_temp, home, _browser) = developer_browser();
+    install::add_repo(&home, repo_of("Community/CodeMods")).unwrap();
+    let uri = std::ffi::OsString::from("nvforever://add-source?github=community/codemods");
+    let mut browser = Browser::from_cli(cli_source(["--add-source".into(), uri]).unwrap());
+    let mut window = Window::new();
+    window.settle(&mut browser, &home);
+    assert!(browser.refresh.is_none() && browser.sources.len() == 2, "read, not fetched");
+    browser.check_source(&egui::Context::default());
+    let panel = browser.panel.as_ref().unwrap();
+    assert!(panel.checking.is_none());
+    assert!(panel.checked.as_ref().is_some_and(|(_, r)| r.as_ref().is_err_and(|e| e.contains("already"))));
+}
+
+#[test]
+fn with_every_source_off_the_empty_page_says_so() {
+    let (_temp, _home, mut browser) = panel_browser();
+    browser.catalogs.clear();
+    browser.off = browser.sources.clone();
+    assert_eq!(browser.empty_message(), "Every source is switched off. Open Manage sources to switch one on.");
+}
+
+#[test]
+fn a_catalog_that_could_not_be_kept_is_reported_not_dropped() {
+    let (_temp, home, _browser) = developer_browser();
+    let (a, bytes) = made_up_bytes("Good/One", 1, |_| {});
+    // A folder where the saved file belongs makes the write fail.
+    std::fs::create_dir_all(home.root.join(".codemod-browser/catalogs/good~one.json")).unwrap();
+    let result = fetched(&home, a.clone(), Ok((Catalog::parse(&bytes, &a).unwrap(), bytes)));
+    assert!(result.1.is_ok() && result.3.as_ref().is_some_and(|e| e.contains("Good/One")), "{:?}", result.3);
+}
+
+#[test]
+fn a_switch_press_rewrites_an_unreadable_off_list() {
+    let (_temp, home, mut browser) = panel_browser();
+    let ctx = egui::Context::default();
+    std::fs::create_dir_all(home.root.join(".codemod-browser")).unwrap();
+    std::fs::write(home.root.join(".codemod-browser/sources-off.json"), "not json").unwrap();
+    browser.switch_source(&home, &ctx, &repo_of("Community/CodeMods"), false);
+    assert!(browser.is_off(&repo_of("Community/CodeMods")) && browser.is_off(&repo_of("Off/One")));
+    assert_eq!(install::sources_off(&home).unwrap().len(), 2);
+}

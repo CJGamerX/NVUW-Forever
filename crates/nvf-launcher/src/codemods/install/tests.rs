@@ -1134,18 +1134,18 @@ fn switching_a_source_off_keeps_the_registry_readable_by_an_older_launcher() {
     assert!(sources_off(&home.0).unwrap().is_empty());
 
     // The official source can be switched off; case does not matter.
-    set_source_on(&home.0, &third("other/catalog"), false).unwrap();
-    set_source_on(&home.0, &Repo(OFFICIAL.to_ascii_lowercase()), false).unwrap();
+    set_source_on(&home.0, &[], &third("other/catalog"), false).unwrap();
+    set_source_on(&home.0, &[], &Repo(OFFICIAL.to_ascii_lowercase()), false).unwrap();
     let off = sources_off(&home.0).unwrap();
     assert!(off.iter().any(|r| r.matches(&other)) && off.iter().any(Repo::verified));
     // The file an older launcher reads is byte for byte what it was, and it still parses.
     assert_eq!(fs::read(home.0.root.join(REGISTRY)).unwrap(), registry);
     assert_eq!(sources(&home.0).unwrap().len(), 2);
 
-    set_source_on(&home.0, &other, true).unwrap();
+    set_source_on(&home.0, &[], &other, true).unwrap();
     assert_eq!(sources_off(&home.0).unwrap().len(), 1);
     // Switching it on twice is no error and no duplicate.
-    set_source_on(&home.0, &other, true).unwrap();
+    set_source_on(&home.0, &[], &other, true).unwrap();
     assert_eq!(sources_off(&home.0).unwrap().len(), 1);
 }
 
@@ -1154,7 +1154,7 @@ fn removing_a_source_forgets_its_switch_and_saved_catalog() {
     let home = Home::new();
     let other = third("Other/Catalog");
     add_repo(&home.0, other.clone()).unwrap();
-    set_source_on(&home.0, &other, false).unwrap();
+    set_source_on(&home.0, &[], &other, false).unwrap();
     save_catalog(&home.0, &other, b"{}", "2026-12-01").unwrap();
     remove_repo(&home.0, &other).unwrap();
     assert!(sources_off(&home.0).unwrap().is_empty());
@@ -1166,7 +1166,7 @@ fn an_old_format_registry_still_reads_and_no_key_is_added_to_it() {
     let home = Home::new();
     fs::write(home.0.root.join(REGISTRY), "github = [\"Old/Source\"]\n").unwrap();
     assert_eq!(sources(&home.0).unwrap().len(), 2);
-    set_source_on(&home.0, &third("Old/Source"), false).unwrap();
+    set_source_on(&home.0, &[], &third("Old/Source"), false).unwrap();
     add_repo(&home.0, third("New/Source")).unwrap();
     let text = fs::read_to_string(home.0.root.join(REGISTRY)).unwrap();
     assert_eq!(text.trim().lines().count(), 1);
@@ -1178,12 +1178,12 @@ fn a_failed_write_leaves_the_switches_as_they_were() {
     let home = Home::new();
     let other = third("Other/Catalog");
     add_repo(&home.0, other.clone()).unwrap();
-    set_source_on(&home.0, &other, false).unwrap();
+    set_source_on(&home.0, &[], &other, false).unwrap();
     // A folder where the file belongs makes the write fail.
     let file = home.0.root.join(BROWSER).join(OFF);
     fs::remove_file(&file).unwrap();
     fs::create_dir(&file).unwrap();
-    assert!(set_source_on(&home.0, &other, true).is_err());
+    assert!(set_source_on(&home.0, &[], &other, true).is_err());
     assert!(sources_off(&home.0).is_err());
 }
 
@@ -1211,4 +1211,49 @@ fn the_date_is_a_utc_day() {
     assert_eq!(civil_date(0), "1970-01-01");
     assert_eq!(civil_date(1_797_465_600), "2026-12-17");
     assert_eq!(civil_date(1_709_164_800 + 86_399), "2024-02-29");
+}
+
+#[test]
+fn a_press_rewrites_an_unreadable_off_list_from_what_the_page_knows() {
+    let home = Home::new();
+    let (a, b) = (third("Aa/One"), third("Bb/Two"));
+    add_repo(&home.0, a.clone()).unwrap();
+    add_repo(&home.0, b.clone()).unwrap();
+    set_source_on(&home.0, &[], &a, false).unwrap();
+    fs::write(home.0.root.join(BROWSER).join(OFF), "not json").unwrap();
+    assert!(sources_off(&home.0).is_err());
+    // The page knew `a` was off; switching `b` off keeps both and the file reads again.
+    set_source_on(&home.0, std::slice::from_ref(&a), &b, false).unwrap();
+    let off = sources_off(&home.0).unwrap();
+    assert!(off.iter().any(|r| r.matches(&a)) && off.iter().any(|r| r.matches(&b)), "{off:?}");
+}
+
+#[test]
+fn removing_a_source_takes_the_lock_once_and_a_busy_lock_changes_nothing() {
+    let home = Home::new();
+    let other = third("Other/Catalog");
+    add_repo(&home.0, other.clone()).unwrap();
+    set_source_on(&home.0, &[], &other, false).unwrap();
+    let held = lock(&home.0).unwrap();
+    assert!(remove_repo(&home.0, &other).is_err());
+    drop(held);
+    assert!(sources(&home.0).unwrap().iter().any(|r| r.matches(&other)), "still a source");
+    remove_repo(&home.0, &other).unwrap();
+    assert!(!sources(&home.0).unwrap().iter().any(|r| r.matches(&other)));
+    assert!(sources_off(&home.0).unwrap().is_empty());
+}
+
+#[test]
+fn a_largest_index_fits_the_saved_catalog_cap_when_escaped() {
+    let home = Home::new();
+    let other = third("Other/Catalog");
+    // Valid JSON of the largest size whose bytes all double when escaped.
+    let mut index = vec![b'\n'; MAX_METADATA as usize];
+    index[0] = b'[';
+    *index.last_mut().unwrap() = b']';
+    save_catalog(&home.0, &other, &index, "2026-12-01").unwrap();
+    assert_eq!(read_saved(&home.0, &other).unwrap().unwrap().index, index);
+    let mut quotes = format!("\"{}\"", "\\\"".repeat((MAX_METADATA as usize - 2) / 2)).into_bytes();
+    quotes.truncate(MAX_METADATA as usize);
+    save_catalog(&home.0, &other, &quotes, "2026-12-01").unwrap();
 }

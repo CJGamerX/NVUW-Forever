@@ -144,20 +144,22 @@ struct Done {
 }
 
 /// One source's fetch: its catalog or the error, and the saved copy shown in its place.
-type Fetched = (Repo, Result<Catalog, String>, Option<Offline>);
+/// The last is why the catalog just read could not be kept, if it could not.
+type Fetched = (Repo, Result<Catalog, String>, Option<Offline>, Option<String>);
 
 /// A fetch's outcome as the page keeps it: a catalog just read is saved for later; a failed
 /// fetch is shown from the saved copy when there is a readable one, with why and its date.
 fn fetched(home: &EngineHome, repo: Repo, result: Result<(Catalog, Vec<u8>), String>) -> Fetched {
     match result {
         Ok((catalog, index)) => {
-            // Kept for when a fetch fails; not being able to keep it is no error here.
-            let _ = install::save_catalog(home, &repo, &index, &install::today());
-            (repo, Ok(catalog), None)
+            // Kept for when a fetch fails; the page says when it could not be.
+            let kept = install::save_catalog(home, &repo, &index, &install::today()).err();
+            let kept = kept.map(|e| format!("Could not keep a copy of {}'s catalog: {e}", repo.0));
+            (repo, Ok(catalog), None, kept)
         }
         Err(error) => match saved_catalog(home, &repo) {
-            Some((catalog, date)) => (repo, Ok(catalog), Some(Offline { date, error })),
-            None => (repo, Err(error), None),
+            Some((catalog, date)) => (repo, Ok(catalog), Some(Offline { date, error }), None),
+            None => (repo, Err(error), None, None),
         },
     }
 }
@@ -455,6 +457,9 @@ impl Browser {
         // A protocol invocation asks for consent before starting any catalog request.
         if !self.ready && !self.panel.as_ref().is_some_and(|p| p.from_link) {
             self.reload(home, ui.ctx());
+        } else if self.sources.is_empty() {
+            // Opened from a link: the list is read (no fetch) so Check knows what is already a source.
+            self.sources = install::sources(home).unwrap_or_default();
         }
 
         if self.game_running() {
@@ -535,7 +540,14 @@ impl Browser {
         if let Some(receiver) = &self.refresh {
             loop {
                 match receiver.try_recv() {
-                    Ok((repo, result, offline)) => {
+                    Ok((repo, result, offline, kept)) => {
+                        if let Some(kept) = kept {
+                            self.note = Some((kept, true));
+                        }
+                        // Switched off while its fetch ran: its mods stay out of Browse.
+                        if self.is_off(&repo) {
+                            continue;
+                        }
                         if let Some(offline) = offline {
                             self.offline.push((repo.clone(), offline));
                         }
