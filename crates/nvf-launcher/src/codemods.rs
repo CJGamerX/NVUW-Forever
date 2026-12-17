@@ -621,13 +621,17 @@ struct Entry {
 #[derive(Debug)]
 struct Newer {
     version: String,
-    why: String,
+    /// What this build lacks; `None` when it can't even read the release.
+    why: Option<String>,
 }
 
 impl Newer {
     /// The line the details show for it.
     fn line(&self) -> String {
-        format!("Version {} needs a newer NVForever: {}", self.version, self.why)
+        match &self.why {
+            Some(why) => format!("Version {}: {why}", self.version),
+            None => format!("Version {} {RELEASE_UNREADABLE}", self.version),
+        }
     }
 }
 
@@ -704,28 +708,32 @@ fn too_new(fields: &Fields, own: &[&str]) -> bool {
         || unknown("tier", &["visual", "gameplay"])
 }
 
-/// A release this build can't read keeps only its version; the known fields it has are still
-/// held to their rules, so a bad value rejects the source as for any release.
-fn check_unread(fields: &Fields, repo: &Repo) -> Result<String, String> {
+/// A release this build can't read keeps only its version and asset; the known fields it has
+/// must all be there and are held to their rules, so a missing or bad one rejects the source as
+/// for any release.
+fn check_unread(fields: &Fields, repo: &Repo) -> Result<(String, (String, String)), String> {
     let bad = || "Invalid release metadata in the code-mod index.".to_string();
-    let text = |key: &str| fields.get(key).map(|v| v.as_str().ok_or_else(bad)).transpose();
-    let version = text("version")?
-        .filter(|v| version::Version::parse(v).is_some())
-        .ok_or_else(bad)?;
-    if text("sha256")?.is_some_and(|h| !valid_hash(h)) {
+    let text = |key: &str| {
+        fields
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(bad)
+    };
+    let version = text("version")?;
+    if version::Version::parse(version).is_none() || !valid_hash(text("sha256")?) {
         return Err(bad());
     }
-    if let Some(size) = fields.get("size_bytes") {
-        if !size.as_u64().is_some_and(|n| (1..=MAX_DOWNLOAD).contains(&n)) {
-            return Err(bad());
-        }
-    }
-    if let (Some(tag), Some(url)) = (text("tag")?, text("download_url")?) {
-        repo.check_asset_url(url, tag)?;
-    } else if fields.contains_key("download_url") || fields.contains_key("tag") {
+    if !fields
+        .get("size_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|n| (1..=MAX_DOWNLOAD).contains(&n))
+    {
         return Err(bad());
     }
-    Ok(version.to_string())
+    let (tag, url) = (text("tag")?, text("download_url")?);
+    repo.check_asset_url(url, tag)?;
+    let file = url.rsplit('/').next().unwrap_or_default();
+    Ok((version.to_string(), (tag.to_string(), file.to_string())))
 }
 
 /// Reads one entry release by release: each is judged on its own, and the newest this build can
@@ -759,7 +767,11 @@ fn read_entry(
     let mut all: Vec<(String, Option<Release>)> = Vec::new();
     for (fields, new) in releases {
         if new {
-            all.push((check_unread(&fields, repo)?, None));
+            let (version, asset) = check_unread(&fields, repo)?;
+            if !assets.insert(asset) {
+                return Err(format!("Duplicate release in the index for {id}."));
+            }
+            all.push((version, None));
         } else {
             let release: Release = serde_json::from_value(serde_json::Value::Object(fields)).map_err(invalid)?;
             release.validate(repo)?;
@@ -792,9 +804,7 @@ fn read_entry(
         .by_ref()
         .take(offered)
         .map(|(version, release)| Newer {
-            why: release
-                .and_then(|r| r.unsupported())
-                .unwrap_or_else(|| RELEASE_UNREADABLE.to_string()),
+            why: release.and_then(|r| r.unsupported()),
             version,
         })
         .collect();

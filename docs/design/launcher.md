@@ -234,8 +234,9 @@ Graphics, the launcher on High performance [design].
   field, runtime or `tier` this build doesn't know, an API it doesn't support or a permission it
   doesn't know is too new for it; the newest release that is readable and runs here is the one
   the card, Install and Update use, and the too-new ones above it get a line each in the details
-  ("Version X needs a newer NVForever: ..."). An older too-new release is left out of the roll-back
-  list. The entry is greyed only when no release is readable. A bad value in any release (a bad
+  ("Version X: <why>", or "Version X uses something this NVForever doesn't understand."). An older too-new release is left out of the roll-back
+  list; when the installed version is above the offered one, the offered one is in that list.
+  The entry is greyed only when no release is readable. A bad value in any release (a bad
   hash, a foreign URL, a version that doesn't parse) still rejects the whole source, and `js`
   stays refused. A too-new release is never installable.
   **On and off** (`src/codemods/needs.rs`, `view/toggle.rs`) [design]: a button on the card of

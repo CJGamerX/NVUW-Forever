@@ -1543,8 +1543,7 @@ mod local_update {
 
 // ---- The newest release this build can use is offered (#8185) ----
 
-const TOO_NEW_LINE: &str =
-    "Version 2.0.0 needs a newer NVForever: uses something this NVForever doesn't understand.";
+const TOO_NEW_LINE: &str = "Version 2.0.0 uses something this NVForever doesn't understand.";
 
 /// `mod-000` whose newest release (2.0.0) has something this build doesn't know, above a
 /// readable 1.5.0.
@@ -1615,4 +1614,28 @@ fn an_installed_mod_is_updated_to_the_newest_readable_release_only_when_it_is_ne
     // Pinned: never.
     let (window, words) = details_of_newest_too_new(Some("1.0.0"), true);
     assert!(!shows(&words, "Update") && window.action.is_none(), "{words:?}");
+}
+
+#[test]
+fn an_installed_release_that_is_now_too_new_can_be_rolled_back_to_the_offered_one() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.catalogs = vec![newest_too_new()];
+    installed(&home, "mod-000", "Community/CodeMods", "2.0.0");
+    let mut window = Window::new();
+    window.size = egui::vec2(1200.0, 1400.0);
+    window.settle(&mut browser, &home);
+    let repo = browser.catalogs[0].0.clone();
+    browser.selected = Some((repo, "mod-000".into()));
+    window.details_only = true;
+    window.click(&mut browser, &home, "Choose an earlier version…");
+    let words = window.settle(&mut browser, &home);
+    assert!(shows(&words, "1.5.0"), "{words:?}");
+    window.click(&mut browser, &home, "1.5.0");
+    window.click(&mut browser, &home, "Rollback and pin");
+    match window.action.take() {
+        Some(Action::Install { release, pin, .. }) => {
+            assert_eq!((release.info.version.as_str(), pin), ("1.5.0", true));
+        }
+        _ => panic!("no rollback asked for"),
+    }
 }
