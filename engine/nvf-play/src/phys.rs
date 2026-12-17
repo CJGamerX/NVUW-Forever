@@ -1036,6 +1036,15 @@ impl PhysState {
         Some(std::array::from_fn(|i| b.prev_feet[i] + (b.ch.feet[i] - b.prev_feet[i]) * a - if i == 2 { b.sink - b.lift.at(a) } else { 0.0 }))
     }
 
+    /// Where each actor drawn standing without a character is drawn
+    /// ([`PhysState::standing_drawn_feet`]'s feet less their sink). Whoever walks the
+    /// actors (`nvforever`'s residents) keeps their places; the world's state still has
+    /// where the data placed them, so a resident that walked off and stopped is drawn
+    /// here and nowhere else.
+    pub fn standing_drawn(&self) -> impl Iterator<Item = (u32, [f32; 3])> + '_ {
+        self.standing.iter().map(|(&id, &(feet, _, sink))| (id, [feet[0], feet[1], feet[2] - sink]))
+    }
+
     /// How far below its character's feet actor `id`'s body is drawn ([`drawn_sink`]; the
     /// player is `FormId::PLAYER_REF`); for an actor drawn standing without one, how far
     /// below its feet it was last drawn ([`PhysState::standing_drawn_feet`]); else 0.

@@ -676,7 +676,15 @@ impl Game<'_> {
             tracing::info!("party mode: no place is known for guest {guest} (no pose heard, actor {at:?} not placed)");
             return Err(Refusal::NoPlace);
         };
-        let to = self.space_pos(place).map(|(space, at)| (space, self.party.drawn.get(&place).copied().unwrap_or(at)));
+        // A drawn place is in the space the engine draws, the host player's: the world's state
+        // can keep an actor the AI walks out of one cell in the cell it left (Sunny walking the
+        // player out of the Prospector Saloon still stood in the saloon by it, so a guest beside
+        // her at the campfire was out of reach [observed: player's log, 0.10.0]). Without a place
+        // for the host player, the actor's own space.
+        let to = match self.party.drawn.get(&place) {
+            Some(&feet) => self.space_pos(FormId::PLAYER_REF).or_else(|| self.space_pos(place)).map(|(space, _)| (space, feet)),
+            None => self.space_pos(place),
+        };
         if within(Some(from), to, reach) {
             return Ok(());
         }
