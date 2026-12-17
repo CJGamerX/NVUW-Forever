@@ -33,7 +33,7 @@ mod dialogue;
 pub(crate) use dialogue::DialogueTerminalPlugin;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
-use bevy::camera::{ImageRenderTarget, RenderTarget};
+use bevy::camera::{CameraProjection, ImageRenderTarget, RenderTarget};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::AmbientLight;
 use bevy::math::Affine3A;
@@ -43,7 +43,7 @@ use bevy::window::PrimaryWindow;
 use nvf_assets::model::ModelCtx;
 use nvf_assets::NifMaterial;
 use nvf_play::terminal::screen::{CANVAS, TEXTURE_UNITS};
-use nvf_play::terminal::{MonitorView, PowerAid, TerminalImage, TerminalInput, TerminalPointer, TerminalScreen, TARGET};
+use nvf_play::terminal::{MonitorView, PowerAid, ProjectedGlassScale, TerminalImage, TerminalInput, TerminalPointer, TerminalScreen, TARGET};
 
 pub const MONITOR_MODEL: &str = "meshes\\terminals\\terminalinterface01.nif";
 /// The render layer of the monitor, its lights and its camera.
@@ -81,7 +81,14 @@ pub struct TerminalViewPlugin;
 
 impl Plugin for TerminalViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (follow_pointer.before(nvf_play::PlaySet::Ui), show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync)));
+        app.add_systems(
+            Update,
+            (
+                sync_monitor.before(follow_pointer),
+                follow_pointer.before(nvf_play::PlaySet::Ui),
+                show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync),
+            ),
+        );
     }
 }
 
@@ -90,6 +97,7 @@ impl Plugin for TerminalViewPlugin {
 #[derive(Default)]
 struct Drawn {
     entities: Vec<Entity>,
+    picture_id: Option<AssetId<Image>>,
     warned: bool,
     failed: bool,
 }
@@ -99,6 +107,7 @@ struct Monitor {
     camera: Entity,
     glass: Posed,
     button: Option<Posed>,
+    size: Extent3d,
 }
 
 /// A shape's name as one of the monitor's parts.
@@ -110,12 +119,141 @@ fn is_button(name: &str) -> bool {
     name.eq_ignore_ascii_case("PowerButton:0")
 }
 
+/// [design] Compute the physical-to-logical pixel scale needed for [`TerminalImage`] to
+/// match the monitor glass's projected physical pixels on `viewport`, clamped to `[1.0, MAX_SCALE]`.
+pub(crate) fn projected_glass_scale(glass: &Posed, viewport: Extent3d) -> f32 {
+    if viewport.width == 0 || viewport.height == 0 || glass.triangles.is_empty() {
+        return 1.0;
+    }
+    let aspect = viewport.width as f32 / viewport.height as f32;
+    let place = Affine3A::from_translation(PLACE) * Affine3A::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    let to = |p: Vec3| place.transform_point3(p);
+    let eye = to(Vec3::new(0.0, -DISTANCE, -DROP));
+    let aim = to(Vec3::new(0.0, 0.0, -DROP));
+    let view = Transform::from_translation(eye).looking_at(aim, Vec3::Y).to_matrix().inverse();
+    let proj = PerspectiveProjection { fov: FOV, near: 1.0, far: 200.0, aspect_ratio: aspect, ..default() }.get_clip_from_view();
+    let view_proj = proj * view;
+    let vp_size = Vec2::new(viewport.width as f32, viewport.height as f32);
+
+    let project_px = |p: Vec3| -> Option<Vec2> {
+        let clip = view_proj * p.extend(1.0);
+        (clip.is_finite() && clip.w > 1e-5).then(|| {
+            let ndc = clip.truncate() / clip.w;
+            Vec2::new((ndc.x * 0.5 + 0.5) * vp_size.x, (0.5 - ndc.y * 0.5) * vp_size.y)
+        })
+    };
+
+    let mut max_ratio = 0.0f32;
+    for &[a, b, c] in &glass.triangles {
+        if a >= glass.points.len() || b >= glass.points.len() || c >= glass.points.len()
+            || a >= glass.uvs.len() || b >= glass.uvs.len() || c >= glass.uvs.len()
+        {
+            continue;
+        }
+        let (Some(sa), Some(sb), Some(sc)) = (project_px(glass.points[a]), project_px(glass.points[b]), project_px(glass.points[c])) else {
+            continue;
+        };
+        let ta = glass.uvs[a] * TEXTURE_UNITS;
+        let tb = glass.uvs[b] * TEXTURE_UNITS;
+        let tc = glass.uvs[c] * TEXTURE_UNITS;
+        // Compare each edge's projected physical pixel length against its logical
+        // 1350x960 UV span length so neither axis is undersampled.
+        for ((p0, p1), (u0, u1)) in [((sa, sb), (ta, tb)), ((sb, sc), (tb, tc)), ((sc, sa), (tc, ta))] {
+            let u_len = u0.distance(u1);
+            if u_len > 1.0 && u_len.is_finite() {
+                let p_len = p0.distance(p1);
+                if p_len.is_finite() {
+                    max_ratio = max_ratio.max(p_len / u_len);
+                }
+            }
+        }
+    }
+    if max_ratio <= 0.0 || !max_ratio.is_finite() {
+        return 1.0;
+    }
+    nvf_play::terminal::target_scale_for_pixels(max_ratio)
+}
+
+fn window_monitor_extent(window: Option<&Window>) -> Extent3d {
+    window
+        .map(|w| Extent3d { width: w.physical_width().max(1), height: w.physical_height().max(1), depth_or_array_layers: 1 })
+        .unwrap_or(Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 })
+}
+
+fn publish_projected_scale(projected: Option<&mut ProjectedGlassScale>, scale: Option<f32>) {
+    if let Some(p) = projected {
+        if p.0 != scale {
+            p.0 = scale;
+        }
+    }
+}
+
+/// Resize an active monitor's backing image in-place and synchronize its camera viewport
+/// and perspective aspect ratio immediately so pointer hit-testing and `image_scale` see
+/// the new window geometry on the very first resize frame.
+fn resize_monitor_target(
+    monitor: &mut Monitor,
+    view: &MonitorView,
+    size: Extent3d,
+    images: &mut Assets<Image>,
+    cameras: &mut Query<(&mut Camera, &mut Projection, &mut RenderTarget)>,
+    projected: Option<&mut ProjectedGlassScale>,
+) -> bool {
+    let Some(mut img) = images.get_mut(&view.image) else {
+        return false;
+    };
+    img.resize(size);
+    if let Ok((mut cam, mut projection, mut target)) = cameras.get_mut(monitor.camera) {
+        *target = RenderTarget::Image(ImageRenderTarget::from(view.image.clone()));
+        let physical_size = UVec2::new(size.width, size.height);
+        cam.computed.target_info = Some(bevy::camera::RenderTargetInfo { physical_size, scale_factor: 1.0 });
+        if let Projection::Perspective(ref mut persp) = *projection {
+            persp.aspect_ratio = size.width as f32 / size.height as f32;
+            cam.computed.clip_from_view = persp.get_clip_from_view();
+        }
+    }
+    let scale = projected_glass_scale(&monitor.glass, size);
+    publish_projected_scale(projected, Some(scale));
+    monitor.size = size;
+    info!("terminal view: monitor resized to {}x{} (projected glass scale {scale:.3})", size.width, size.height);
+    true
+}
+
+/// Synchronize an already-mounted monitor's viewport, projection, and [`ProjectedGlassScale`]
+/// before [`follow_pointer`] and `nvf_play::terminal::image_scale` run on the same update.
+#[allow(clippy::too_many_arguments)]
+fn sync_monitor(
+    screen: Res<TerminalScreen>,
+    picture: Option<Res<TerminalImage>>,
+    view: Option<Res<MonitorView>>,
+    mut monitor: Option<ResMut<Monitor>>,
+    projected: Option<ResMut<ProjectedGlassScale>>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    mut images: ResMut<Assets<Image>>,
+    mut cameras: Query<(&mut Camera, &mut Projection, &mut RenderTarget)>,
+) {
+    if screen.0.is_none() || picture.is_none() {
+        return;
+    }
+    let Some(current) = monitor.as_deref() else { return };
+    let size = window_monitor_extent(window.single().ok());
+    if current.size == size {
+        return;
+    }
+    let (Some(view), Some(monitor)) = (view.as_deref(), monitor.as_deref_mut()) else { return };
+    let mut projected = projected;
+    resize_monitor_target(monitor, view, size, &mut images, &mut cameras, projected.as_deref_mut());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show(
     mut commands: Commands,
     screen: Res<TerminalScreen>,
     picture: Option<Res<TerminalImage>>,
     view: Option<Res<MonitorView>>,
+    mut monitor: Option<ResMut<Monitor>>,
+    mut projected: Option<ResMut<ProjectedGlassScale>>,
+    mut cameras: Query<(&mut Camera, &mut Projection, &mut RenderTarget)>,
     mut models: ModelCtx,
     mut plain: ResMut<Assets<StandardMaterial>>,
     window: Query<&Window, With<PrimaryWindow>>,
@@ -130,10 +268,26 @@ fn show(
             commands.remove_resource::<MonitorView>();
             commands.remove_resource::<Monitor>();
         }
+        publish_projected_scale(projected.as_deref_mut(), None);
         return;
     };
-    if !drawn.entities.is_empty() || drawn.failed {
+    if drawn.failed {
         return;
+    }
+    let size = window_monitor_extent(window.single().ok());
+    let picture_id = picture.image.id();
+    if !drawn.entities.is_empty() {
+        if drawn.picture_id == Some(picture_id) {
+            if let (Some(view), Some(monitor)) = (view.as_deref(), monitor.as_deref_mut()) {
+                if monitor.size == size || resize_monitor_target(monitor, view, size, &mut models.images, &mut cameras, projected.as_deref_mut()) {
+                    return;
+                }
+            }
+        }
+        for e in drawn.entities.drain(..) {
+            commands.entity(e).despawn();
+        }
+        drawn.picture_id = None;
     }
     let Some(model) = models.model_with_cpu(MONITOR_MODEL) else {
         if !drawn.warned {
@@ -142,7 +296,6 @@ fn show(
         }
         return;
     };
-    let size = window.single().map(|w| Extent3d { width: w.physical_width().max(1), height: w.physical_height().max(1), depth_or_array_layers: 1 }).unwrap_or(Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 });
     let Some(view) = spawn_monitor(&mut commands, &mut models, &mut plain, &model,
         &picture.image, TARGET, size, MONITOR_LAYER, "Terminal", false, -4, false, true, PLACE) else {
         if !drawn.warned {
@@ -152,10 +305,13 @@ fn show(
         drawn.failed = true;
         return;
     };
-    info!("terminal view: the monitor drawn ({} shapes, power button {}), the camera {DISTANCE} in front", view.shapes, if view.button.is_some() { "found" } else { "missing" });
-    commands.insert_resource(Monitor { camera: view.camera, glass: view.glass, button: view.button });
+    let scale = projected_glass_scale(&view.glass, size);
+    publish_projected_scale(projected.as_deref_mut(), Some(scale));
+    info!("terminal view: the monitor drawn ({} shapes, power button {}, {}x{}, projected glass scale {scale:.3}), the camera {DISTANCE} in front", view.shapes, if view.button.is_some() { "found" } else { "missing" }, size.width, size.height);
+    commands.insert_resource(Monitor { camera: view.camera, glass: view.glass, button: view.button, size });
     commands.insert_resource(MonitorView { image: view.image });
     drawn.entities = view.entities;
+    drawn.picture_id = Some(picture_id);
 }
 
 /// Fit every actual model-bound corner, including the housing, into a requested
@@ -355,6 +511,15 @@ type MonitorTouchContext<'w> = (
     Option<Res<'w, TerminalScreen>>,
 );
 
+fn map_cursor_to_viewport(cursor: Vec2, window: &Window, cam: &Camera) -> Option<Vec2> {
+    let win_size = Vec2::new(window.physical_width() as f32, window.physical_height() as f32);
+    let vp = cam.logical_viewport_rect()?;
+    if !win_size.is_finite() || win_size.x <= 0.0 || win_size.y <= 0.0 || vp.size().min_element() <= 0.0 {
+        return None;
+    }
+    Some(vp.min + (cursor / win_size) * vp.size())
+}
+
 /// Follow the window's pointer onto the monitor: on the glass it goes to the screen, a
 /// left click on the power button leaves the terminal. The test aid `power` clicks the
 /// button's middle.
@@ -382,8 +547,9 @@ fn follow_pointer(
         warn!("test aid: the terminal's power button is not in view");
         aid.0 = false;
     }
-    // The camera draws a picture of the window's size, one pixel to a pixel.
-    let cursor = aimed.or_else(|| window.physical_cursor_position());
+    // Map physical cursor coordinates from the current window into the camera's viewport
+    // so resize frames never feed unscaled cursor coordinates into a stale viewport.
+    let cursor = aimed.or_else(|| window.physical_cursor_position().and_then(|c| map_cursor_to_viewport(c, window, cam)));
     let ray = cursor.and_then(|c| cam.viewport_to_world(at, c).ok());
     pointer.canvas = None;
     let Some(ray) = ray else { return };
@@ -556,4 +722,318 @@ mod tests {
         assert_eq!(app.world().resource::<Assets<Image>>().len(), initial_images, "no leaked full-display images");
     }
 
+    /// Build a posed flat monitor glass matching `TerminalInterface01.nif`'s `0.735` view-height
+    /// coverage and `screen:0` UV extent `(0..0.767, 0..0.755)` in `1350x960` logical space.
+    fn posed_monitor_glass() -> Posed {
+        let place = Affine3A::from_translation(PLACE) * Affine3A::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        // At DISTANCE = 38.5 and FOV = 0.15, full view height at y = 0 is 2 * 38.5 * tan(0.075).
+        let view_h = 2.0 * DISTANCE * (FOV * 0.5).tan();
+        let glass_h = 0.735 * view_h;
+        let glass_w = glass_h * (0.767 * TEXTURE_UNITS.x) / (0.755 * TEXTURE_UNITS.y);
+        let z_mid = -DROP;
+        let (hx, hz) = (glass_w * 0.5, glass_h * 0.5);
+        // Game space: X right, Y depth, Z up.
+        let pts = [
+            Vec3::new(-hx, 0.0, z_mid + hz),
+            Vec3::new(hx, 0.0, z_mid + hz),
+            Vec3::new(-hx, 0.0, z_mid - hz),
+            Vec3::new(hx, 0.0, z_mid - hz),
+        ]
+        .map(|p| place.transform_point3(p));
+        Posed {
+            points: pts.to_vec(),
+            uvs: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(0.767, 0.0),
+                Vec2::new(0.0, 0.755),
+                Vec2::new(0.767, 0.755),
+            ],
+            triangles: vec![[0, 2, 1], [1, 2, 3]],
+        }
+    }
+
+    #[test]
+    fn projected_glass_scale_tracks_viewport_resolution_and_caps_at_max_scale() {
+        let glass = posed_monitor_glass();
+        let ext = |w, h| Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        assert_eq!(projected_glass_scale(&glass, ext(1280, 720)), 1.0);
+        assert_eq!(projected_glass_scale(&glass, ext(1920, 1080)), 1.125);
+        assert_eq!(projected_glass_scale(&glass, ext(2560, 1440)), 1.5);
+        assert_eq!(projected_glass_scale(&glass, ext(3840, 2160)), 2.25);
+        assert_eq!(projected_glass_scale(&glass, ext(7680, 4320)), nvf_play::terminal::MAX_SCALE);
+    }
+
+    #[test]
+    fn monitor_preserves_logical_1350x960_uv_and_pointer_hit_testing_across_resolutions_and_resize() {
+        use bevy::asset::{AssetEventSystems, AssetPlugin};
+        use bevy::camera::{CameraPlugin, CameraUpdateSystems};
+        use bevy::mesh::MeshPlugin;
+        use bevy::window::{ExitCondition, WindowPlugin};
+
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::image::ImagePlugin::default(),
+            MeshPlugin,
+            CameraPlugin,
+            bevy::transform::TransformPlugin,
+            bevy::input::InputPlugin,
+            WindowPlugin {
+                primary_window: Some(Window {
+                    resolution: bevy::window::WindowResolution::new(1280, 720),
+                    ..default()
+                }),
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            },
+        ))
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<bevy::render::texture::ManualTextureViews>()
+        .init_resource::<nvf_play::bindings::Bindings>()
+        .configure_sets(Update, (nvf_play::PlaySet::Ui, nvf_play::PlaySet::Sync).chain())
+        .add_systems(PostStartup, bevy::render::camera::camera_system.in_set(CameraUpdateSystems))
+        .add_systems(
+            PostUpdate,
+            bevy::render::camera::camera_system
+                .in_set(CameraUpdateSystems)
+                .before(AssetEventSystems)
+                .before(bevy::camera::visibility::update_frusta),
+        )
+        .add_plugins(TerminalViewPlugin);
+        nvf_play::terminal::register_raster_target(&mut app);
+
+        // Write a minimal authored terminal NIF matching TerminalInterface01.nif's screen:0
+        // proportions (`0.735` of view height, `(0..0.767, 0..0.755)` UVs) plus `PowerButton:0`
+        // into the test VFS.
+        let view_h = 2.0 * DISTANCE * (FOV * 0.5).tan();
+        let hz = 0.735 * view_h * 0.5;
+        let hx = hz * (0.767 * TEXTURE_UNITS.x) / (0.755 * TEXTURE_UNITS.y);
+        let z_mid = -DROP;
+        let nif_bytes = {
+            let push_shape = |name_idx: u32, data_idx: u32| -> Vec<u8> {
+                let mut s = Vec::new();
+                s.extend([name_idx, 0, u32::MAX, 14].into_iter().flat_map(u32::to_le_bytes));
+                s.extend([0.0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 1.].into_iter().flat_map(f32::to_le_bytes));
+                s.extend([0u32, u32::MAX, data_idx, u32::MAX, 0, u32::MAX].into_iter().flat_map(u32::to_le_bytes));
+                s.push(0);
+                s
+            };
+            let push_quad = |bounds: [f32; 4], y: f32, uv: [f32; 2]| -> Vec<u8> {
+                let [left, bottom, right, top] = bounds;
+                let mut d = Vec::new();
+                d.extend(0u32.to_le_bytes());
+                d.extend(4u16.to_le_bytes());
+                d.extend([0, 0, 1]);
+                d.extend([left, y, top, right, y, top, left, y, bottom, right, y, bottom].into_iter().flat_map(f32::to_le_bytes));
+                d.extend(1u16.to_le_bytes());
+                d.push(0);
+                d.extend([0.0f32, 0., 0., 8.].into_iter().flat_map(f32::to_le_bytes));
+                d.push(0);
+                d.extend([0.0f32, 0., uv[0], 0., 0., uv[1], uv[0], uv[1]].into_iter().flat_map(f32::to_le_bytes));
+                d.extend(0u16.to_le_bytes());
+                d.extend(u32::MAX.to_le_bytes());
+                for v in [2u16, 1, 4] { d.extend(v.to_le_bytes()); }
+                d.push(1);
+                for v in [0u16, 1, 2, 3] { d.extend(v.to_le_bytes()); }
+                d
+            };
+            let mut root_full = Vec::new();
+            root_full.extend([0u32, 0, u32::MAX, 14].into_iter().flat_map(u32::to_le_bytes));
+            root_full.extend([0.0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 1.].into_iter().flat_map(f32::to_le_bytes));
+            root_full.extend([0u32, u32::MAX, 2, 1, 3, 0].into_iter().flat_map(u32::to_le_bytes));
+            let blocks: [(&str, Vec<u8>); 5] = [
+                ("NiNode", root_full),
+                ("NiTriStrips", push_shape(1, 2)),
+                ("NiTriStripsData", push_quad([-hx, z_mid - hz, hx, z_mid + hz], 0.0, [0.767, 0.755])),
+                ("NiTriStrips", push_shape(2, 4)),
+                ("NiTriStripsData", push_quad([hx + 0.1, z_mid - hz, hx + 0.45, z_mid - hz + 0.35], -0.10, [1.0, 1.0])),
+            ];
+            let block_types = ["NiNode", "NiTriStrips", "NiTriStripsData"];
+            let block_type_idx = [0u16, 1, 2, 1, 2];
+            let mut out = b"Gamebryo File Format, Version 20.2.0.7\n".to_vec();
+            out.extend(0x1402_0007u32.to_le_bytes());
+            out.push(1);
+            out.extend([11u32, blocks.len() as u32, 34].into_iter().flat_map(u32::to_le_bytes));
+            out.extend([1, 0, 1, 0, 1, 0]);
+            out.extend((block_types.len() as u16).to_le_bytes());
+            for kind in block_types {
+                out.extend((kind.len() as u32).to_le_bytes());
+                out.extend(kind.as_bytes());
+            }
+            for idx in block_type_idx { out.extend(idx.to_le_bytes()); }
+            for (_, b) in &blocks { out.extend((b.len() as u32).to_le_bytes()); }
+            let names = ["Root", "screen:0", "PowerButton:0"];
+            out.extend([names.len() as u32, names.iter().map(|s| s.len() as u32).max().unwrap()].into_iter().flat_map(u32::to_le_bytes));
+            for n in names {
+                out.extend((n.len() as u32).to_le_bytes());
+                out.extend(n.as_bytes());
+            }
+            out.extend(0u32.to_le_bytes());
+            for (_, b) in blocks { out.extend(b); }
+            out.extend([1u32, 0].into_iter().flat_map(u32::to_le_bytes));
+            out
+        };
+        let nif_dir = _files.path().join("meshes/terminals");
+        std::fs::create_dir_all(&nif_dir).unwrap();
+        std::fs::write(nif_dir.join("terminalinterface01.nif"), nif_bytes).unwrap();
+        let schema = app.world().resource::<nvf_assets::GameData>().schema.clone();
+        app.insert_resource(nvf_assets::GameData::new(
+            std::sync::Arc::new(fnv_vfs::Vfs::open(_files.path(), &[]).unwrap()),
+            schema,
+        ));
+
+        // Open a terminal at 720p -> stays 1280x960 (1.0x).
+        app.world_mut().resource_mut::<TerminalScreen>().0 = Some(nvf_play::terminal::Session {
+            reference: fnv_sim::FormId(1),
+            base: fnv_sim::FormId(2),
+            page: nvf_play::terminal::Page::LockedOut(["Locked".into(), "Out".into()]),
+        });
+        app.update();
+        app.update();
+
+        let expected_uv = bevy::math::Affine2::from_scale(TEXTURE_UNITS / TARGET.as_vec2());
+        let initial_ti_handle = app.world().resource::<TerminalImage>().image.clone();
+        let initial_mv_handle = app.world().resource::<MonitorView>().image.clone();
+        let initial_image_count = app.world().resource::<Assets<Image>>().len();
+        let win_entity = {
+            let mut wq = app.world_mut().query_filtered::<Entity, With<PrimaryWindow>>();
+            wq.single(app.world()).unwrap()
+        };
+
+        // Project a world-space point onto a target `(w, h)` physical viewport using the
+        // monitor camera's exact placement and perspective math so we can test clicks on the
+        // very first resize frame before `PostUpdate` camera_system runs.
+        let project_at = |world_pt: Vec3, w: u32, h: u32| -> Vec2 {
+            let place = Affine3A::from_translation(PLACE) * Affine3A::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+            let eye = place.transform_point3(Vec3::new(0.0, -DISTANCE, -DROP));
+            let aim = place.transform_point3(Vec3::new(0.0, 0.0, -DROP));
+            let view = Transform::from_translation(eye).looking_at(aim, Vec3::Y).to_matrix().inverse();
+            let proj = PerspectiveProjection {
+                fov: FOV,
+                near: 1.0,
+                far: 200.0,
+                aspect_ratio: w as f32 / h as f32,
+                ..default()
+            }
+            .get_clip_from_view();
+            let clip = proj * view * world_pt.extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            Vec2::new((ndc.x * 0.5 + 0.5) * w as f32, (0.5 - ndc.y * 0.5) * h as f32)
+        };
+
+        let assert_state = |app: &mut App, w: u32, h: u32, expected_scale: f32| {
+            let ti = app.world().resource::<TerminalImage>();
+            assert_eq!(ti.image, initial_ti_handle, "TerminalImage handle must stay stable");
+            assert_eq!(ti.scale, expected_scale);
+            let expected_px = UVec2::new((1280.0 * expected_scale) as u32, (960.0 * expected_scale) as u32);
+            assert_eq!(ti.pixel_size(), expected_px);
+            let ti_img = app.world().resource::<Assets<Image>>().get(&ti.image).unwrap();
+            assert_eq!(ti_img.width(), expected_px.x);
+            assert_eq!(ti_img.height(), expected_px.y);
+            let RenderTarget::Image(rt) = app.world().get::<RenderTarget>(ti.camera).unwrap() else {
+                panic!("expected Image render target");
+            };
+            assert_eq!(rt.scale_factor, expected_scale);
+            let ti_cam = app.world().get::<Camera>(ti.camera).unwrap();
+            let ti_info = ti_cam.computed.target_info.as_ref().expect("TerminalImage camera target_info");
+            assert_eq!(ti_info.scale_factor, expected_scale);
+            assert_eq!(ti_info.physical_size, expected_px);
+
+            let mv = app.world().resource::<MonitorView>();
+            assert_eq!(mv.image, initial_mv_handle, "MonitorView handle must stay stable");
+            let mv_img = app.world().resource::<Assets<Image>>().get(&mv.image).unwrap();
+            assert_eq!(mv_img.width(), w);
+            assert_eq!(mv_img.height(), h);
+            let mon_cam = app.world().get::<Camera>(app.world().resource::<Monitor>().camera).unwrap();
+            assert_eq!(mon_cam.physical_viewport_size(), Some(UVec2::new(w, h)));
+            assert_eq!(app.world().resource::<Assets<Image>>().len(), initial_image_count, "no leaked images");
+
+            let mat_id = {
+                let mut mat_q = app.world_mut().query::<(&Name, &MeshMaterial3d<NifMaterial>)>();
+                mat_q.iter(app.world()).find(|(n, _)| n.as_str() == "Terminal monitor screen:0").unwrap().1.0.id()
+            };
+            let mat = app.world().resource::<Assets<NifMaterial>>().get(mat_id).unwrap();
+            assert_eq!(mat.base.uv_transform, expected_uv, "logical 1350x960 UV transform must stay invariant");
+        };
+
+        assert_state(&mut app, 1280, 720, 1.0);
+        let glass_center_world = app.world().resource::<Monitor>().glass.at_uv(Vec2::new(480.0, 360.0) / TEXTURE_UNITS).unwrap();
+
+        // 1. Single-update resize: 720p -> 1440p with 1.25 fractional DPI + pointer hit on first frame.
+        {
+            let res = &mut app.world_mut().get_mut::<Window>(win_entity).unwrap().resolution;
+            res.set_scale_factor_override(Some(1.25));
+            res.set_physical_resolution(2560, 1440);
+        }
+        let p_1440 = project_at(glass_center_world, 2560, 1440);
+        app.world_mut().get_mut::<Window>(win_entity).unwrap().set_physical_cursor_position(Some(p_1440.as_dvec2()));
+        app.update();
+        assert_state(&mut app, 2560, 1440, 1.5);
+        let hit_1440 = app.world().resource::<TerminalPointer>().canvas.expect("pointer hits on first resize frame");
+        assert!(hit_1440.distance(Vec2::new(480.0, 360.0)) < 3.0, "got {hit_1440:?}");
+
+        // 2. Steady frame: zero reallocation and zero change flags on TerminalImage / RenderTarget / ProjectedGlassScale.
+        let ti_cam_entity = app.world().resource::<TerminalImage>().camera;
+        app.update();
+        assert_state(&mut app, 2560, 1440, 1.5);
+        assert!(!app.world().resource_ref::<ProjectedGlassScale>().is_changed(), "no steady-frame ProjectedGlassScale thrash");
+        assert!(!app.world().resource_ref::<TerminalImage>().is_changed(), "no steady-frame TerminalImage thrash");
+        let mut rt_q = app.world_mut().query::<Ref<RenderTarget>>();
+        assert!(!rt_q.get(app.world(), ti_cam_entity).unwrap().is_changed(), "no steady-frame RenderTarget thrash");
+
+        // 3. Single-update aspect-ratio change (16:9 -> 4:3, 1600x1200) + selectable entry boundary checks.
+        let entry_0_world = app.world().resource::<Monitor>().glass.at_uv(Vec2::new(152.5, 212.0) / TEXTURE_UNITS).unwrap();
+        app.world_mut().get_mut::<Window>(win_entity).unwrap().resolution.set_physical_resolution(1600, 1200);
+        app.world_mut().get_mut::<Window>(win_entity).unwrap().set_physical_cursor_position(Some(project_at(entry_0_world, 1600, 1200).as_dvec2()));
+        app.update();
+        assert_state(&mut app, 1600, 1200, 1.25);
+        let hit_entry_0 = app.world().resource::<TerminalPointer>().canvas.expect("entry 0 hit on single 4:3 resize update");
+        assert_eq!(nvf_play::terminal::screen::canvas_index(hit_entry_0), Some(0));
+
+        // Verify `canvas_index` on both sides of selectable entry boundaries via monitor raycasts.
+        for (canvas_pt, expected_idx) in [
+            (Vec2::new(150.0, 212.0), None),
+            (Vec2::new(152.5, 212.0), Some(0)),
+            (Vec2::new(353.5, 212.0), Some(11)),
+            (Vec2::new(356.5, 212.0), None),
+            (Vec2::new(491.5, 212.0), None),
+            (Vec2::new(494.5, 212.0), Some(204)),
+            (Vec2::new(152.5, 194.0), None),
+            (Vec2::new(152.5, 202.0), Some(0)),
+        ] {
+            let world_pt = app.world().resource::<Monitor>().glass.at_uv(canvas_pt / TEXTURE_UNITS).unwrap();
+            app.world_mut().get_mut::<Window>(win_entity).unwrap().set_physical_cursor_position(Some(project_at(world_pt, 1600, 1200).as_dvec2()));
+            app.update();
+            let got = app.world().resource::<TerminalPointer>().canvas.expect("boundary point on glass");
+            assert_eq!(nvf_play::terminal::screen::canvas_index(got), expected_idx, "canvas_index mismatch at {canvas_pt:?} (got {got:?})");
+        }
+
+        // 4. Single-update 8K resize hits exact 3.0x VRAM cap (3840x2880) with stable handles.
+        app.world_mut().get_mut::<Window>(win_entity).unwrap().resolution.set_physical_resolution(7680, 4320);
+        app.world_mut().get_mut::<Window>(win_entity).unwrap().set_physical_cursor_position(Some(project_at(glass_center_world, 7680, 4320).as_dvec2()));
+        app.update();
+        assert_state(&mut app, 7680, 4320, nvf_play::terminal::MAX_SCALE);
+        let hit_5k = app.world().resource::<TerminalPointer>().canvas.expect("pointer hits at 3.0x cap");
+        assert!(hit_5k.distance(Vec2::new(480.0, 360.0)) < 3.0, "got {hit_5k:?}");
+
+        // 5. Single-update aspect-ratio change (16:9 -> 21:9 ultrawide 2560x1080, 1.5 fractional DPI)
+        //    with a left-click on `PowerButton:0` on the VERY FIRST resize update.
+        let button_world = app.world().resource::<Monitor>().button.as_ref().and_then(Posed::middle).expect("PowerButton:0 posed");
+        {
+            let res = &mut app.world_mut().get_mut::<Window>(win_entity).unwrap().resolution;
+            res.set_scale_factor_override(Some(1.5));
+            res.set_physical_resolution(2560, 1080);
+        }
+        app.world_mut().get_mut::<Window>(win_entity).unwrap().set_physical_cursor_position(Some(project_at(button_world, 2560, 1080).as_dvec2()));
+        app.world_mut().write_message(bevy::input::mouse::MouseButtonInput {
+            button: MouseButton::Left,
+            state: bevy::input::ButtonState::Pressed,
+            window: win_entity,
+        });
+        app.update();
+        assert_state(&mut app, 2560, 1080, 1.125);
+        let inputs: Vec<_> = app.world_mut().resource_mut::<Messages<TerminalInput>>().drain().collect();
+        assert!(inputs.contains(&TerminalInput::Exit), "power button click must hit on first aspect-ratio resize update, got {inputs:?}");
+    }
 }
