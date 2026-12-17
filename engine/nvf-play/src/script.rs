@@ -2713,13 +2713,8 @@ const START_MENU_FRAMES: u32 = 60;
 /// the game (`seamless::Crossing::holds_world`). Absent in tests that build without them.
 type SeamlessScripts<'w> = (Option<ResMut<'w, crate::seamless::Staged>>, Option<Res<'w, crate::phys::StagedPhys>>, Option<Res<'w, Time<Real>>>);
 
-/// The host publishes distinct player trees after scripts run [design].
-#[derive(Resource)]
-pub struct SeparatePlayerModels;
-
 type ScreenAndMenus<'w, 's> = (
     Option<Res<'w, crate::loading::StartCover>>,
-    Option<Res<'w, SeparatePlayerModels>>,
     ResMut<'w, crate::loading::Loading>,
     Option<Res<'w, crate::bindings::Bindings>>,
     crate::tiles::MenuFiles<'w, 's>,
@@ -2920,7 +2915,7 @@ pub(crate) fn run_scripts(
     mut used: MessageReader<ItemUsed>,
     (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
     (paused, hold, (mut seamless, staged_phys, real)): (Res<crate::pause::Paused>, Option<Res<crate::coop_hold::CoopHold>>, SeamlessScripts),
-    (cover, separate, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active): ScreenAndMenus,
+    (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active): ScreenAndMenus,
 ) {
     // Items the player used up in the inventory menu (the menu already removed them),
     // kept until the runtime runs.
@@ -3151,11 +3146,6 @@ pub(crate) fn run_scripts(
                 );
                 if crate::mod_log::on() {
                     st.mod_log = Some(crate::mod_log::start(&mut rt.game));
-                }
-                // A restore replaces Game. Configure the final scene before the
-                // first files check, which can precede the mirror's first publication.
-                if separate.is_some() {
-                    rt.game.scene.use_separate_player_models();
                 }
                 st.rt = Some(rt);
             }
@@ -4482,10 +4472,9 @@ mod exit_script_tests {
     }
 
     #[test]
-    fn ready_loader_holds_load_hooks_under_start_cover_then_waits_for_first_person_tree() {
+    fn ready_loader_restores_save_but_holds_load_hooks_under_start_cover() {
         use bevy::ecs::system::RunSystemOnce;
         use crate::loading::{Loading, StartCover};
-        use fnv_game::nif_blocks::ModelView;
 
         let _guard = crate::mod_roots_test_lock();
         let data = tempfile::tempdir().unwrap();
@@ -4493,51 +4482,35 @@ mod exit_script_tests {
         std::fs::create_dir_all(&scripts).unwrap();
         std::fs::write(scripts.join("gl_probe.txt"), "CallAfterFrames 1 (Begin Function { }\nMessageBoxEx \"Probe|Ok\"\nEnd)\n").unwrap();
         set_roots(Roots { read: vec![data.path().to_owned()], ..Roots::default() });
-        for separate in [true, false] {
-            let mut script = ScriptState::over_no_plugins();
-            let rt = script.rt.take().unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            tx.send(Ok((rt.game.data, 0.0))).unwrap();
-            script.loader = Some(Mutex::new(rx));
-            script.pending_game = Some(PendingGame(Box::new(rt.game.snapshot()), "test.sav".into(), Default::default()));
-            let mut app = scripts_app(script);
-            let world = app.world_mut();
-            world.resource_mut::<crate::pause::Paused>().0 = false;
-            world.resource_mut::<crate::main_menu::MainMenu>().open = false;
-            let mut phys = world.resource_mut::<PhysState>();
-            phys.player = Some(phys.world.add_character(0, fnv_phys::CharacterParams::default(), [0.0, 0.0, 2.0]));
-            if separate {
-                world.insert_resource(SeparatePlayerModels);
-            }
-            world.insert_resource(StartCover);
-            assert!(!world.resource::<Loading>().active());
+        let mut script = ScriptState::over_no_plugins();
+        let rt = script.rt.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok((rt.game.data, 0.0))).unwrap();
+        script.loader = Some(Mutex::new(rx));
+        script.pending_game = Some(PendingGame(Box::new(rt.game.snapshot()), "test.sav".into(), Default::default()));
+        let mut app = scripts_app(script);
+        let world = app.world_mut();
+        world.resource_mut::<crate::pause::Paused>().0 = false;
+        world.resource_mut::<crate::main_menu::MainMenu>().open = false;
+        let mut phys = world.resource_mut::<PhysState>();
+        phys.player = Some(phys.world.add_character(0, fnv_phys::CharacterParams::default(), [0.0, 0.0, 2.0]));
+        world.insert_resource(StartCover);
+        assert!(!world.resource::<Loading>().active());
+        world.run_system_once(run_scripts).unwrap();
+        let rt = world.resource::<ScriptState>().rt.as_ref().unwrap();
+        assert!(rt.game.boxes.is_empty());
+        assert!(rt.game.loading);
+        assert!(!rt.came_through);
+        assert_eq!(rt.loaded_pending.as_deref(), Some(std::path::Path::new("test.sav")));
+        world.remove_resource::<StartCover>();
+        world.run_system_once(run_scripts).unwrap();
+        let rt = world.resource::<ScriptState>().rt.as_ref().unwrap();
+        assert!(rt.came_through && rt.loaded_pending.is_none());
+        // Let the two post-load MenuMode frames finish and the delayed call run.
+        for _ in 0..2 {
             world.run_system_once(run_scripts).unwrap();
-            let rt = world.resource::<ScriptState>().rt.as_ref().unwrap();
-            assert!(rt.game.boxes.is_empty());
-            assert!(rt.game.loading && !rt.came_through && rt.loaded_pending.is_some());
-
-            world.remove_resource::<StartCover>();
-            world.run_system_once(run_scripts).unwrap();
-            let rt = world.resource::<ScriptState>().rt.as_ref().unwrap();
-            assert!(rt.came_through && rt.loaded_pending.is_none());
-            assert_eq!(rt.load_files, separate);
-            if separate {
-                assert!(rt.game.boxes.is_empty());
-                assert_eq!(rt.new_game_files_waited, 1);
-                let mut st = world.resource_mut::<ScriptState>();
-                let scene = &mut st.rt.as_mut().unwrap().game.scene;
-                scene.set_tree_for(FormId::PLAYER_REF, ModelView::FirstPerson, Vec::new());
-                world.run_system_once(run_scripts).unwrap();
-                let rt = world.resource::<ScriptState>().rt.as_ref().unwrap();
-                assert!(!rt.load_files);
-                assert_eq!(rt.new_game_files_waited, 0);
-            }
-            // Let the two post-load MenuMode frames finish and the delayed call run.
-            for _ in 0..2 {
-                world.run_system_once(run_scripts).unwrap();
-            }
-            assert_eq!(world.resource::<ScriptState>().rt.as_ref().unwrap().game.boxes.len(), 1);
         }
+        assert_eq!(world.resource::<ScriptState>().rt.as_ref().unwrap().game.boxes.len(), 1);
         set_roots(Roots::default());
     }
 

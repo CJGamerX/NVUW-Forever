@@ -30,7 +30,6 @@ mod attach_model_probe;
 
 impl Plugin for NifMirrorPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(nvf_play::script::SeparatePlayerModels);
         attach_model_probe::install(app);
         crate::camera_overlay::install(app);
         crate::nif_attachments::install(app);
