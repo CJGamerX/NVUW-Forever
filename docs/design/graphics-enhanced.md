@@ -6274,6 +6274,9 @@ reflection pass on authored materials (slice S3, "The reader" below), behind the
 reflections (experimental); a developer view reads it too. The plan and its milestone 0 (method
 (a), extra targets on the opaque pass) are on #6151. Slice S1 is the plumbing; slice S2 the
 reflection pass's targets, their encoding and their writers; slice S3 the reader and its row.
+#6151's milestone 2 (#8634) widens the buffer to the whole world for the screen-space bounce
+light (§3.27): its slice a gives every opaque material a writer and target 1's alpha the bounce
+light's kind, with no change to the picture and none to when the buffer is on (below).
 
 **The plumbing** (`surface_buffer.rs`; vendored `bevy_core_pipeline` and `bevy_pbr`,
 engine/vendor/README.md):
@@ -6324,7 +6327,7 @@ encodes and decodes). Every value 0 means "no data".
 | Target | Format | Channels |
 |---|---|---|
 | `nvf_surface_0` | `Rgb10a2Unorm` | r, g: the world-space normal, octahedral (10 + 10 bits); b: the perceptual roughness (10 bits); a: the mark (2 bits) |
-| `nvf_surface_1` | `Rgba8Unorm` | r, g, b: the square root of the cube weight W, per channel; a: 0, kept |
+| `nvf_surface_1` | `Rgba8Unorm` | r, g, b: the square root of the cube weight W, per channel; a: the bounce light's kind (2 bits, #8634) |
 
 - **The normal** is the one the forward shading lit with (`pbr_input.N`, normal map, mesh
   terrain blend and macro variation included), in world space: the space the shading's
@@ -6363,17 +6366,59 @@ encodes and decodes). Every value 0 means "no data".
   removed, darkening occluded corners below the picture without the cube (a dark strip along a
   workbench's back rail, under the temporal anti-aliasing, gone with the row off). Stored as its
   square root: a dielectric's F0 of 0.04 gets about 51 steps of 8 bits instead of 10.
-- **Writers**: only the NIF main pass of an opaque or alpha-tested shape writes data, and only
-  where the reflection gate lets it read the view's cube (the run's reflections on, the view with
-  a cube of its own, the fragment's weight above 0: an authored material, the rule of §3.25).
-  Skin, eyes and hair (whose sky reflection is the subsurface hook's own, or whose
-  F0 the hair hook changes) and clearcoat or anisotropic layers are left out. The landscape
-  base (`terrain.wesl`) writes zero: it has no authored roughness in this version (a constant,
-  nvf-assets `LAND_PERCEPTUAL_ROUGHNESS` 0.95, varied to 0.82-0.99 by the macro variation; no
-  pack gives the landscape an ORM), and it reads no cube. Grass, trees and Bevy's own material
-  write zero. A shader that returns `FragmentOutput` and writes nothing writes zero (a WGSL
-  `var` is zero-initialised; nvf-shader-tests `surface_buffer` checks what Naga writes on SPIR-V,
-  HLSL and MSL).
+- **The kind** (#8634 slice a; target 1's alpha, 2 bits, k / 3, exact in 8 bits) [design]: the
+  bounce light's own validity value, independent of the mark. 0 no data; 1 foliage (grass, leaf
+  cards and tree billboards: thin, lit through and moving with the wind, which a reader may
+  treat apart); 2 kept for a later writer; 3 solid (every other opaque or alpha-tested lit
+  surface, skin, eyes and hair included). Encoded by `nvf_surface_1(w, kind)` and read by
+  `nvf_surface_bounce` (nvf-assets surface_buffer.wesl; CPU mirror and its test: nvforever
+  surface_buffer.rs `Kind`, `the_bounce_kind_matches_the_shader`). Nothing reads it yet: the
+  bounce light's reader is #8634's slice b.
+- **Writers** (S2 and #8634 slice a) [documented: the files named]: two, in this order in one
+  fragment.
+  - **The general writer** (slice a): every opaque or alpha-tested material drawn in the main
+    opaque pass writes, in its lit branch right after its lighting call, the normal it was lit
+    with (`pbr_input.N`) and the perceptual roughness it was lit with, mark 0, W 0 and its kind:
+    the NIF main pass (objects, actors, the distant LOD and the mesh terrain blend; solid),
+    the landscape (`terrain.wesl`, after the layers fold, the Physical macro variation and its
+    specular anti-aliasing; solid), grass (`grass.wesl`, the tuft's normal, which is the
+    ground's, grass.rs; foliage), leaf cards and tree billboards (`tree.wesl`, whose fragment
+    serves those alone; foliage), the code mods' glTF material (`codemod_pbr.wesl`; solid) and
+    Bevy's own material (vendored bevy_pbr `pbr.wesl`, one edit, engine/vendor/README.md: tree
+    trunks, whose `BarkWind` sets no fragment shader of its own, and the code mods' stock
+    content; solid). Each is one small block under the def, marked `[design, #8634] NVForever
+    surface buffer, the general writer`, so that one switch could go round all of them should
+    their cost with the reflections on (where nothing reads what they add) call for one
+    [design]. The landscape has no authored roughness in this version (a constant, nvf-assets
+    `LAND_PERCEPTUAL_ROUGHNESS` 0.95, varied to 0.82-0.99 by the macro variation; no pack gives
+    it an ORM); it is written as it was lit.
+  - **The reflection writer** (S2): the NIF main pass alone, where the reflection gate lets it
+    read the view's cube (the run's reflections on, the view with a cube of its own, the
+    fragment's weight above 0: an authored material, the rule of §3.25). Skin, eyes and hair
+    (whose sky reflection is the subsurface hook's own, or whose F0 the hair hook changes) and
+    clearcoat or anisotropic layers are left out of it (they keep the general writer's data,
+    mark 0). It comes after the general writer and overwrites the normal, roughness, mark and
+    W, and passes the kind through. So with the reflections on, what their pass reads is as
+    before slice a, bit for bit: they read target 0 only where the mark is set and target 1's
+    colour channels only there (surface_reflections.wesl, the trace, the sample mask and the
+    filter; target 1's alpha nowhere), the mark is set by this writer alone, and which fragment
+    a sample keeps is the depth test's, which slice a does not touch; the fog step at the
+    writer's end acts only where the mark is set. That the general writer comes first and the
+    reflection writer passes the kind: nvf-shader-tests `surface_buffer`.
+- **No data** (kind 0, every channel 0) stays where nothing lit and opaque was drawn
+  [design]: the sky (the targets are cleared); unlit shapes (signs, glow cards, the unlit
+  branch of the NIF, code mods' and Bevy's materials: a picture, not a lit surface a reader
+  could take light from); the first-person shapes (below); every blended, additive,
+  multiplied or transmissive draw (water, refraction, glass, decals, clouds, the sky, distant
+  lights), whose pipelines never carry the key bit; the depth prepass and shadow passes, which
+  never have the def; the landscape's surface bake (its own camera). A shader that returns
+  `FragmentOutput` and writes nothing writes zero (a WGSL `var` is zero-initialised;
+  nvf-shader-tests `surface_buffer` checks what Naga writes on SPIR-V, HLSL and MSL).
+- **When it is on is unchanged by slice a** [design, #8634's comment of 17 December 2026]: the
+  reflections running or a developer aid, as above. Switching it on for the bounce light moves
+  to slice b, the first that reads the data: milestone 0 measured the targets at 25 to 31 % of
+  the main opaque pass on a Radeon 780M at 4x multisampling (#6151), which no player should pay
+  before something uses them.
 - **First-person shapes** (the arms and weapon) return their own struct, which has the buffer's
   members under the def and writes them 0: "no data" under the arms and weapon, which so mask the
   world's values there and keep a reflection pass from reflecting "through" the gun. (S1 kept
@@ -6393,24 +6438,36 @@ encodes and decodes). Every value 0 means "no data".
 - **Off is main**: with the row off (every preset), or no cube to reflect, and no aid, one start
   line, `surface buffer: off: no reader`, and nothing else: no system, component, key bit, def,
   target or texture; every world material composes to the text it had before the buffer
-  (nvf-shader-tests `no_def_composes_as_main`, the NIF writer's lines taken out too). On, one line
+  (nvf-shader-tests `no_def_composes_as_main`, the NIF writers' lines and every material's general
+  writer taken out too). On, one line
   says on and which case (`on (single-sample; targets Rgb10a2Unorm, Rgba8Unorm; ...` or
   `on (MSAA 4x with resolve; ...`, with the memory and its readers) or off and why (`off: its
   formats cannot take 8x multisampling on this adapter`, `off: the view is not HDR`, `off: the
   view is not perspective`), again when that or the sample count changes.
 - **The developer view** (`surface_buffer/view.rs`), `NVF_PLAY_DEBUG_SURFACE_BUFFER_VIEW`, which
-  puts the buffer on too: `normal`, `roughness`, `mark` or `weight` draws that channel over the
-  whole screen after the post-processing (a pixel without data dark purple), `stats` draws
-  nothing. Either way a compute pass after the resolve counts, every frame, the pixels the main
-  pass drew, those with data and those of them with a roughness under 0.3, 0.45, 0.6 and 0.75,
-  and those the screen-space reflections trace at the current reach, and every 3 s one line says
-  it: `surface buffer stats: 12.3% of 921600 pixels with data; roughness under 0.3: 4.0%, under
-  0.45: 7.9%, under 0.6: 9.0%, under 0.75: 11.5%; traced at reach 0.60: 9.0%` (`; the
-  screen-space reflections do not run` in place of the last where they do not). That count is
-  what the reader's tuning starts from.
+  puts the buffer on too: `normal`, `roughness`, `mark`, `weight` or `bounce` draws that channel
+  over the whole screen after the post-processing, `stats` draws nothing. `normal` and
+  `roughness` are drawn wherever a kind or a mark is set, `mark` and `weight` where a mark is set,
+  `bounce` (#8634) where a kind is set (white solid, green foliage, orange the kind kept for
+  later); any other pixel is dark purple [documented: surface_buffer_view.wesl]. Either way a
+  compute pass after the resolve counts, every frame, the pixels the main pass drew, those with
+  data (a mark set) and those of them with a roughness under 0.3, 0.45, 0.6 and 0.75, those the
+  screen-space reflections trace at the current reach, and (#8634, the count binds target 1 too)
+  those with bounce data and the foliage among them; every 3 s one line says it:
+  `surface buffer stats: 12.3% of 921600 pixels with data; roughness under 0.3: 4.0%, under
+  0.45: 7.9%, under 0.6: 9.0%, under 0.75: 11.5%; traced at reach 0.60: 9.0%; with bounce data:
+  70.0% (foliage 9.0%)` (`; the screen-space reflections do not run` in place of the reach's part
+  where they do not). That count is what the reader's tuning starts from, and the bounce share
+  is the coverage slice b's reader will start from (values made up here: nothing of slice a has
+  run).
 - **Cost**: the targets sit inside the `main_opaque_pass_3d` span; the resolve has its span
   `nvf_surface_resolve`. Not measured yet. Smoke: `surface-buffer-off`,
-  `surface-buffer-on-single-sample`, `surface-buffer-on-msaa`, `surface-buffer-view-msaa`.
+  `surface-buffer-on-single-sample`, `surface-buffer-on-msaa`, `surface-buffer-view-msaa`,
+  `surface-buffer-view-bounce` (#8634: the bounce data's share at Goodsprings at noon, at or above
+  a floor of 10 %, set far below the expected figure until a first run gives the real one).
+  The general writers' cost with the reflections on (where nothing reads what they add) is not
+  measured yet [design: to be measured before slice b, main against the branch, with the reflections
+  on].
 
 **The reader: screen-space reflections** (slice S3; `surface_buffer/reflect.rs`,
 `surface_reflections.wesl`, `surface_reflections_downsample.wesl`,
