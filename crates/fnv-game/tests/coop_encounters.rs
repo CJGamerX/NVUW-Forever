@@ -299,7 +299,7 @@ fn with_party_mode_another_players_hit_and_kill_are_the_players_on_a_story_npc()
     assert_eq!(hits(&g), 1.0, "the host's own hit is");
 
     // With it: the other player's hit and kill are.
-    g.party.host_on = true;
+    g.party.on = true;
     assert!(g.party_hit_counts(ON_HIT) && g.party_hit_counts(ON_DEATH));
     hit(&mut g, other);
     assert_eq!(hits(&g), 2.0, "another player's hit is the player's with party mode");
