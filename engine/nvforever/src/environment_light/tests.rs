@@ -98,6 +98,16 @@ fn the_capture_camera_never_holds_a_capture_or_a_synthetic_cube() {
     }
 }
 
+/// Slice 3a: the capture camera is lit under Physical lighting whatever the rows, and never with
+/// the display-value lighting (scene_cube.rs `drive` holds its faces for the light by this).
+#[test]
+fn the_capture_camera_is_lit_under_physical_lighting_only() {
+    for key in all_keys().into_iter().filter(|k| k.view == ViewKind::SceneCapture) {
+        let run = EnvironmentLightRun { lighting: key.lighting, rows: key.rows, reflecting_sets: key.reflecting_sets, gate: installed };
+        assert_eq!(run.capture_lit(), key.lighting == Lighting::Physical, "{key:?}");
+    }
+}
+
 /// Slice 3a: the sky's diffuse with a capture is in the Physical world camera's row only, and
 /// only with reflections on and the scene cube installed; the black diffuse with a capture
 /// only in the display-value lighting's.

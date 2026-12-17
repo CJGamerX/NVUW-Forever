@@ -395,6 +395,13 @@ impl EnvironmentLightRun {
     pub(crate) fn key(&self, view: ViewKind) -> Key {
         Key { lighting: self.lighting, view, rows: self.rows, reflecting_sets: self.reflecting_sets }
     }
+
+    /// Whether the capture camera is given a light in this run ([`table`]): under Physical
+    /// lighting, the sky's pair; with the display-value lighting, none. scene_cube.rs `drive`
+    /// draws no face while a lit capture camera does not hold it yet.
+    pub(crate) fn capture_lit(&self) -> bool {
+        !table(self.key(ViewKind::SceneCapture)).is_empty()
+    }
 }
 
 /// The sky's light as physical_ibl.rs publishes it (Update), under Physical lighting only.
