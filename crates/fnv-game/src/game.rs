@@ -2853,6 +2853,10 @@ pub struct Game<'a> {
     /// On a co-op host: what its scripts gave the player around each completed quest, for
     /// the guests (`crate::coop_rewards`). Not saved.
     pub coop_rewards: crate::coop_rewards::RewardLedger,
+    /// On a co-op guest: host quest rewards already taken this session, so a duplicate
+    /// `Shared::Reward` (such as a catch-up replay alongside a live delivery) lands once
+    /// (`crate::coop_rewards::TakenRewards`). Not saved.
+    pub coop_rewards_taken: crate::coop_rewards::TakenRewards,
     /// The dead talking actor whose lines the conversation now running says through a
     /// talking activator ([`Game::open_dialogue`]), so its death is not what ends it.
     pub(crate) dead_through: Option<FormId>,
@@ -4381,6 +4385,7 @@ impl<'a> Game<'a> {
             guest_wrote: BTreeSet::new(),
             coop_host_name: None,
             coop_rewards: crate::coop_rewards::RewardLedger::default(),
+            coop_rewards_taken: crate::coop_rewards::TakenRewards::default(),
             dead_through: None,
             force_greeter: None,
             coop_kills: crate::coop_kills::CoopKills::default(),
