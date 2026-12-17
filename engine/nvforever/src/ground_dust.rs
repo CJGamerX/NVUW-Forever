@@ -21,6 +21,13 @@ const SHADER: Handle<Shader> = uuid_handle!("3087be3c-7f0c-4416-b82d-73635c73f51
 /// Must match `GROUND_DUST_NEAR_FADE_RATIO` in ground_dust.wesl.
 pub(crate) const GROUND_DUST_NEAR_FADE_RATIO: f32 = 3.4;
 
+/// The least fade start the grid's pass uses: it starts the fade at
+/// `max(haze_ambient.w, 50.0)`, applied at the call site, not in the module
+/// (medium_air_local.wesl:236, where the same floored start also gates the samples) [design].
+/// A near pass must apply the same floor before calling the weights.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const GROUND_DUST_NEAR_START_MIN: f32 = 50.0;
+
 /// The distance from the camera at which the grid's dust is full, for a fade starting at
 /// `near_start`.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -58,12 +65,14 @@ pub(crate) mod tests {
 
     pub(crate) const MODULE: &str = include_str!("ground_dust.wesl");
 
-    /// Made-up fade starts (world units), and the grid's own, with the distances to try
-    /// against each: 0, the start, the end, between them and far beyond.
+    /// Made-up fade starts (world units, at or above the pass's floor), and the grid's own,
+    /// with the distances to try against each: 0, the start, the end, between them and far
+    /// beyond.
     fn cases() -> Vec<(f32, Vec<f32>)> {
-        [25.0_f32, 100.0, 333.0, 1_000.0, HAZE_NEAR_FADE]
+        [75.0_f32, 100.0, 333.0, 1_000.0, HAZE_NEAR_FADE]
             .into_iter()
             .map(|start| {
+                assert!(start >= GROUND_DUST_NEAR_START_MIN, "{start}: below the pass's floor");
                 let end = near_fade_end(start);
                 let mut d = vec![0.0, 1.0, start * 0.5, start, start + 0.001, end - 0.001, end, end * 2.0, 1.0e6];
                 d.extend((0..=200).map(|i| start + (end - start) * i as f32 / 200.0));
@@ -105,6 +114,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// Amount 0 gives no dust: at strength 0 (or below) the densities that feed the module's
+    /// `ground_dust_density` are 0, whatever the wind, weather or sun, so the pass draws no
+    /// haze. How the dust rises with the wind is medium_air_local.rs
+    /// `ground_haze_responds_to_wind_rain_and_sun_elevation`.
+    #[test]
+    fn amount_zero_gives_no_dust() {
+        use crate::medium_air_local::compute_ground_haze_densities as densities;
+        for strength in [0.0, -0.4] {
+            for (wind, rainy, class, sun) in [(0_u8, false, 1_u8, 30.0_f32), (90, false, 1, 8.0), (200, true, 4, -10.0)] {
+                assert_eq!(densities(true, strength, wind, rainy, class, sun), (0.0, 0.0, 1.0), "strength {strength}, wind {wind}");
+            }
+        }
+        // Against a strength above 0 at the same made-up inputs: dust.
+        assert!(densities(true, 0.4, 90, false, 1, 8.0).0 > 0.0);
+    }
+
     /// One line of the module's text, trimmed (CRLF and LF checkouts alike).
     fn module_has(line: &str) -> bool {
         MODULE.lines().any(|l| l.trim() == line)
@@ -115,6 +140,9 @@ pub(crate) mod tests {
         assert!(module_has(&format!("const GROUND_DUST_NEAR_FADE_RATIO: f32 = {GROUND_DUST_NEAR_FADE_RATIO:.1};")));
         assert!(module_has("return smoothstep(near_start, near_start * GROUND_DUST_NEAR_FADE_RATIO, dist);"));
         assert!(module_has("return 1.0 - ground_dust_grid_weight(dist, near_start);"));
+        // The pass's floor on the fade start, applied at its call site.
+        let floor = format!("let near_start = max(local_lights.haze_ambient.w, {GROUND_DUST_NEAR_START_MIN:.1});");
+        assert!(include_str!("medium_air_local.wesl").lines().any(|l| l.trim() == floor), "{floor}");
         // The module is plain: no bindings, imports or conditions, so any pass may import it.
         for word in ["@group", "@binding", "import ", "@if"] {
             assert!(!MODULE.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(word)), "{word}");

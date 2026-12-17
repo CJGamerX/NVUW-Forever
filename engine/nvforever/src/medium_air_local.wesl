@@ -61,7 +61,7 @@ struct AirLocalLights {
     haze_params: vec4<f32>,
     // xy: unused; z: dust scale height; w: mist scale height
     haze_wind: vec4<f32>,
-    // Wind drift of the haze noise in cells, each in [0, HAZE_LATTICE_PERIOD):
+    // Wind drift of the haze noise in cells, each in [0, HAZE_LATTICE_PERIOD) (ground_dust.wesl):
     // xy the coarse (1850-unit) layer's, zw the fine (680-unit) layer's
     haze_drift: vec4<f32>,
     // rgb: Physical linear HDR sun/moon scatter light for dust/mist; w: local lamp dust boost
