@@ -44,11 +44,9 @@ pub fn start() -> Startup {
             }
         });
     }
-    if crate::app::code_mods_tab_enabled() {
-        let source = codemods::cli_source(std::env::args_os().skip(1)).and_then(Result::ok);
-        if let Some(home) = fnv_install::EngineHome::user().filter(codemods::writable_home) {
-            return route(&home.root, source.as_deref()).unwrap_or(Open(None));
-        }
+    let source = codemods::cli_source(std::env::args_os().skip(1)).and_then(Result::ok);
+    if let Some(home) = fnv_install::EngineHome::user().filter(codemods::writable_home) {
+        return route(&home.root, source.as_deref()).unwrap_or(Open(None));
     }
     Open(None)
 }
@@ -60,7 +58,7 @@ impl Drop for Inbox {
 }
 
 pub(crate) fn reacquire(home: &fnv_install::EngineHome) -> Option<Inbox> {
-    if crate::app::code_mods_tab_enabled() && codemods::writable_home(home) {
+    if codemods::writable_home(home) {
         if let Ok(Open(inbox)) = route(&home.root, None) {
             return inbox;
         }
