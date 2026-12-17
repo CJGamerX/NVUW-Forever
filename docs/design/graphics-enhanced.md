@@ -6370,19 +6370,20 @@ encodes and decodes). Every value 0 means "no data".
   bounce light's own validity value, independent of the mark. 0 no data; 1 foliage (grass, leaf
   cards and tree billboards: thin, lit through and moving with the wind, which a reader may
   treat apart); 2 kept for a later writer; 3 solid (every other opaque or alpha-tested lit
-  surface, skin, eyes and hair included). Encoded by `nvf_surface_1(w, kind)` and read by
+  surface, skin, eyes and hair included). Shrubs and other plants drawn as NIF objects are
+  solid in this slice; kind 2 is spare, and a later slice may move them. Encoded by `nvf_surface_1(w, kind)` and read by
   `nvf_surface_bounce` (nvf-assets surface_buffer.wesl; CPU mirror and its test: nvforever
   surface_buffer.rs `Kind`, `the_bounce_kind_matches_the_shader`). Nothing reads it yet: the
   bounce light's reader is #8634's slice b.
-- **Writers** (S2 and #8634 slice a) [documented: the files named]: two, in this order in one
+- **Writers** (S2 and #8634 slice a) [design]: two, in this order in one
   fragment.
   - **The general writer** (slice a): every opaque or alpha-tested material drawn in the main
     opaque pass writes, in its lit branch right after its lighting call, the normal it was lit
     with (`pbr_input.N`) and the perceptual roughness it was lit with, mark 0, W 0 and its kind:
     the NIF main pass (objects, actors, the distant LOD and the mesh terrain blend; solid),
     the landscape (`terrain.wesl`, after the layers fold, the Physical macro variation and its
-    specular anti-aliasing; solid), grass (`grass.wesl`, the tuft's normal, which is the
-    ground's, grass.rs; foliage), leaf cards and tree billboards (`tree.wesl`, whose fragment
+    specular anti-aliasing; solid), grass (`grass.wesl`: the ground's normal, or under Physical
+    lighting the tuft's, `grass_canopy_normal` under `GRASS_TUFT_NORMALS`, grass.rs; foliage), leaf cards and tree billboards (`tree.wesl`, whose fragment
     serves those alone; foliage), the code mods' glTF material (`codemod_pbr.wesl`; solid) and
     Bevy's own material (vendored bevy_pbr `pbr.wesl`, one edit, engine/vendor/README.md: tree
     trunks, whose `BarkWind` sets no fragment shader of its own, and the code mods' stock
@@ -6449,7 +6450,7 @@ encodes and decodes). Every value 0 means "no data".
   over the whole screen after the post-processing, `stats` draws nothing. `normal` and
   `roughness` are drawn wherever a kind or a mark is set, `mark` and `weight` where a mark is set,
   `bounce` (#8634) where a kind is set (white solid, green foliage, orange the kind kept for
-  later); any other pixel is dark purple [documented: surface_buffer_view.wesl]. Either way a
+  later); any other pixel is dark purple [design]. Either way a
   compute pass after the resolve counts, every frame, the pixels the main pass drew, those with
   data (a mark set) and those of them with a roughness under 0.3, 0.45, 0.6 and 0.75, those the
   screen-space reflections trace at the current reach, and (#8634, the count binds target 1 too)
@@ -6464,7 +6465,7 @@ encodes and decodes). Every value 0 means "no data".
   `nvf_surface_resolve`. Not measured yet. Smoke: `surface-buffer-off`,
   `surface-buffer-on-single-sample`, `surface-buffer-on-msaa`, `surface-buffer-view-msaa`,
   `surface-buffer-view-bounce` (#8634: the bounce data's share at Goodsprings at noon, at or above
-  a floor of 10 %, set far below the expected figure until a first run gives the real one).
+  a floor of 55 %; [observed: 2026-12-17, RTX 5070 Ti, 1280x720 at 4x] 85.0 %, foliage 7.5 %).
   The general writers' cost with the reflections on (where nothing reads what they add) is not
   measured yet [design: to be measured before slice b, main against the branch, with the reflections
   on].

@@ -375,7 +375,8 @@ fn fragment(
     var lit = nvf_apply_pbr_lighting(pbr_input, grass_weights).rgb;
     // [design, #8634] NVForever surface buffer, the general writer (nvf_assets
     // surface_buffer.wesl): the normal and perceptual roughness the call above lit with (the
-    // tuft's: the ground's normal), mark 0, W 0; foliage.
+    // ground's normal, or under Physical lighting the tuft's, GRASS_TUFT_NORMALS'
+    // `grass_canopy_normal`), mark 0, W 0; foliage.
     @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) {
         out.nvf_surface_0 = nvf_surface_0(pbr_input.N, pbr_input.material.perceptual_roughness, MARK_NONE);
         out.nvf_surface_1 = nvf_surface_1(vec3(0.0), KIND_FOLIAGE);
