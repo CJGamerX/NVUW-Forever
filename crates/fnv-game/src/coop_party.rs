@@ -291,6 +291,10 @@ pub struct PartyState {
     /// the actor's place in the world's state, which can lag behind an actor a script walks.
     /// The guests are shown the drawn place, so the check measures what the guest sees.
     pub drawn: BTreeMap<FormId, [f32; 3]>,
+    /// The host: the space (interior cell or worldspace) that [`PartyState::drawn`] is drawn in,
+    /// set by the engine (`nvf_play::coop_party`) from `PhysState::location` whenever `drawn` is
+    /// filled. The reach checks take it before the player's or actor's space in the world's state.
+    pub drawn_space: Option<FormId>,
     /// The host: while a guest acts, its values that stand for the player's (`functions::actor`).
     pub stats: Option<BTreeMap<u16, f64>>,
     /// The host: each guest's conversation.
@@ -676,13 +680,15 @@ impl Game<'_> {
             tracing::info!("party mode: no place is known for guest {guest} (no pose heard, actor {at:?} not placed)");
             return Err(Refusal::NoPlace);
         };
-        // A drawn place is in the space the engine draws, the host player's: the world's state
-        // can keep an actor the AI walks out of one cell in the cell it left (Sunny walking the
-        // player out of the Prospector Saloon still stood in the saloon by it, so a guest beside
-        // her at the campfire was out of reach [observed: player's log, 0.10.0]). Without a place
-        // for the host player, the actor's own space.
+        // A drawn place is in the space the engine draws (`party.drawn_space`), else the host
+        // player's space in the world's state, else the actor's own space. Between script turns
+        // the engine's game holds an empty world stand-in, so the player has no place there, and
+        // the world's state can keep an actor the AI walks out of one cell in the cell it left
+        // (Sunny walking the player out of the Prospector Saloon still stood in the saloon by it,
+        // so a guest beside her at the campfire was out of reach [observed: player's log,
+        // 0.10.0]).
         let to = match self.party.drawn.get(&place) {
-            Some(&feet) => self.space_pos(FormId::PLAYER_REF).or_else(|| self.space_pos(place)).map(|(space, _)| (space, feet)),
+            Some(&feet) => self.party.drawn_space.or_else(|| self.space_pos(FormId::PLAYER_REF).map(|(space, _)| space)).or_else(|| self.space_pos(place).map(|(space, _)| space)).map(|space| (space, feet)),
             None => self.space_pos(place),
         };
         if within(Some(from), to, reach) {

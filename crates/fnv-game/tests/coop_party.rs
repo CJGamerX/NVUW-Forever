@@ -803,18 +803,18 @@ fn a_drawn_npc_is_in_the_host_players_space_whatever_cell_the_world_state_keeps(
     let f = fixture();
     let (mut host, guest) = host_with_guest(&f, 100.0);
     let (space, at) = host.space_pos(clerk()).unwrap();
-    // The host player is where the clerk is drawn; the world's state still has the clerk in
-    // a cell of another space, one no plugin here has (the AI walked it out of an interior
-    // and has not said so yet).
-    let player_cell = host.world.peek(clerk()).and_then(|s| s.cell).or_else(|| host.world.placed.get(clerk()).and_then(|p| p.cell));
-    host.world.get(FormId::PLAYER_REF).unwrap().cell = player_cell;
+    // The engine draws the host's space even when the world's state has no place for the host
+    // player and still keeps the clerk in a cell of another space (the AI walked it out of an
+    // interior and has not said so yet).
+    assert_eq!(host.space_pos(FormId::PLAYER_REF), None, "the world's state has no place for the host player");
     host.world.get(clerk()).unwrap().cell = Some(FormId(0x0000_0201));
     assert_ne!(host.space_pos(clerk()).map(|s| s.0), Some(space), "the world's state has it elsewhere");
     assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach), "by the world's state alone it is in another space");
     host.party.talks.clear();
+    host.party.drawn_space = Some(space);
     host.party.drawn.insert(clerk(), at);
     let r = open(&mut host, guest, &[]);
-    assert!(matches!(r.then, Then::Choices { .. }), "drawn beside the guest in the host player's space: within reach: {:?}", r.then);
+    assert!(matches!(r.then, Then::Choices { .. }), "drawn beside the guest in the host's drawn space: within reach: {:?}", r.then);
 }
 
 #[test]
