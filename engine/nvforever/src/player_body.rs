@@ -2845,7 +2845,7 @@ fn report(mut exit: MessageReader<AppExit>, body: Res<PlayerBody>) {
 /// Equipped armour whose live session slot mask was zeroed (`SetEquipmentSlotsMask 0`, e.g.
 /// Power Armor Pip-Boy hiding/holo-panel mods) is omitted from the rendered body while closed,
 /// except pieces already drawn on the current body during `Phase::Lowering` so the dismissal
-/// clip stays visible until it finishes [design].
+/// clip stays visible until it finishes [hypothesis].
 fn equipped(sim: &SimState, world: &ActorWorld, keep_zero_slot: Option<&[FormId]>) -> (Vec<FormId>, Option<FormId>, u8) {
     let Some(inv) = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()) else { return (Vec::new(), None, 0) };
     let eq = inv.equipped();
