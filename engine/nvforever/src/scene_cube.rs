@@ -79,9 +79,10 @@
 //!   done two or more main frames after the last face, so it is in by then as the frames
 //!   usually run, not by a guarantee [design]. The fade's frames are left
 //!   out: the faces are drawn by then, and the fade's own pipeline (the run's first fade)
-//!   would mark every run's first capture. So are the frames the light guard holds (module
-//!   notes, "Capture"; no face is drawn on them): before the first face the count of
-//!   pipelines asked for starts again from the last held frame [design].
+//!   would mark every run's first capture. So are the frames the light guard holds before a
+//!   capture's first face (module notes, "Capture"; no face of it drawn yet), and the count of
+//!   pipelines asked for starts again from the last of them; held frames after a face are
+//!   read, their count being of the frames that drew faces [design].
 //!   A retake that again met a compiling or new
 //!   pipeline is marked again; one with none ends it, so a camera standing still in a room
 //!   whose pipelines are all built gets one clean retake and then nothing; no timer and no
@@ -1168,14 +1169,20 @@ fn drive(
     // The faces of this refresh copied so far (read once, for the light guard and below).
     let copied = copied_mask(state.shared.copied.load(Ordering::Acquire), state.refresh);
     // The light guard (#6467 slice 3a, `Stage::Capturing` below): a lit capture camera without
-    // its light draws no face this frame. Such a held frame is not read for pipelines
-    // compiling (no face is drawn on it), so the wait for the light never marks a capture for
-    // a retake by itself; a retake is a capture like any other and waits for the light too.
+    // its light draws no face this frame; a retake is a capture like any other and waits for
+    // the light too.
     let light_held = capture_lit && !capture_has_light && matches!(state.stage, Stage::Capturing { .. }) && copied != FULL;
+    // A held frame before the capture's first face is not read for pipelines compiling: no
+    // face of it has been drawn, so the wait for the light never marks a capture by itself.
+    // `scheduled` is 0 only then: every frame of `Stage::Capturing` that is not held either
+    // schedules a face or returns with all six scheduled, and the retry below (`scheduled =
+    // copied`, never `FULL` there) schedules a face in the same frame. A held frame after a
+    // face is read: its count, a frame or two old, is of the frames that drew faces.
+    let held_before_face = light_held && matches!(state.stage, Stage::Capturing { scheduled: 0, .. });
     // Pipelines compiling while the faces are drawn and while the filter is waited for, the
     // count being a frame or two old; not during the fade (module notes, "When"), nor on a
-    // frame the light guard holds.
-    if let (Some(busy), Stage::Capturing { .. } | Stage::Filtering { .. }, false) = (busy, state.stage, light_held) {
+    // frame held before the first face.
+    if let (Some(busy), Stage::Capturing { .. } | Stage::Filtering { .. }, false) = (busy, state.stage, held_before_face) {
         state.pending_seen = state.pending_seen.max(busy);
     }
     order.0.refresh = state.refresh;
@@ -1214,8 +1221,11 @@ fn drive(
             if light_held {
                 camera.is_active = false;
                 // Before the first face, the count of pipelines first asked for starts again
-                // from this frame (#8600's rule: from the frame before the first face is drawn),
-                // so pipelines the main view asks for while the capture waits do not mark it.
+                // from this frame, so pipelines the main view asks for while the capture waits
+                // do not mark it. The reading kept is the last held frame's, one frame earlier
+                // than #8600's own (read on the frame that draws the first face, its start):
+                // the extra frame can only add pipelines to the count, so it can add a mark,
+                // never hide one.
                 if scheduled == 0 {
                     state.asked_at = asked;
                 }
@@ -2558,5 +2568,82 @@ mod tests {
         let state = app.world().resource::<SceneCube>();
         assert!(!state.retake, "drawn with no pipeline compiling");
         assert_eq!((state.stale, state.last_clean), (0, Some(true)));
+    }
+
+    /// The held frames do not swallow a mark: once the light is on after a few held frames, a
+    /// face drawn while pipelines compile marks the capture for a retake.
+    #[test]
+    fn a_face_drawn_while_pipelines_compile_after_the_light_wait_marks_the_capture() {
+        let (mut app, _) = drive_app_lit(crate::place_layers::Slot::A, crate::environment_light::Lighting::Physical);
+        let gate = crate::pipeline_gate::PipelineGate::default();
+        app.insert_resource(gate.clone());
+        gate.set_busy_for_test(0);
+        gate.set_asked_for_test(10);
+        outdoor_fill(&mut app);
+        app.update();
+        first_capture_started(&mut app);
+        for _ in 0..2 {
+            step(&mut app, 0.1);
+        }
+        gate.set_busy_for_test(4);
+        publish_sky(&mut app);
+        step(&mut app, 0.1);
+        {
+            let state = app.world().resource::<SceneCube>();
+            assert_eq!((state.faces, state.pending_seen), (0, 0), "still held in this frame (drive runs before the writer): not read");
+        }
+        step(&mut app, 0.1);
+        {
+            let state = app.world().resource::<SceneCube>();
+            assert_eq!((state.faces, state.pending_seen), (1, 4), "the first face, drawn with 4 compiling, is read");
+        }
+        gate.set_busy_for_test(0);
+        finish_capture(&mut app);
+        let state = app.world().resource::<SceneCube>();
+        assert!(state.retake, "marked for a retake");
+        assert_eq!((state.stale, state.last_clean), (1, Some(false)));
+    }
+
+    /// Held frames after a face is scheduled are read: the light lost mid-capture for two
+    /// frames whose count is above zero (the count being of the frames that drew faces) marks
+    /// the capture.
+    #[test]
+    fn frames_held_after_a_face_still_count_pipelines_compiling() {
+        let (mut app, _) = drive_app_lit(crate::place_layers::Slot::A, crate::environment_light::Lighting::Physical);
+        let gate = crate::pipeline_gate::PipelineGate::default();
+        app.insert_resource(gate.clone());
+        gate.set_busy_for_test(0);
+        gate.set_asked_for_test(10);
+        publish_sky(&mut app);
+        outdoor_fill(&mut app);
+        app.update();
+        assert!(capture_light(&app).is_some(), "lit in its spawn frame");
+        first_capture_started(&mut app);
+        assert_eq!(app.world().resource::<SceneCube>().faces, 1, "the first face at the capture's start");
+        // The sky's cubes withdrawn: the writer takes the capture camera's light off after this
+        // frame's drive, which still draws a face.
+        app.world_mut().resource_mut::<crate::environment_light::SkyLight>().cubes = None;
+        step(&mut app, 0.1);
+        assert_eq!(app.world().resource::<SceneCube>().faces, 2);
+        assert!(capture_light(&app).is_none(), "the light is off");
+        gate.set_busy_for_test(5);
+        for _ in 0..2 {
+            step(&mut app, 0.1);
+        }
+        {
+            let state = app.world().resource::<SceneCube>();
+            assert!(matches!(state.stage, Stage::Capturing { .. }), "{:?}", state.stage);
+            assert_eq!((state.faces, state.pending_seen), (2, 5), "two held frames after a face, read");
+        }
+        assert!(!capture_active(&app));
+        gate.set_busy_for_test(0);
+        publish_sky(&mut app);
+        step(&mut app, 0.1);
+        step(&mut app, 0.1);
+        assert_eq!(app.world().resource::<SceneCube>().faces, 3, "drawing again once the light is back");
+        finish_capture(&mut app);
+        let state = app.world().resource::<SceneCube>();
+        assert!(state.retake, "marked by the held frames' count");
+        assert_eq!((state.stale, state.last_clean), (1, Some(false)));
     }
 }
