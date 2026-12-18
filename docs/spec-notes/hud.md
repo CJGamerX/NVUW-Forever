@@ -522,7 +522,7 @@ menu's (`dialogue_menu.rs`).
   the quest target and the player's marker. An icon's x is `_Heading`, "heading, in
   compass pixels of this object, based on compass width in pixels", and `_Distance` the
   distance to it; both are set by the code.
-- [observed: the owner's screenshots in `Creature Markers` and
+- [observed: the owner's screenshots in `C:nv-private\Creature Markers` and
   `Map Markers`] An actor is a tick over the strip, red when hostile and amber (the HUD's
   colour) otherwise; a map marker is a small triangle under the letters, hollow before
   the player has been there (`glow_hud_compass_landmark.dds`) and filled after
