@@ -122,7 +122,7 @@ const SETTLE: f32 = 2.0 * DIGEST_EVERY;
 /// How often each side writes its perf line.
 const PERF_EVERY: f32 = 5.0;
 /// A guest's area: its interior cell, or this far around it outdoors (game units).
-const REACH: f32 = 9000.0;
+pub(super) const REACH: f32 = 9000.0;
 /// A standing actor's pose goes again this often, so the guest keeps it.
 const KEEP_ALIVE: f32 = 1.0;
 /// How often a guest sends the pose of what it carries (seconds).
