@@ -2121,6 +2121,9 @@ every material at once:
   (upstream: none), so one of the same descriptor is written into the previous texture, as
   an upload not deferred always was. Noop-device unit test
   `a_deferred_image_keeps_its_previous_gpu_image_until_the_new_one_is_prepared`.
+  Also exposes read-only `PrepareNextFrameAssets::len` and `is_empty` (marked `NVForever
+  loading drain (#8433)`) so `pipeline_gate::count` can report deferred mesh and image
+  uploads still queued behind `RenderAssetBytesPerFrame` to `world::AndroidLoadDrain`.
 - `src/material_bind_groups.rs`: `MaterialBindGroupAllocators::replace_texture_view(old,
   &new)` puts the new view into every slot of every bindless slab's texture binding arrays
   that holds the old view id, keeping each slot's reference count, re-keys the id-to-slot
