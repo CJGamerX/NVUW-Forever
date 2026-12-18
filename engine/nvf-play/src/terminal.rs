@@ -637,13 +637,12 @@ fn setup_image(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     commands.insert_resource(TerminalImage { image, camera, scale: 1.0 });
 }
 
-/// Scale [`TerminalImage`] dynamically to match the projected physical glass pixels on the
-/// active window/monitor (`1.0` = `1280x960` when closed, headless, or `<= 1.0x`), without
-/// reallocating on steady frames [design].
+/// Match the open terminal's raster to the projected physical glass pixels.
+/// Retain the last scale through fade-out and while closed so reopening at the
+/// same resolution reuses the backing texture.
 #[allow(clippy::too_many_arguments)]
 fn image_scale(
     screen: Res<TerminalScreen>,
-    fading: Query<Entity, With<FadeOut>>,
     monitor: Option<Res<MonitorView>>,
     projected: Option<Res<ProjectedGlassScale>>,
     touch: Res<touch::Settings>,
@@ -653,10 +652,10 @@ fn image_scale(
     mut cameras: Query<(&mut RenderTarget, &mut Camera)>,
 ) {
     let Some(mut image) = image else { return };
-    let want = if screen.0.is_none() {
-        // Keep current scale while closing fade is visible so FlatScreen's crop remains valid.
-        if fading.is_empty() { 1.0 } else { image.scale }
-    } else if monitor.is_some() && !touch.enabled {
+    if screen.0.is_none() {
+        return;
+    }
+    let want = if monitor.is_some() && !touch.enabled {
         projected.as_deref().and_then(|p| p.0).map_or_else(
             || window_target_scale(windows.single().ok()),
             target_scale_for_pixels,
@@ -1990,13 +1989,24 @@ mod tests {
             assert_eq!(img.texture_descriptor.size, Extent3d { width: 3840, height: 2880, depth_or_array_layers: 1 });
         }
 
-        // Closing terminal resets backing texture back to 1280x960 (1.0x) to reclaim VRAM.
-        app.world_mut().resource_mut::<TerminalScreen>().0 = None;
-        app.update();
-        let ti = app.world().resource::<TerminalImage>();
-        assert_eq!(ti.image, initial_image_handle);
-        assert_eq!(ti.scale, 1.0);
-        let img = app.world().resource::<Assets<Image>>().get(&ti.image).unwrap();
-        assert_eq!(img.texture_descriptor.size, Extent3d { width: 1280, height: 960, depth_or_array_layers: 1 });
+        // Closing, finishing the fade and reopening at the same size reuse the raster.
+        let mut screen = app.world_mut().resource_mut::<TerminalScreen>().0.take();
+        assert!(screen.is_some());
+        let fade = app.world_mut().spawn(FadeOut { left: 1.0, total: 1.0 }).id();
+        let tick = app.world().resource_ref::<TerminalImage>().last_changed();
+        for frame in 0..3 {
+            if frame == 1 {
+                app.world_mut().despawn(fade);
+            } else if frame == 2 {
+                app.world_mut().resource_mut::<TerminalScreen>().0 = screen.take();
+            }
+            app.update();
+            let ti = app.world().resource_ref::<TerminalImage>();
+            assert_eq!(ti.last_changed(), tick);
+            assert_eq!(ti.image, initial_image_handle);
+            assert_eq!(ti.scale, MAX_SCALE);
+            let img = app.world().resource::<Assets<Image>>().get(&ti.image).unwrap();
+            assert_eq!(img.texture_descriptor.size, Extent3d { width: 3840, height: 2880, depth_or_array_layers: 1 });
+        }
     }
 }
