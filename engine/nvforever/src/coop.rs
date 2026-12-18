@@ -3492,6 +3492,9 @@ fn share_npcs(
 ) {
     let coop = &mut *coop;
     let Some(link) = coop.link.as_ref().filter(|l| l.is_host()) else {
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+            rt.game.party.undrawn.clear();
+        }
         attacks.clear();
         return;
     };
@@ -3501,6 +3504,9 @@ fn share_npcs(
     }
     if coop.peers.is_empty() {
         coop.repl.host_npcs.clear();
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+            rt.game.party.undrawn.clear();
+        }
         return;
     }
     // The other players' actors are drawn as puppets here (the puppet only says so once
@@ -3512,6 +3518,12 @@ fn share_npcs(
         (Some(res), Some(world)) => res.simulated_undrawn(world, &streamer),
         _ => Vec::new(),
     };
+    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        rt.game.party.undrawn = undrawn.iter().map(|&(r, _, space, feet, ..)| {
+            let (fnv_nav::Space::Interior(c) | fnv_nav::Space::World(c)) = space;
+            (FormId(r), (FormId(c), feet))
+        }).collect();
+    }
     // Hostile to the players in this game: fighting one or ready to attack one, as this
     // game's compass judges it for its own player. A guest's game runs none of the
     // host's scripts (StartCombat, SetEnemy, a faction's turn) and has no fights of its

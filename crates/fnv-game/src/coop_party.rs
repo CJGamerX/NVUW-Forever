@@ -295,6 +295,9 @@ pub struct PartyState {
     /// set by the engine (`nvf_play::coop_party`) from `PhysState::location` whenever `drawn` is
     /// filled. The reach checks take it before the player's or actor's space in the world's state.
     pub drawn_space: Option<FormId>,
+    /// The host's actors simulated undrawn around the guests (space: interior cell or worldspace; feet).
+    /// The engine fills this each time it shares them, for the reach checks.
+    pub undrawn: BTreeMap<FormId, (FormId, [f32; 3])>,
     /// The host: while a guest acts, its values that stand for the player's (`functions::actor`).
     pub stats: Option<BTreeMap<u16, f64>>,
     /// The host: each guest's conversation.
@@ -686,17 +689,22 @@ impl Game<'_> {
         // the world's state can keep an actor the AI walks out of one cell in the cell it left
         // (Sunny walking the player out of the Prospector Saloon still stood in the saloon by it,
         // so a guest beside her at the campfire was out of reach [observed: player's log,
-        // 0.10.0]).
-        let to = match self.party.drawn.get(&place) {
-            Some(&feet) => self.party.drawn_space.or_else(|| self.space_pos(FormId::PLAYER_REF).map(|(space, _)| space)).or_else(|| self.space_pos(place).map(|(space, _)| space)).map(|space| (space, feet)),
-            None => self.space_pos(place),
+        // 0.10.0]). An actor the host does not draw is where the host simulates it round the
+        // guests (`party.undrawn`): the world's state only moves a guest's follower when its
+        // leader changes space, so out in the world it keeps a place it left long ago
+        // [observed: player's log, 0.10.0].
+        let (to, source) = if let Some(&feet) = self.party.drawn.get(&place) {
+            (self.party.drawn_space.or_else(|| self.space_pos(FormId::PLAYER_REF).map(|(space, _)| space)).or_else(|| self.space_pos(place).map(|(space, _)| space)).map(|space| (space, feet)), "drawn")
+        } else if let Some(&spot) = self.party.undrawn.get(&place) {
+            (Some(spot), "simulated")
+        } else {
+            (self.space_pos(place), "in the world's state")
         };
         if within(Some(from), to, reach) {
             return Ok(());
         }
         let told = if self.party.spots.contains_key(&guest) { "its pose" } else { "its actor" };
-        let drawn = if self.party.drawn.contains_key(&place) { "drawn" } else { "in the world's state" };
-        tracing::info!("party mode: guest {guest} is at {from:?} ({told}), {place} is at {to:?} ({drawn}): out of reach ({reach})");
+        tracing::info!("party mode: guest {guest} is at {from:?} ({told}), {place} is at {to:?} ({source}): out of reach ({reach})");
         Err(Refusal::OutOfReach)
     }
 

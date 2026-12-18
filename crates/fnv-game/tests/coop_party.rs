@@ -818,6 +818,26 @@ fn a_drawn_npc_is_in_the_host_players_space_whatever_cell_the_world_state_keeps(
 }
 
 #[test]
+fn an_undrawn_follower_is_measured_where_it_is_simulated() {
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let (old, at) = host.space_pos(clerk()).unwrap();
+    let space = FormId(0x1234_5678);
+    host.party.spots.insert(1, (space, at));
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach));
+    host.party.talks.clear();
+    host.party.undrawn.insert(clerk(), (space, [at[0] + 100.0, at[1], at[2]]));
+    let r = open(&mut host, guest, &[]);
+    assert!(matches!(r.then, Then::Choices { .. }), "simulated beside the guest: {:?}", r.then);
+    host.party.talks.clear();
+    host.party.undrawn.insert(clerk(), (space, [at[0] + 500.0, at[1], at[2]]));
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach));
+    host.party.talks.clear();
+    host.party.undrawn.insert(clerk(), (old, at));
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach));
+}
+
+#[test]
 fn a_guest_with_no_place_known_is_told_so_and_not_that_it_is_out_of_reach() {
     let f = fixture();
     let (mut host, _) = host_with_guest(&f, 50.0);
