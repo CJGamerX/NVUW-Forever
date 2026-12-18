@@ -619,12 +619,16 @@ fn read_words(data: Option<Res<GameData>>, mut words: ResMut<Words>) {
     }
 }
 
-fn setup_image(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
-    let size = Extent3d { width: TARGET.x, height: TARGET.y, ..default() };
+fn make_target_image(size: UVec2) -> Image {
+    let extent = Extent3d { width: size.x, height: size.y, ..default() };
     let [r, g, b, _] = screen::screen_color().to_srgba().to_u8_array();
-    let mut image = Image::new_fill(size, TextureDimension::D2, &[b, g, r, 255], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+    let mut image = Image::new_fill(extent, TextureDimension::D2, &[b, g, r, 255], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
-    let image = images.add(image);
+    image
+}
+
+fn setup_image(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+    let image = images.add(make_target_image(TARGET));
     let camera = commands
         .spawn((
             Name::new("Terminal screen camera"),
@@ -667,8 +671,12 @@ fn image_scale(
         return;
     }
     let size = target_size_for_scale(want);
-    let Some(mut img) = images.get_mut(&image.image) else { return };
-    img.resize(Extent3d { width: size.x, height: size.y, ..default() });
+    // Allocate a new Image handle instead of resizing in-place: NifMaterial bindless
+    // slabs and non-bindless bind groups retain the previous TextureView across an
+    // in-place Image::resize under the same AssetId. Swapping to a new AssetId ensures
+    // `terminal_view::show` updates the glass material and Bevy retries material
+    // preparation until the new GpuImage is uploaded on every backend.
+    image.image = images.add(make_target_image(size));
     image.scale = want;
     if let Ok((mut target, mut cam)) = cameras.get_mut(image.camera) {
         *target = RenderTarget::Image(image.target());
@@ -1894,7 +1902,8 @@ mod tests {
     #[test]
     fn open_terminal_scales_target_for_window_and_resizes_without_steady_frame_thrash() {
         let mut app = App::new();
-        app.init_resource::<Assets<Image>>()
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
             .init_resource::<TerminalScreen>()
             .init_resource::<TerminalPointer>()
             .init_resource::<ProjectedGlassScale>()
@@ -1909,7 +1918,7 @@ mod tests {
             page: Page::LockedOut(["Locked".into(), "Out".into()]),
         });
         app.update();
-        let initial_image_handle = app.world().resource::<TerminalImage>().image.clone();
+        let initial_image_id = app.world().resource::<TerminalImage>().image.id();
         {
             let ti = app.world().resource::<TerminalImage>();
             assert_eq!(ti.scale, 1.0);
@@ -1918,7 +1927,8 @@ mod tests {
             assert_eq!(img.texture_descriptor.size, Extent3d { width: 1280, height: 960, depth_or_array_layers: 1 });
         }
 
-        // Spawn a 4K window (DPI 1.5 fractional): target scales to 2880x2160 (2.25x) and FlatScreen crop updates.
+        // Spawn a 4K window (DPI 1.5 fractional): target swaps to a fresh 2880x2160 (2.25x)
+        // image handle and FlatScreen updates both its handle and crop.
         let win = app
             .world_mut()
             .spawn((
@@ -1930,66 +1940,77 @@ mod tests {
             ))
             .id();
         app.update();
-        let cam_entity = {
+        let (cam_entity, id_4k) = {
             let ti = app.world().resource::<TerminalImage>();
-            assert_eq!(ti.image, initial_image_handle, "backing image handle preserved on resize");
+            let id_4k = ti.image.id();
+            assert_ne!(id_4k, initial_image_id, "scale change must allocate a fresh backing image handle");
             assert_eq!(ti.scale, 2.25);
-            let img = app.world().resource::<Assets<Image>>().get(&ti.image).unwrap();
+            let img = app.world().resource::<Assets<Image>>().get(id_4k).unwrap();
             assert_eq!(img.texture_descriptor.size, Extent3d { width: 2880, height: 2160, depth_or_array_layers: 1 });
             let RenderTarget::Image(rt) = app.world().get::<RenderTarget>(ti.camera).unwrap() else {
                 panic!("expected Image render target");
             };
+            assert_eq!(rt.handle.id(), id_4k);
             assert_eq!(rt.scale_factor, 2.25);
             let cam_entity = ti.camera;
             let mut flat_q = app.world_mut().query_filtered::<&ImageNode, With<screen::FlatScreen>>();
             let img_node = flat_q.single(app.world()).unwrap();
+            assert_eq!(img_node.image.id(), id_4k);
             assert_eq!(img_node.rect, Some(Rect::new(0.0, 0.0, screen::CANVAS.x * 2.25, screen::CANVAS.y * 2.25)));
-            cam_entity
+            (cam_entity, id_4k)
         };
 
-        // Steady frames must NOT reallocate or mark TerminalImage / RenderTarget changed.
+        // Steady frames must NOT reallocate or mark TerminalImage / RenderTarget changed,
+        // and the superseded 1.0x image is freed once dropped.
         app.update();
         let mut ref_q = app.world_mut().query::<Ref<RenderTarget>>();
         assert!(!ref_q.get(app.world(), cam_entity).unwrap().is_changed(), "no steady-frame RenderTarget thrash");
         assert!(!app.world().resource_ref::<TerminalImage>().is_changed(), "no steady-frame TerminalImage thrash");
-        assert_eq!(app.world().resource::<Assets<Image>>().len(), 1, "single backing image reused");
+        assert_eq!(app.world().resource::<TerminalImage>().image.id(), id_4k);
+        assert_eq!(app.world().resource::<Assets<Image>>().len(), 1, "superseded backing image freed");
 
-        // Window resize while terminal is open (4K -> 1440p with 1.25 fractional DPI) updates once to 1920x1440 (1.5x).
+        // Window resize while terminal is open (4K -> 1440p with 1.25 fractional DPI) swaps once to 1920x1440 (1.5x).
         {
             let res = &mut app.world_mut().get_mut::<Window>(win).unwrap().resolution;
             res.set_scale_factor_override(Some(1.25));
             res.set_physical_resolution(2560, 1440);
         }
         app.update();
-        {
+        let id_1440 = {
             let ti = app.world().resource::<TerminalImage>();
-            assert_eq!(ti.image, initial_image_handle);
+            let id_1440 = ti.image.id();
+            assert_ne!(id_1440, id_4k);
             assert_eq!(ti.scale, 1.5);
-            let img = app.world().resource::<Assets<Image>>().get(&ti.image).unwrap();
+            let img = app.world().resource::<Assets<Image>>().get(id_1440).unwrap();
             assert_eq!(img.texture_descriptor.size, Extent3d { width: 1920, height: 1440, depth_or_array_layers: 1 });
             let mut flat_q = app.world_mut().query_filtered::<&ImageNode, With<screen::FlatScreen>>();
             let img_node = flat_q.single(app.world()).unwrap();
+            assert_eq!(img_node.image.id(), id_1440);
             assert_eq!(img_node.rect, Some(Rect::new(0.0, 0.0, screen::CANVAS.x * 1.5, screen::CANVAS.y * 1.5)));
-        }
+            id_1440
+        };
         app.update();
         assert!(!ref_q.get(app.world(), cam_entity).unwrap().is_changed(), "post-resize steady frame does not thrash");
+        assert_eq!(app.world().resource::<Assets<Image>>().len(), 1, "superseded 4K backing image freed");
 
-        // 5K+ caps cleanly at MAX_SCALE (3.0x = 3840x2880) with the same image handle.
+        // 5K+ caps cleanly at MAX_SCALE (3.0x = 3840x2880) with a fresh image handle.
         app.world_mut()
             .get_mut::<Window>(win)
             .unwrap()
             .resolution
             .set_physical_resolution(5120, 2880);
         app.update();
-        {
+        let id_5k = {
             let ti = app.world().resource::<TerminalImage>();
-            assert_eq!(ti.image, initial_image_handle);
+            let id_5k = ti.image.id();
+            assert_ne!(id_5k, id_1440);
             assert_eq!(ti.scale, MAX_SCALE);
-            let img = app.world().resource::<Assets<Image>>().get(&ti.image).unwrap();
+            let img = app.world().resource::<Assets<Image>>().get(id_5k).unwrap();
             assert_eq!(img.texture_descriptor.size, Extent3d { width: 3840, height: 2880, depth_or_array_layers: 1 });
-        }
+            id_5k
+        };
 
-        // Closing, finishing the fade and reopening at the same size reuse the raster.
+        // Closing, finishing the fade and reopening at the same size reuse the raster handle.
         let mut screen = app.world_mut().resource_mut::<TerminalScreen>().0.take();
         assert!(screen.is_some());
         let fade = app.world_mut().spawn(FadeOut { left: 1.0, total: 1.0 }).id();
@@ -2003,10 +2024,11 @@ mod tests {
             app.update();
             let ti = app.world().resource_ref::<TerminalImage>();
             assert_eq!(ti.last_changed(), tick);
-            assert_eq!(ti.image, initial_image_handle);
+            assert_eq!(ti.image.id(), id_5k);
             assert_eq!(ti.scale, MAX_SCALE);
-            let img = app.world().resource::<Assets<Image>>().get(&ti.image).unwrap();
+            let img = app.world().resource::<Assets<Image>>().get(id_5k).unwrap();
             assert_eq!(img.texture_descriptor.size, Extent3d { width: 3840, height: 2880, depth_or_array_layers: 1 });
         }
+        assert_eq!(app.world().resource::<Assets<Image>>().len(), 1, "single backing image retained across reopen");
     }
 }

@@ -98,6 +98,7 @@ impl Plugin for TerminalViewPlugin {
 struct Drawn {
     entities: Vec<Entity>,
     picture_id: Option<AssetId<Image>>,
+    glass_material: Option<Handle<NifMaterial>>,
     warned: bool,
     failed: bool,
 }
@@ -277,6 +278,12 @@ fn show(
     let size = window_monitor_extent(window.single().ok());
     let picture_id = picture.image.id();
     if !drawn.entities.is_empty() {
+        if drawn.picture_id != Some(picture_id) {
+            if let Some(mut mat) = drawn.glass_material.as_ref().and_then(|h| models.materials.get_mut(h)) {
+                mat.base.base_color_texture = Some(picture.image.clone());
+                drawn.picture_id = Some(picture_id);
+            }
+        }
         if drawn.picture_id == Some(picture_id) {
             if let (Some(view), Some(monitor)) = (view.as_deref(), monitor.as_deref_mut()) {
                 if monitor.size == size || resize_monitor_target(monitor, view, size, &mut models.images, &mut cameras, projected.as_deref_mut()) {
@@ -288,6 +295,7 @@ fn show(
             commands.entity(e).despawn();
         }
         drawn.picture_id = None;
+        drawn.glass_material = None;
     }
     let Some(model) = models.model_with_cpu(MONITOR_MODEL) else {
         if !drawn.warned {
@@ -312,6 +320,7 @@ fn show(
     commands.insert_resource(MonitorView { image: view.image });
     drawn.entities = view.entities;
     drawn.picture_id = Some(picture_id);
+    drawn.glass_material = Some(view.glass_material);
 }
 
 /// Fit every actual model-bound corner, including the housing, into a requested
@@ -334,6 +343,7 @@ struct RenderedMonitor {
     entities: Vec<Entity>,
     camera: Entity,
     image: Handle<Image>,
+    glass_material: Handle<NifMaterial>,
     glass: Posed,
     button: Option<Posed>,
     blockers: Vec<std::sync::Arc<Posed>>,
@@ -435,6 +445,7 @@ fn spawn_monitor(
     let image = models.images.add(image);
     let layer = RenderLayers::layer(layer_index);
     let mut entities = Vec::new();
+    let mut glass_material = None;
     for s in &model.shapes {
         let name = s.name.as_deref().unwrap_or("");
         if !with_glare && name.eq_ignore_ascii_case("glare:0") {
@@ -457,7 +468,9 @@ fn spawn_monitor(
             m.base.uv_transform = bevy::math::Affine2::from_scale(TEXTURE_UNITS / target.as_vec2());
             // An unlit copy carries nothing of an authored set (#2981), as the Pip-Boy's.
             nvf_assets::authored::clear_for_unlit_copy(&mut m);
-            material = models.materials.add(m);
+            let glass_mat = models.materials.add(m);
+            glass_material = Some(glass_mat.clone());
+            material = glass_mat;
         } else if name.eq_ignore_ascii_case("glare:0") {
             // [design] The model's texture on Bevy's own additive material: its colour,
             // texel × GLARE_LINEAR_SCALE, is added in linear light (GLARE_LINEAR_SCALE).
@@ -495,8 +508,9 @@ fn spawn_monitor(
     let fill = commands
         .spawn((DirectionalLight { illuminance: 600.0, ..default() }, Transform::from_translation(to(Vec3::new(30.0, -20.0, -5.0))).looking_at(to(Vec3::ZERO), Vec3::Y), layer.clone()))
         .id();
+    let glass_material = glass_material?;
     entities.extend([camera, key, fill]);
-    Some(RenderedMonitor { entities, camera, image, glass, button, blockers, shapes })
+    Some(RenderedMonitor { entities, camera, image, glass_material, glass, button, blockers, shapes })
 }
 
 /// Where a spot of the glass's texture lies on the canvas.
@@ -788,6 +802,7 @@ mod tests {
                 ..default()
             },
         ))
+        .init_asset::<NifMaterial>()
         .init_resource::<Assets<StandardMaterial>>()
         .init_resource::<bevy::render::texture::ManualTextureViews>()
         .init_resource::<nvf_play::bindings::Bindings>()
@@ -893,9 +908,13 @@ mod tests {
         app.update();
 
         let expected_uv = bevy::math::Affine2::from_scale(TEXTURE_UNITS / TARGET.as_vec2());
-        let initial_ti_handle = app.world().resource::<TerminalImage>().image.clone();
         let initial_mv_handle = app.world().resource::<MonitorView>().image.clone();
+        let initial_mon_camera = app.world().resource::<Monitor>().camera;
         let initial_image_count = app.world().resource::<Assets<Image>>().len();
+        let glass_mat_id = {
+            let mut mat_q = app.world_mut().query::<(&Name, &MeshMaterial3d<NifMaterial>)>();
+            mat_q.iter(app.world()).find(|(n, _)| n.as_str() == "Terminal monitor screen:0").unwrap().1.0.id()
+        };
         let win_entity = {
             let mut wq = app.world_mut().query_filtered::<Entity, With<PrimaryWindow>>();
             wq.single(app.world()).unwrap()
@@ -922,18 +941,19 @@ mod tests {
             Vec2::new((ndc.x * 0.5 + 0.5) * w as f32, (0.5 - ndc.y * 0.5) * h as f32)
         };
 
-        let assert_state = |app: &mut App, w: u32, h: u32, expected_scale: f32| {
+        let assert_state = |app: &mut App, w: u32, h: u32, expected_scale: f32| -> AssetId<Image> {
             let ti = app.world().resource::<TerminalImage>();
-            assert_eq!(ti.image, initial_ti_handle, "TerminalImage handle must stay stable");
             assert_eq!(ti.scale, expected_scale);
             let expected_px = UVec2::new((1280.0 * expected_scale) as u32, (960.0 * expected_scale) as u32);
             assert_eq!(ti.pixel_size(), expected_px);
-            let ti_img = app.world().resource::<Assets<Image>>().get(&ti.image).unwrap();
+            let ti_id = ti.image.id();
+            let ti_img = app.world().resource::<Assets<Image>>().get(ti_id).unwrap();
             assert_eq!(ti_img.width(), expected_px.x);
             assert_eq!(ti_img.height(), expected_px.y);
             let RenderTarget::Image(rt) = app.world().get::<RenderTarget>(ti.camera).unwrap() else {
                 panic!("expected Image render target");
             };
+            assert_eq!(rt.handle.id(), ti_id);
             assert_eq!(rt.scale_factor, expected_scale);
             let ti_cam = app.world().get::<Camera>(ti.camera).unwrap();
             let ti_info = ti_cam.computed.target_info.as_ref().expect("TerminalImage camera target_info");
@@ -945,22 +965,24 @@ mod tests {
             let mv_img = app.world().resource::<Assets<Image>>().get(&mv.image).unwrap();
             assert_eq!(mv_img.width(), w);
             assert_eq!(mv_img.height(), h);
-            let mon_cam = app.world().get::<Camera>(app.world().resource::<Monitor>().camera).unwrap();
+            let mon = app.world().resource::<Monitor>();
+            assert_eq!(mon.camera, initial_mon_camera, "monitor stays mounted without respawning");
+            let mon_cam = app.world().get::<Camera>(mon.camera).unwrap();
             assert_eq!(mon_cam.physical_viewport_size(), Some(UVec2::new(w, h)));
-            assert_eq!(app.world().resource::<Assets<Image>>().len(), initial_image_count, "no leaked images");
 
-            let mat_id = {
-                let mut mat_q = app.world_mut().query::<(&Name, &MeshMaterial3d<NifMaterial>)>();
-                mat_q.iter(app.world()).find(|(n, _)| n.as_str() == "Terminal monitor screen:0").unwrap().1.0.id()
-            };
-            let mat = app.world().resource::<Assets<NifMaterial>>().get(mat_id).unwrap();
+            let mat = app.world().resource::<Assets<NifMaterial>>().get(glass_mat_id).unwrap();
+            assert_eq!(mat.base.base_color_texture.as_ref().map(Handle::id), Some(ti_id), "glass NifMaterial must rebind to the active TerminalImage handle");
             assert_eq!(mat.base.uv_transform, expected_uv, "logical 1350x960 UV transform must stay invariant");
+            ti_id
         };
 
-        assert_state(&mut app, 1280, 720, 1.0);
+        let handle_720 = assert_state(&mut app, 1280, 720, 1.0);
         let glass_center_world = app.world().resource::<Monitor>().glass.at_uv(Vec2::new(480.0, 360.0) / TEXTURE_UNITS).unwrap();
 
         // 1. Single-update resize: 720p -> 1440p with 1.25 fractional DPI + pointer hit on first frame.
+        //    Verify TerminalImage swaps to a fresh AssetId and screen:0's NifMaterial emits Modified
+        //    so bindless slabs / non-bindless bind groups rebind to the new GPU TextureView.
+        app.world_mut().resource_mut::<Messages<AssetEvent<NifMaterial>>>().clear();
         {
             let res = &mut app.world_mut().get_mut::<Window>(win_entity).unwrap().resolution;
             res.set_scale_factor_override(Some(1.25));
@@ -969,14 +991,20 @@ mod tests {
         let p_1440 = project_at(glass_center_world, 2560, 1440);
         app.world_mut().get_mut::<Window>(win_entity).unwrap().set_physical_cursor_position(Some(p_1440.as_dvec2()));
         app.update();
-        assert_state(&mut app, 2560, 1440, 1.5);
+        let handle_1440 = assert_state(&mut app, 2560, 1440, 1.5);
+        assert_ne!(handle_1440, handle_720, "scale change must swap to a fresh TerminalImage AssetId");
+        let mat_events: Vec<_> = app.world_mut().resource_mut::<Messages<AssetEvent<NifMaterial>>>().drain().collect();
+        assert!(mat_events.contains(&AssetEvent::Modified { id: glass_mat_id }), "glass NifMaterial must emit Modified on raster swap, got {mat_events:?}");
         let hit_1440 = app.world().resource::<TerminalPointer>().canvas.expect("pointer hits on first resize frame");
         assert!(hit_1440.distance(Vec2::new(480.0, 360.0)) < 3.0, "got {hit_1440:?}");
 
-        // 2. Steady frame: zero reallocation and zero change flags on TerminalImage / RenderTarget / ProjectedGlassScale.
+        // 2. Steady frame: zero reallocation, zero leaked images, and zero change flags on
+        //    TerminalImage / RenderTarget / ProjectedGlassScale / NifMaterial.
         let ti_cam_entity = app.world().resource::<TerminalImage>().camera;
         app.update();
-        assert_state(&mut app, 2560, 1440, 1.5);
+        assert_eq!(assert_state(&mut app, 2560, 1440, 1.5), handle_1440);
+        assert_eq!(app.world().resource::<Assets<Image>>().len(), initial_image_count, "superseded 720p image freed");
+        assert!(app.world_mut().resource_mut::<Messages<AssetEvent<NifMaterial>>>().drain().next().is_none(), "no steady-frame NifMaterial thrash");
         assert!(!app.world().resource_ref::<ProjectedGlassScale>().is_changed(), "no steady-frame ProjectedGlassScale thrash");
         assert!(!app.world().resource_ref::<TerminalImage>().is_changed(), "no steady-frame TerminalImage thrash");
         let mut rt_q = app.world_mut().query::<Ref<RenderTarget>>();
@@ -987,7 +1015,8 @@ mod tests {
         app.world_mut().get_mut::<Window>(win_entity).unwrap().resolution.set_physical_resolution(1600, 1200);
         app.world_mut().get_mut::<Window>(win_entity).unwrap().set_physical_cursor_position(Some(project_at(entry_0_world, 1600, 1200).as_dvec2()));
         app.update();
-        assert_state(&mut app, 1600, 1200, 1.25);
+        let handle_1200 = assert_state(&mut app, 1600, 1200, 1.25);
+        assert_ne!(handle_1200, handle_1440);
         let hit_entry_0 = app.world().resource::<TerminalPointer>().canvas.expect("entry 0 hit on single 4:3 resize update");
         assert_eq!(nvf_play::terminal::screen::canvas_index(hit_entry_0), Some(0));
 
@@ -1008,12 +1037,14 @@ mod tests {
             let got = app.world().resource::<TerminalPointer>().canvas.expect("boundary point on glass");
             assert_eq!(nvf_play::terminal::screen::canvas_index(got), expected_idx, "canvas_index mismatch at {canvas_pt:?} (got {got:?})");
         }
+        assert_eq!(app.world().resource::<Assets<Image>>().len(), initial_image_count, "no leaked images after aspect-ratio resize");
 
-        // 4. Single-update 8K resize hits exact 3.0x VRAM cap (3840x2880) with stable handles.
+        // 4. Single-update 8K resize hits exact 3.0x VRAM cap (3840x2880) and rebinds glass material.
         app.world_mut().get_mut::<Window>(win_entity).unwrap().resolution.set_physical_resolution(7680, 4320);
         app.world_mut().get_mut::<Window>(win_entity).unwrap().set_physical_cursor_position(Some(project_at(glass_center_world, 7680, 4320).as_dvec2()));
         app.update();
-        assert_state(&mut app, 7680, 4320, nvf_play::terminal::MAX_SCALE);
+        let handle_8k = assert_state(&mut app, 7680, 4320, nvf_play::terminal::MAX_SCALE);
+        assert_ne!(handle_8k, handle_1200);
         let hit_5k = app.world().resource::<TerminalPointer>().canvas.expect("pointer hits at 3.0x cap");
         assert!(hit_5k.distance(Vec2::new(480.0, 360.0)) < 3.0, "got {hit_5k:?}");
 
@@ -1032,8 +1063,172 @@ mod tests {
             window: win_entity,
         });
         app.update();
-        assert_state(&mut app, 2560, 1080, 1.125);
+        let handle_21_9 = assert_state(&mut app, 2560, 1080, 1.125);
+        assert_ne!(handle_21_9, handle_8k);
         let inputs: Vec<_> = app.world_mut().resource_mut::<Messages<TerminalInput>>().drain().collect();
         assert!(inputs.contains(&TerminalInput::Exit), "power button click must hit on first aspect-ratio resize update, got {inputs:?}");
+        // One cleanup update drops the superseded 8K image with zero leaks.
+        app.update();
+        assert_eq!(app.world().resource::<Assets<Image>>().len(), initial_image_count, "no leaked images after all resizes");
+    }
+
+    #[test]
+    fn direct_high_res_open_rebinds_glass_material_when_projected_scale_supersedes_window_fallback() {
+        use bevy::asset::{AssetEventSystems, AssetPlugin};
+        use bevy::camera::{CameraPlugin, CameraUpdateSystems};
+        use bevy::mesh::MeshPlugin;
+        use bevy::window::{ExitCondition, WindowPlugin};
+
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::image::ImagePlugin::default(),
+            MeshPlugin,
+            CameraPlugin,
+            bevy::transform::TransformPlugin,
+            bevy::input::InputPlugin,
+            WindowPlugin {
+                primary_window: Some(Window {
+                    // Direct 4K launch before the terminal ever opens.
+                    resolution: bevy::window::WindowResolution::new(3840, 2160),
+                    ..default()
+                }),
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            },
+        ))
+        .init_asset::<NifMaterial>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<bevy::render::texture::ManualTextureViews>()
+        .init_resource::<nvf_play::bindings::Bindings>()
+        .configure_sets(Update, (nvf_play::PlaySet::Ui, nvf_play::PlaySet::Sync).chain())
+        .add_systems(PostStartup, bevy::render::camera::camera_system.in_set(CameraUpdateSystems))
+        .add_systems(
+            PostUpdate,
+            bevy::render::camera::camera_system
+                .in_set(CameraUpdateSystems)
+                .before(AssetEventSystems)
+                .before(bevy::camera::visibility::update_frusta),
+        )
+        .add_plugins(TerminalViewPlugin);
+        nvf_play::terminal::register_raster_target(&mut app);
+
+        // Glass covering ~0.82 of view height so projected_glass_scale at 3840x2160 (2.5x)
+        // strictly exceeds window_target_scale (2.25x), mirroring the real TerminalInterface01.nif
+        // Frame 0 (window fallback) -> Frame 1 (projected glass) promotion.
+        let view_h = 2.0 * DISTANCE * (FOV * 0.5).tan();
+        let hz = 0.82 * view_h * 0.5;
+        let hx = hz * (0.767 * TEXTURE_UNITS.x) / (0.755 * TEXTURE_UNITS.y);
+        let z_mid = -DROP;
+        let nif_bytes = {
+            let push_shape = |name_idx: u32, data_idx: u32| -> Vec<u8> {
+                let mut s = Vec::new();
+                s.extend([name_idx, 0, u32::MAX, 14].into_iter().flat_map(u32::to_le_bytes));
+                s.extend([0.0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 1.].into_iter().flat_map(f32::to_le_bytes));
+                s.extend([0u32, u32::MAX, data_idx, u32::MAX, 0, u32::MAX].into_iter().flat_map(u32::to_le_bytes));
+                s.push(0);
+                s
+            };
+            let push_quad = |bounds: [f32; 4], y: f32, uv: [f32; 2]| -> Vec<u8> {
+                let [left, bottom, right, top] = bounds;
+                let mut d = Vec::new();
+                d.extend(0u32.to_le_bytes());
+                d.extend(4u16.to_le_bytes());
+                d.extend([0, 0, 1]);
+                d.extend([left, y, top, right, y, top, left, y, bottom, right, y, bottom].into_iter().flat_map(f32::to_le_bytes));
+                d.extend(1u16.to_le_bytes());
+                d.push(0);
+                d.extend([0.0f32, 0., 0., 8.].into_iter().flat_map(f32::to_le_bytes));
+                d.push(0);
+                d.extend([0.0f32, 0., uv[0], 0., 0., uv[1], uv[0], uv[1]].into_iter().flat_map(f32::to_le_bytes));
+                d.extend(0u16.to_le_bytes());
+                d.extend(u32::MAX.to_le_bytes());
+                for v in [2u16, 1, 4] { d.extend(v.to_le_bytes()); }
+                d.push(1);
+                for v in [0u16, 1, 2, 3] { d.extend(v.to_le_bytes()); }
+                d
+            };
+            let mut root_full = Vec::new();
+            root_full.extend([0u32, 0, u32::MAX, 14].into_iter().flat_map(u32::to_le_bytes));
+            root_full.extend([0.0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 1.].into_iter().flat_map(f32::to_le_bytes));
+            root_full.extend([0u32, u32::MAX, 1, 1, 0].into_iter().flat_map(u32::to_le_bytes));
+            let blocks: [(&str, Vec<u8>); 3] = [
+                ("NiNode", root_full),
+                ("NiTriStrips", push_shape(1, 2)),
+                ("NiTriStripsData", push_quad([-hx, z_mid - hz, hx, z_mid + hz], 0.0, [0.767, 0.755])),
+            ];
+            let block_types = ["NiNode", "NiTriStrips", "NiTriStripsData"];
+            let block_type_idx = [0u16, 1, 2];
+            let mut out = b"Gamebryo File Format, Version 20.2.0.7\n".to_vec();
+            out.extend(0x1402_0007u32.to_le_bytes());
+            out.push(1);
+            out.extend([11u32, blocks.len() as u32, 34].into_iter().flat_map(u32::to_le_bytes));
+            out.extend([1, 0, 1, 0, 1, 0]);
+            out.extend((block_types.len() as u16).to_le_bytes());
+            for kind in block_types {
+                out.extend((kind.len() as u32).to_le_bytes());
+                out.extend(kind.as_bytes());
+            }
+            for idx in block_type_idx { out.extend(idx.to_le_bytes()); }
+            for (_, b) in &blocks { out.extend((b.len() as u32).to_le_bytes()); }
+            let names = ["Root", "screen:0"];
+            out.extend([names.len() as u32, names.iter().map(|s| s.len() as u32).max().unwrap()].into_iter().flat_map(u32::to_le_bytes));
+            for n in names {
+                out.extend((n.len() as u32).to_le_bytes());
+                out.extend(n.as_bytes());
+            }
+            out.extend(0u32.to_le_bytes());
+            for (_, b) in blocks { out.extend(b); }
+            out.extend([1u32, 0].into_iter().flat_map(u32::to_le_bytes));
+            out
+        };
+        let nif_dir = _files.path().join("meshes/terminals");
+        std::fs::create_dir_all(&nif_dir).unwrap();
+        std::fs::write(nif_dir.join("terminalinterface01.nif"), nif_bytes).unwrap();
+        let schema = app.world().resource::<nvf_assets::GameData>().schema.clone();
+        app.insert_resource(nvf_assets::GameData::new(
+            std::sync::Arc::new(fnv_vfs::Vfs::open(_files.path(), &[]).unwrap()),
+            schema,
+        ));
+
+        // Open directly at 4K: Frame 0 uses window fallback (2.25x) and mounts the monitor,
+        // publishing projected_glass_scale (2.5x).
+        app.world_mut().resource_mut::<TerminalScreen>().0 = Some(nvf_play::terminal::Session {
+            reference: fnv_sim::FormId(1),
+            base: fnv_sim::FormId(2),
+            page: nvf_play::terminal::Page::LockedOut(["Direct".into(), "4K".into()]),
+        });
+        app.update();
+        let id_frame0 = app.world().resource::<TerminalImage>().image.id();
+        assert_eq!(app.world().resource::<TerminalImage>().scale, 2.25);
+        assert_eq!(app.world().resource::<ProjectedGlassScale>().0, Some(2.5));
+        let mon_cam_frame0 = app.world().resource::<Monitor>().camera;
+        let glass_mat_id = {
+            let mut mat_q = app.world_mut().query::<(&Name, &MeshMaterial3d<NifMaterial>)>();
+            mat_q.iter(app.world()).find(|(n, _)| n.as_str() == "Terminal monitor screen:0").unwrap().1.0.id()
+        };
+        assert_eq!(
+            app.world().resource::<Assets<NifMaterial>>().get(glass_mat_id).unwrap().base.base_color_texture.as_ref().map(Handle::id),
+            Some(id_frame0),
+        );
+
+        // Frame 1: image_scale promotes to projected scale (2.5x = 3200x2400) with a brand-new
+        // AssetId<Image>, and `show` updates the glass NifMaterial in-place and emits Modified.
+        app.world_mut().resource_mut::<Messages<AssetEvent<NifMaterial>>>().clear();
+        app.update();
+        let id_frame1 = app.world().resource::<TerminalImage>().image.id();
+        assert_eq!(app.world().resource::<TerminalImage>().scale, 2.5);
+        assert_ne!(id_frame1, id_frame0, "promotion must allocate a fresh image handle");
+        assert_eq!(app.world().resource::<Monitor>().camera, mon_cam_frame0, "monitor stays mounted");
+        let mat = app.world().resource::<Assets<NifMaterial>>().get(glass_mat_id).unwrap();
+        assert_eq!(mat.base.base_color_texture.as_ref().map(Handle::id), Some(id_frame1), "glass material must bind the promoted 2.5x texture");
+        let mat_events: Vec<_> = app.world_mut().resource_mut::<Messages<AssetEvent<NifMaterial>>>().drain().collect();
+        assert!(mat_events.contains(&AssetEvent::Modified { id: glass_mat_id }), "glass material must emit Modified on Frame 1 promotion, got {mat_events:?}");
+
+        // Frame 2: steady state emits zero NifMaterial events and frees the superseded 2.25x image.
+        app.update();
+        assert!(app.world_mut().resource_mut::<Messages<AssetEvent<NifMaterial>>>().drain().next().is_none());
+        assert!(app.world().resource::<Assets<Image>>().get(id_frame0).is_none(), "superseded 2.25x fallback image freed");
     }
 }
