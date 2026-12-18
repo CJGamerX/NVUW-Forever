@@ -25,17 +25,19 @@ same cell is another visit, and so is a load.
 
 [design, #8339] New Game and seamless swaps have a separate admission path
 (`entry::Arrival`). A room loaded behind the main menu waits until New Game. The
-intro and a completed seamless swap can admit just their destination without holding
-play for the solve. The opportunity follows the opening room's first script token
-and expires after the arrival grace period. A new trip or game cannot reuse it.
+intro's opening and a seamless swap (from the swap until the place entered is drawn) can
+admit just their destination without holding play for the solve. The opportunity follows
+the opening room's first script token and expires `GIVE_UP` (20 s) after the last frame
+that granted it. A new trip or game cannot reuse it.
 Interior geometry follows the current place slot. The exterior returns to slot A.
 The normal device, budget, late-fade and lost-device checks still apply. The scenarios
 `rtgi-new-game` and `rtgi-seamless-door` exercise the two routes.
 
-1. **Armed.** On the ordinary path, a visit seen while a start's or a travel's screen is up (never a cover's, never the
-   frames that still show the old place), from the first frame its destination is loaded (its root
-   there, its streaming settled); under the start's screen (a start or a load) not before the scripts
-   are made and a save put back either, so that its game is the one it keeps. A travel's screen does
+1. **Armed.** On the ordinary path, a visit seen while a start's or a travel's screen is up (never
+   a cover's, never the frames that still show the old place), from the first frame its destination
+   is loaded (its root there, its streaming settled); under the start's screen (a start or a load)
+   not before the scripts are made and a save put back either, so that its game is the one it
+   keeps. A travel's screen does
    not wait for scripts, and neither does its visit. The hold and the give-up limit count from there. [observed
    2026-11-26, smoke on the 5070 Ti] Counted from the scripts alone, a start lost about 0.6-0.8 s to
    the screen's picture hold and the cell's load before there was a room to take, and Doc Mitchell's
