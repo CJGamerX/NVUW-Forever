@@ -13,6 +13,10 @@ use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{menus, Game, GameConfig, InstKey, RunCtx};
 use fnv_game::mcm_driver::{McmDriver, McmOptionType};
+use fnv_game::mcm_json::{
+    parse_mcm_json, parse_translation_ini, read_option_value, read_option_value_cached,
+    requirements_met, write_option_value_cached, IniCache, McmJsonRequirement,
+};
 use fnv_game::mcm_shim::{
     effective_mcm_mod_index, has_registered_legacy_mods, should_suppress_scriptrunner_file,
     synthetic_form_sig, synthetic_global_value, synthetic_shim_active, synthetic_slot_occupied,
@@ -22,6 +26,7 @@ use fnv_game::GameData;
 use fnv_script::FunctionTable;
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 use serde_json::Value as Json;
+use std::collections::BTreeMap;
 
 const QUEST: u32 = 0x0100_0800;
 const SCRIPT: u32 = 0x0100_0900;
@@ -326,4 +331,114 @@ fn mcm_driver_snapshot_rejects_invalid_scale_bounds() {
     assert!(McmDriver::snapshot(&g).scale_modal.is_none());
     g.ui_tree.set("StartMenu/MCM/_ValueMax", fnv_ui::Value::Num(f64::INFINITY));
     assert!(McmDriver::snapshot(&g).scale_modal.is_none());
+}
+
+#[test]
+fn native_mcm_json_binds_auxvar_uitrait_and_ini() {
+    let f = fixture();
+    let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
+    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
+    g.new_game();
+    McmDriver::open(&mut g);
+
+    let json = r#"{
+        "modName": "EFOV",
+        "displayName": "$name",
+        "saveFile": "EFOV_Config.ini",
+        "submenus": {
+            "1": {
+                "listTitle": "FOV",
+                "options": {
+                    "1": {
+                        "title": "$fov",
+                        "type": 2,
+                        "enable": 1,
+                        "vars": [{
+                            "form": "00000014",
+                            "auxVar": "*_EFOV_FOVP1",
+                            "key": 0,
+                            "configINI": "FOV:1stPerson",
+                            "uiTrait": "StartMenu/MCM/_Value",
+                            "default": 75
+                        }],
+                        "scale": { "valueMin": 10, "valueMax": 160, "valueIncrement": 1, "valueDecimal": 0 }
+                    }
+                }
+            }
+        }
+    }"#;
+    let tr: BTreeMap<String, String> = parse_translation_ini("$name=Enhanced FOV\n$fov=1st Person\n");
+    let m = parse_mcm_json(json, &tr).unwrap();
+    let opt = &m.submenus[0].options[0];
+    let tmp = std::env::temp_dir().join(format!("nvf-mcm-json-int-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Default value before any write.
+    assert_eq!(read_option_value(&g, m.save_file.as_deref(), opt, Some(&tmp)), 75.0);
+
+    // Cached write 102 -> updates AuxVar, uiTrait, INI, and IniCache simultaneously.
+    let mut cache = IniCache::default();
+    write_option_value_cached(&mut g, m.save_file.as_deref(), opt, 102.0, Some(&tmp), &mut cache);
+    assert_eq!(read_option_value_cached(&g, m.save_file.as_deref(), opt, Some(&tmp), &mut cache), 102.0);
+    assert_eq!(g.ui_tree.get_float("StartMenu/MCM/_Value"), Some(102.0));
+    assert!(tmp.join("EFOV_Config.ini").exists());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn native_mcm_json_requirements_resolve_supported_dlls_and_reject_unknown() {
+    let f = fixture();
+    let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
+    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
+    g.new_game();
+
+    assert!(requirements_met(
+        &g,
+        None,
+        &[
+            McmJsonRequirement::Plugin("ProbeMod.esp".into()),
+            McmJsonRequirement::Dll { file: "jip_nvse".into(), min_version: Some("57.2".into()) },
+            McmJsonRequirement::Dll { file: "NVSE/Plugins/JohnnyGuitar.dll".into(), min_version: None },
+            McmJsonRequirement::Nvse("6.4.9".into()),
+        ],
+    ));
+
+    // Unknown/unsupported DLL must be rejected.
+    assert!(!requirements_met(
+        &g,
+        None,
+        &[McmJsonRequirement::Dll { file: "unsupported_custom_extender.dll".into(), min_version: None }],
+    ));
+
+    // Supported DLL requesting a version newer than NVForever implements must be rejected.
+    assert!(!requirements_met(
+        &g,
+        None,
+        &[McmJsonRequirement::Dll { file: "jip_nvse".into(), min_version: Some("999.0".into()) }],
+    ));
+
+    // NVSE version newer than 6.4.9 or malformed must be rejected.
+    assert!(!requirements_met(&g, None, &[McmJsonRequirement::Nvse("6.5.0".into())]));
+    assert!(!requirements_met(&g, None, &[McmJsonRequirement::Nvse("invalid".into())]));
+
+    // Missing plugin must be rejected.
+    assert!(!requirements_met(&g, None, &[McmJsonRequirement::Plugin("Absent.esp".into())]));
+
+    // Unversioned supported plugins (UIO, SUP, ClimateControl, AnhNVSE):
+    // presence-only requirements pass, while versioned requirements are rejected cleanly.
+    for dll in ["ui_organizer", "uio.dll", "supnvse", "climatecontrol", "anhnvse"] {
+        assert!(
+            requirements_met(&g, None, &[McmJsonRequirement::Dll { file: dll.into(), min_version: None }]),
+            "presence-only requirement for {dll} should pass",
+        );
+        assert!(
+            !requirements_met(
+                &g,
+                None,
+                &[McmJsonRequirement::Dll { file: dll.into(), min_version: Some("1.0".into()) }],
+            ),
+            "versioned requirement for unversioned plugin {dll} must be rejected",
+        );
+    }
 }
