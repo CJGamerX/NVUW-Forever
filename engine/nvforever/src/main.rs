@@ -63,6 +63,7 @@ mod codemod_anim;
 mod codemod_anim_ik;
 mod codemod_motion;
 mod codemod_motion_debug;
+mod codemod_destruct;
 mod codemod_rig;
 mod codemod_ui_menus;
 mod codemod_devtools;
@@ -198,6 +199,7 @@ mod lights;
 mod photo_lights;
 mod atmo_luts;
 mod cloud_archetypes;
+mod cloud_height;
 mod physical_aerial;
 mod physical_aerial_hook;
 mod physical_ibl;
@@ -3128,6 +3130,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // actors and scripts are ready (nvf_play::loading::StartCover).
         app.insert_resource(nvf_play::loading::StartCover);
     }
+    // One value for every start-up question "is this developer mode" (#8186).
+    let dev_cfg = codemod_devtools::CodemodDevToolsConfig::from_args_and_env(
+        args.codemod_dev,
+        args.codemod_dev_open,
+    );
     if let Some(data) = play {
         // Travel reloads cells before streaming runs again; the play systems run in
         // nvf-play's own sets.
@@ -3142,7 +3149,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         if benchmarking {
             app.insert_resource(nvf_play::BenchmarkRun);
         } else {
-            install_code_mods(&mut app, &args, fnv_install::EngineHome::user);
+            install_code_mods(&mut app, &args, &dev_cfg, fnv_install::EngineHome::user);
         }
         app.add_plugins(nvf_play::PlayPlugin(data))
             .init_resource::<world::ZeroEspClimateBackup>()
@@ -3264,9 +3271,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // (NVF_PLAY_TEST_TEXTURE_SWAP; nothing without it; texture_swap_aid.rs).
             app.add_plugins(texture_swap_aid::TextureSwapAidPlugin);
             // World textures start low and reload sharper where seen big: the Graphics row
-            // Texture streaming, read once at the start, a `--play` run's only (the test aid
-            // NVF_TEXTURE_STREAMING overrides it; nothing while off; texture_streaming.rs).
-            app.add_plugins(texture_streaming::TextureStreamingPlugin { read_ini: play_settings });
+            // Texture streaming, read once at the start, a `--play` run's only; on by default,
+            // off in a benchmark (the test aid NVF_TEXTURE_STREAMING overrides both; nothing
+            // while off; texture_streaming.rs).
+            app.add_plugins(texture_streaming::TextureStreamingPlugin { read_ini: play_settings, benchmark: benchmarking });
             // The span profile (NVF_PLAY_TEST_PROFILE; nothing without it; profile.rs).
             app.add_plugins(profile::ProfilePlugin);
             app.add_plugins(frame_telemetry::FrameTelemetryPlugin(args.data().to_path_buf()));
@@ -3608,10 +3616,6 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_plugins(tool_panel::ToolPanelPlugin);
         // The visual preset editor (#5831) on that panel; closed until its binding.
         app.add_plugins(preset_editor::PresetEditorPlugin);
-        let dev_cfg = codemod_devtools::CodemodDevToolsConfig::from_args_and_env(
-            args.codemod_dev,
-            args.codemod_dev_open,
-        );
         register_codemod_devtools(&mut app, dev_cfg);
     }
 
@@ -3859,15 +3863,19 @@ fn start_from_save(name: &str, opened: &world::OpenedPlugins, args: &mut Args, s
 fn install_code_mods(
     app: &mut App,
     args: &Args,
+    dev: &codemod_devtools::CodemodDevToolsConfig,
     home: impl FnOnce() -> Option<fnv_install::EngineHome>,
 ) {
     if args.no_codemods {
         return;
     }
     let vfs = app.world().resource::<GameData>().vfs.clone();
-    if let Some(mut launch) = nvf_play::codemods::Launch::discover(
-        home().as_ref(), vfs, &args.plugins, args.codemod.as_deref(),
-    ) {
+    let discover = if dev.dev_mode {
+        nvf_play::codemods::Launch::discover_for_development
+    } else {
+        nvf_play::codemods::Launch::discover
+    };
+    if let Some(mut launch) = discover(home().as_ref(), vfs, &args.plugins, args.codemod.as_deref()) {
         let bridge = app
             .world()
             .get_resource::<nvf_play::codemod_p2a::Phase2aBridge>()
@@ -3970,6 +3978,8 @@ fn install_code_mods(
             .get_resource::<nvf_play::codemod_p3g::Phase3gBridge>()
             .cloned()
             .unwrap_or_default();
+        // Before the visual plan is asked: developer mode keeps its adapter ready.
+        bridge3g.set_dev_mode(dev.dev_mode);
         if let Some(b2b) = app.world().get_resource::<nvf_play::codemod_p2b::Phase2bBridge>() {
             b2b.set_phase3g_bridge(bridge3g.clone());
         }
@@ -4002,6 +4012,10 @@ fn install_code_mods(
         app.insert_resource(bridge4a);
         app.add_plugins(codemod_motion::CodemodMotionPlugin);
         app.add_plugins(codemod_rig::CodemodRigPlugin);
+        let bridge4b = nvf_play::codemod_p4b::Phase4bBridge::new();
+        launch.set_phase4b_bridge(bridge4b.clone());
+        app.insert_resource(bridge4b);
+        app.add_plugins(codemod_destruct::CodemodDestructPlugin);
         codemod_visual::install(app, &mut launch);
         app.insert_resource(launch);
     }

@@ -1832,6 +1832,9 @@ fn at_main_menu(m: Option<&nvf_play::main_menu::MainMenu>) -> bool {
     m.is_some_and(|m| m.open)
 }
 
+/// A guest behind a loading screen for longer than this (seconds) is held as out of touch.
+const LOADING_CAP: f32 = 120.0;
+
 /// A player in the lobby besides this one.
 #[derive(Default)]
 struct Peer {
@@ -1867,6 +1870,12 @@ struct Peer {
     /// clip is not cut short by drawing the player standing).
     getup_until: f32,
     redraw: bool,
+    /// Since when (seconds of `Time`) its states have been marked as loading, without a
+    /// state that is not ([`note_loading`]).
+    loading_since: Option<f32>,
+    /// It has been behind a loading screen for longer than [`LOADING_CAP`]: held as out of
+    /// touch ([`Peer::lost`]) until a state that is not loading comes.
+    loading_capped: bool,
     /// Every body of this player in the world is taken away before it is drawn again
     /// ([`Peer::undraw`]).
     purge: bool,
@@ -1981,6 +1990,27 @@ impl Peer {
     }
 }
 
+/// One other player as the maps, the revive and the name tags see it, in `here`.
+fn mate_of(id: u8, p: &Peer, here: Place) -> Option<Mate> {
+    let s = p.newest()?;
+    Some(Mate {
+        id,
+        name: label(id, &p.name),
+        reference: p.reference(id),
+        here: s.place == here && !s.loading(),
+        feet: s.feet,
+        yaw: s.yaw,
+        down: s.has(flag::DOWN),
+        body: p.body.filter(|_| s.has(flag::DOWN)),
+        lost: p.lost,
+        interior: matches!(s.place, Place::Interior(_)).then(|| space_of(s.place)),
+        world: if let Place::Exterior(w) = s.place { w } else { 0 },
+        loading: s.loading(),
+        combat: s.more & net::more_flag::COMBAT != 0,
+        no_travel: s.more & net::more_flag::NO_TRAVEL != 0,
+    })
+}
+
 impl Peer {
     /// Where the guest's feet are at `now` for the host's hits and collisions, apart from
     /// where its puppet is drawn (`pose`, [`DELAY`] behind): its newest state carried on by
@@ -2056,10 +2086,7 @@ fn social_mates(coop: Res<Coop>, loc: Option<Res<Location>>, mates: Option<ResMu
                 mates: coop
                     .peers
                     .iter()
-                    .filter_map(|(&id, p)| {
-                        let s = p.newest()?;
-                        Some(Mate { id, name: label(id, &p.name), reference: p.reference(id), here: s.place == here, feet: s.feet, yaw: s.yaw, down: s.has(flag::DOWN), body: p.body.filter(|_| s.has(flag::DOWN)), lost: p.lost })
-                    })
+                    .filter_map(|(&id, p)| mate_of(id, p, here))
                     .collect(),
             }
         }
@@ -2095,6 +2122,8 @@ struct Doing<'w> {
     pipboy: Option<Res<'w, nvf_play::pipboy::PipBoy>>,
     /// The emote this player plays (`emote_play`).
     emote: Option<Res<'w, crate::emote_play::LocalEmote>>,
+    /// The battle music's test, for [`net::more_flag::COMBAT`].
+    cues: Option<Res<'w, nvf_play::music::MusicCues>>,
 }
 
 /// This player is in a menu, the pause menu or a conversation (not photo mode or the free
@@ -2125,15 +2154,33 @@ fn hold_from_peers(coop: Res<Coop>, state: Option<Res<State<PlayState>>>, doing:
 
 /// This player's state, for the others: where it is, what it holds and wears, what it
 /// does, and its look.
-fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, mut was_lying: Local<bool>) {
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, loading: Option<Res<Loading>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, (mut was_lying, mut last): (Local<bool>, Local<Option<PlayerState>>)) {
+    // No link (none yet, or the session ended): no state of an earlier session is kept to send.
+    if coop.link.is_none() {
+        *last = None;
+    }
     let (Some(link), Some(player), Some(loc)) = (coop.link.as_ref(), player, loc) else { return };
     // At the main menu there is no player in the world yet.
     if at_main_menu(main_menu.as_deref()) {
         return;
     }
-    // Behind a loading screen the place is the one being left: keep the last state sent.
-    if state.as_ref().is_some_and(|s| *s.get() == PlayState::Loading) {
-        return;
+    // Behind a loading screen the place is the one being left: the last state sent goes on,
+    // marked as loading, so the others' copies of this player leave that place at once
+    // (a fast travel's trip, a door's) and do not stand there while the load lasts.
+    let in_state = state.as_ref().is_some_and(|s| *s.get() == PlayState::Loading);
+    if in_state || loading.as_deref().is_some_and(|l| l.travelling() && last.is_some()) {
+        if let Some(mut s) = last.take() {
+            if !s.loading() {
+                info!("co-op: sent: this player is behind a loading screen ({})", if in_state { "state" } else { "trip" });
+            }
+            s.more |= net::more_flag::LOADING;
+            link.set_state(s);
+            *last = Some(s);
+        }
+        if in_state || last.is_some() {
+            return;
+        }
     }
     let mut s = PlayerState::at(place_of(&loc), player.feet, player.heading);
     s.pitch = player.pitch;
@@ -2178,6 +2225,17 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     if doing.phys.as_ref().and_then(|p| p.player.as_ref()).is_some_and(|c| c.swimming) {
         s.more |= net::more_flag::SWIMMING;
     }
+    // What stops the others travelling to this player (their map heads): a fight, a
+    // conversation, or fast travel turned off by a script.
+    if state.as_ref().is_some_and(|s| *s.get() == PlayState::Dialogue) {
+        s.more |= net::more_flag::NO_TRAVEL;
+    }
+    if doing.cues.as_deref().is_some_and(|c| c.combat) {
+        s.more |= net::more_flag::COMBAT;
+    }
+    if doing.script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.player.fast_travel.travel_disabled) {
+        s.more |= net::more_flag::NO_TRAVEL;
+    }
     if local_in_menu(&doing, state.as_deref().map(|s| *s.get())) {
         s.more |= net::more_flag::IN_MENU;
     }
@@ -2210,6 +2268,7 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
         s.attack_kind = attack_kind(a.swing.as_deref());
     }
     link.set_state(s);
+    *last = Some(s);
     // The link sends it again only when it changes (and now and then).
     let rt = doing.script.as_deref().and_then(|s| s.rt.as_ref());
     let look = rt.and_then(|rt| rt.game.player.look.as_ref());
@@ -2392,9 +2451,29 @@ fn clamp_limb(mut h: RelayedHit, cap: f64) -> RelayedHit {
 }
 
 /// Guest `id` as the host's checks take it: where its newest state put it.
+/// None while it is behind a loading screen (the place it was last seen in is not where it
+/// is: the checks refuse its world actions as from an absent guest).
 fn guest_at(coop: &Coop, id: u8) -> Option<checks::Guest> {
-    let s = coop.peers.get(&id)?.newest()?;
+    let s = coop.peers.get(&id)?.newest().filter(|s| !s.loading())?;
     Some(checks::Guest { space: space_of(s.place), feet: s.feet })
+}
+
+/// A state came from `p`: `loading` is its loading mark. A player marked as loading for
+/// longer than [`LOADING_CAP`] is held as out of touch; its first state without the mark
+/// brings it back (a loss the link reported is the link's to end, [`Event::Back`]).
+fn note_loading(p: &mut Peer, loading: bool, now: f32) {
+    if loading {
+        let since = *p.loading_since.get_or_insert(now);
+        if now - since > LOADING_CAP {
+            p.loading_capped = true;
+            p.lost = true;
+        }
+    } else {
+        p.loading_since = None;
+        if std::mem::take(&mut p.loading_capped) {
+            p.lost = false;
+        }
+    }
 }
 
 /// A place as the network names a space (`NpcState::space`): the cell indoors, the
@@ -2546,6 +2625,10 @@ fn take_events(
                     }
                 }
                 let p = coop.peers.entry(id).or_default();
+                if p.newest().is_some_and(|was| was.loading()) != state.loading() {
+                    info!("co-op: {} {}", label(id, &p.name), if state.loading() { "is behind a loading screen: its copy leaves this place" } else { "is out of its loading screen" });
+                }
+                note_loading(p, state.loading(), now);
                 p.samples.push_back((now, state));
                 while p.samples.len() > 16 {
                     p.samples.pop_front();
@@ -3056,7 +3139,8 @@ fn draw(
         } else if p.drawn_in.is_some_and(|d| d != here || d != place) {
             p.undraw();
         }
-        let visible = place == here;
+        // A player behind a loading screen (a fast travel) is not in the place it was last seen.
+        let visible = place == here && !newest.loading();
         // Not here: no body of it here either (one spawned but not yet found as its root
         // would stay frozen where it was).
         if !visible && (p.spawned || p.root.is_some()) {
@@ -3331,7 +3415,7 @@ fn stand_ins(
             s.rot = [0.0, 0.0, yaw];
             s.cell = own_cell.or(cell);
         }
-        let (live, hittable) = stand_in_presence(place == here || own_cell.is_some(), p.lost, newest.has(flag::DOWN));
+        let (live, hittable) = stand_in_presence(place == here || own_cell.is_some(), p.lost, newest.has(flag::DOWN), newest.loading());
         let was = sim.world.is_enabled(r).unwrap_or(true);
         let _ = sim.world.set_enabled(r, live);
         // Enabled again (back in touch, or back in this world): a body of it spawned while it
@@ -3389,13 +3473,14 @@ fn npc_blocks(fighters: &Fighters, r: u32) -> u8 {
 }
 
 /// A guest's stand-in on the host: (enabled in this world, hit where it stands). Enabled
-/// while it is in this place (or its own cell is in this world) and in touch, down or not:
+/// while it is in this place (or its own cell is in this world), in touch, and not behind
+/// a loading screen, down or not:
 /// a downed player is dead here (`downed_body`), which keeps fights and searches off it, and
 /// its body must stay drawn on every screen until it is revived or respawns (#6095: a
 /// disabled stand-in's body was hidden while down and stayed hidden after a revive). Only
 /// hits leave a downed one alone.
-fn stand_in_presence(in_world: bool, lost: bool, down: bool) -> (bool, bool) {
-    let live = in_world && !lost;
+fn stand_in_presence(in_world: bool, lost: bool, down: bool, loading: bool) -> (bool, bool) {
+    let live = in_world && !lost && !loading;
     (live, live && !down)
 }
 
@@ -3412,6 +3497,9 @@ fn share_npcs(
 ) {
     let coop = &mut *coop;
     let Some(link) = coop.link.as_ref().filter(|l| l.is_host()) else {
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+            rt.game.party.undrawn.clear();
+        }
         attacks.clear();
         return;
     };
@@ -3421,6 +3509,9 @@ fn share_npcs(
     }
     if coop.peers.is_empty() {
         coop.repl.host_npcs.clear();
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+            rt.game.party.undrawn.clear();
+        }
         return;
     }
     // The other players' actors are drawn as puppets here (the puppet only says so once
@@ -3432,6 +3523,12 @@ fn share_npcs(
         (Some(res), Some(world)) => res.simulated_undrawn(world, &streamer),
         _ => Vec::new(),
     };
+    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        rt.game.party.undrawn = undrawn.iter().map(|&(r, _, space, feet, ..)| {
+            let (fnv_nav::Space::Interior(c) | fnv_nav::Space::World(c)) = space;
+            (FormId(r), (FormId(c), feet))
+        }).collect();
+    }
     // Hostile to the players in this game: fighting one or ready to attack one, as this
     // game's compass judges it for its own player. A guest's game runs none of the
     // host's scripts (StartCombat, SetEnemy, a faction's turn) and has no fights of its
@@ -4108,14 +4205,7 @@ fn follow_npcs(
         }
     }
     // Deaths: dead here too; a body drawn now falls as the host's did (`deaths`).
-    for (&r, t) in &coop.npcs {
-        let Some(&(_, s)) = t.samples.back() else { continue };
-        if !s.has(npc_flag::DEAD) || g.is_dead(FormId(r)) {
-            continue;
-        }
-        // Dead here too, with its body's death item (an animal's parts and hides): without
-        // it the body lay empty for the guest.
-        g.die_as_in_host_game(FormId(r));
+    for r in follow_deaths(g, sim.as_deref_mut().map(|s| &mut s.world), &coop.npcs) {
         if bodies.contains(&r) {
             hits.write(ActorHit { form_id: r, died: true, knocked_out: false, location: -1, crippled: false, part_crippled: false, torso_crippled: false, by: None, share: 1.0, guard_broken: false, weapon: None });
         }
@@ -4129,6 +4219,37 @@ fn follow_npcs(
             info!("co-op: {} is up in the host's world: gets up here too", g.data.name(id));
         }
     }
+}
+
+/// Run `f` with `g.world` swapped for the real `world`, then swap it back: outside
+/// `nvf_play::script::with_world`, `rt.game.world` holds a stand-in, not `SimState::world`.
+fn in_world<'a, R>(g: &mut fnv_game::Game<'a>, world: &mut fnv_sim::World<'a>, f: impl FnOnce(&mut fnv_game::Game<'a>) -> R) -> R {
+    std::mem::swap(&mut g.world, world);
+    let r = f(g);
+    std::mem::swap(&mut g.world, world);
+    r
+}
+
+/// A guest's deaths of the host's NPCs (`npcs`) follow the host's: each one dead in the
+/// host's newest state and not yet dead here dies here too, with its death item rolled
+/// into the real `world` (when given) instead of `g`'s stand-in. Returns those that died.
+fn follow_deaths<'a>(g: &mut fnv_game::Game<'a>, mut world: Option<&mut fnv_sim::World<'a>>, npcs: &HashMap<u32, NpcTrack>) -> Vec<u32> {
+    let mut died = Vec::new();
+    for (&r, t) in npcs {
+        let Some(&(_, s)) = t.samples.back() else { continue };
+        if !s.has(npc_flag::DEAD) || g.is_dead(FormId(r)) {
+            continue;
+        }
+        // Dead here too, with its body's death item (an animal's parts and hides): without
+        // it the body lay empty for the guest.
+        if let Some(world) = world.as_deref_mut() {
+            in_world(g, world, |g| g.die_as_in_host_game(FormId(r)));
+        } else {
+            g.die_as_in_host_game(FormId(r));
+        }
+        died.push(r);
+    }
+    died
 }
 
 /// A guest's knock-downs of the host's NPCs (`npcs`) follow the host's: one the host's
@@ -4517,7 +4638,7 @@ fn feet_placed(feet: [f32; 3]) -> bool {
 /// there are forgotten only after [`NPC_FORGET`]). Actors the host's scripts made (`FF`
 /// references) are this game's own numbers here: left alone. One dead in this game but
 /// alive in the host's stands up again (`Game::resurrect`). Returns those it enabled.
-fn place_like_host(world: &mut fnv_sim::World, g: &mut fnv_game::Game, npcs: &HashMap<u32, NpcTrack>, host_disabled: &HashSet<u32>, after: f32, now: f32) -> Vec<FormId> {
+fn place_like_host<'a>(world: &mut fnv_sim::World<'a>, g: &mut fnv_game::Game<'a>, npcs: &HashMap<u32, NpcTrack>, host_disabled: &HashSet<u32>, after: f32, now: f32) -> Vec<FormId> {
     let mut enabled = Vec::new();
     let Some(cell) = world.peek(FormId::PLAYER_REF).and_then(|s| s.cell) else { return enabled };
     let player_space = world.placed.world_of(cell);
@@ -4542,7 +4663,7 @@ fn place_like_host(world: &mut fnv_sim::World, g: &mut fnv_game::Game, npcs: &Ha
                 s.space,
                 was.map_or_else(|| "no state".to_string(), |p| format!("at ({:.0}, {:.0}, {:.0})", p[0], p[1], p[2]))
             );
-            g.coop_revive(id);
+            in_world(g, world, |g| g.coop_revive(id));
             // It stands up where the host has it: its place here may be the corpse's own,
             // or none at all (NPCs dead in the guest's save were revived standing at
             // (0, 0, 0)) [observed: buckallobill, in game, FNV 1.4.0.525]. In this player's space only;
@@ -4851,7 +4972,7 @@ fn peer_lights(
     let mut refs = std::collections::HashSet::new();
     for (&id, p) in &coop.peers {
         let (Some((place, feet, yaw, _)), Some(&(_, s))) = (p.pose(now - DELAY), p.samples.back()) else { continue };
-        if Some(place) != here || p.lost || !s.has(flag::LIGHT) || s.has(flag::DOWN) {
+        if Some(place) != here || p.lost || s.loading() || !s.has(flag::LIGHT) || s.has(flag::DOWN) {
             continue;
         }
         let eye = [feet[0], feet[1], feet[2] + if s.has(flag::SNEAKING) { nvf_play::player::EYE_HEIGHT * 0.7 } else { nvf_play::player::EYE_HEIGHT }];
@@ -6228,6 +6349,68 @@ mod tests {
         assert!(lights(&mut app).is_empty(), "a player who left");
     }
 
+    /// A guest behind a loading screen (a fast travel) is out of the place it was last seen
+    /// in at once: no light there, not "here" for the maps and name tags, and its stand-in's
+    /// map head is refused as a trip's end; its next normal state brings it back.
+    #[test]
+    fn a_guest_behind_a_loading_screen_leaves_the_place_it_was_seen_in() {
+        let mut app = lights_app();
+        let here = Place::Exterior(0xA001);
+        let on = lit(net::LightLook::default());
+        let mate = |app: &App| mate_of(1, &app.world().resource::<Coop>().peers[&1], here).expect("a state");
+        set_peer(&mut app, Some(on));
+        app.update();
+        assert_eq!(lights(&mut app).len(), 1);
+        assert!(mate(&app).here && !mate(&app).loading);
+        // The same state, marked as loading: gone from here.
+        set_peer(&mut app, Some(PlayerState { more: net::more_flag::LOADING, ..on }));
+        app.update();
+        assert!(lights(&mut app).is_empty(), "its light is gone");
+        let m = mate(&app);
+        assert!(!m.here && m.loading, "not here, loading: {m:?}");
+        // Its first state after the load: back (here again, or wherever it landed).
+        set_peer(&mut app, Some(PlayerState::at(here, [5.0, 5.0, 0.0], 0.0)));
+        app.update();
+        assert!(mate(&app).here && !mate(&app).loading);
+        // In a fight, or with travel to it turned off: marked so the maps refuse a trip to it.
+        set_peer(&mut app, Some(PlayerState { more: net::more_flag::COMBAT | net::more_flag::NO_TRAVEL, ..on }));
+        let m = mate(&app);
+        assert!(m.combat && m.no_travel && m.here);
+        // An interior, a worldspace.
+        set_peer(&mut app, Some(PlayerState::at(Place::Interior(0x77), [0.0; 3], 0.0)));
+        let m = mate(&app);
+        assert_eq!((m.interior, m.world), (Some(0x77), 0));
+        set_peer(&mut app, Some(PlayerState::at(here, [0.0; 3], 0.0)));
+        assert_eq!((mate(&app).interior, mate(&app).world), (None, 0xA001));
+        // The flag is its own bit, clear of the ones in use.
+        assert!(PlayerState { more: net::more_flag::LOADING, ..on }.loading() && !on.loading());
+        assert_eq!(net::more_flag::LOADING & (net::more_flag::SWIMMING | net::more_flag::COMBAT | net::more_flag::NO_TRAVEL), 0);
+    }
+
+    /// A guest behind a loading screen is no guest for the host's checks, and one that stays
+    /// there past the cap is held as out of touch until a state without the mark comes.
+    #[test]
+    fn a_guest_stuck_behind_a_loading_screen_is_refused_then_held_as_lost() {
+        let mut app = lights_app();
+        let here = Place::Exterior(0xA001);
+        set_peer(&mut app, Some(PlayerState::at(here, [1.0, 2.0, 3.0], 0.0)));
+        assert!(guest_at(app.world().resource::<Coop>(), 1).is_some());
+        set_peer(&mut app, Some(PlayerState { more: net::more_flag::LOADING, ..PlayerState::at(here, [1.0, 2.0, 3.0], 0.0) }));
+        assert!(guest_at(app.world().resource::<Coop>(), 1).is_none(), "its world actions are refused");
+        let mut p = Peer::default();
+        note_loading(&mut p, true, 10.0);
+        note_loading(&mut p, true, 10.0 + LOADING_CAP);
+        assert!(!p.lost, "not yet past the cap");
+        note_loading(&mut p, true, 10.0 + LOADING_CAP + 1.0);
+        assert!(p.lost && p.loading_capped, "past the cap");
+        note_loading(&mut p, false, 200.0);
+        assert!(!p.lost && !p.loading_capped && p.loading_since.is_none(), "back with its first normal state");
+        // A loss the link reported stays.
+        p.lost = true;
+        note_loading(&mut p, false, 201.0);
+        assert!(p.lost);
+    }
+
     #[test]
     fn a_state_is_logged_with_its_place_and_rounded_feet() {
         let s = PlayerState::at(Place::Exterior(0x1234), [-68375.4, 4800.6, 8700.0], std::f32::consts::FRAC_PI_2);
@@ -6685,10 +6868,12 @@ mod tests {
     /// which hid its body) and stayed so after a revive.
     #[test]
     fn a_downed_players_stand_in_stays_in_the_world_but_is_not_hit() {
-        assert_eq!(stand_in_presence(true, false, false), (true, true), "up and here: in the world, hit");
-        assert_eq!(stand_in_presence(true, false, true), (true, false), "down: still drawn, never hit");
-        assert_eq!(stand_in_presence(true, true, false), (false, false), "out of touch: out of the world");
-        assert_eq!(stand_in_presence(false, false, true), (false, false), "elsewhere: out of this world");
+        assert_eq!(stand_in_presence(true, false, false, false), (true, true), "up and here: in the world, hit");
+        assert_eq!(stand_in_presence(true, false, true, false), (true, false), "down: still drawn, never hit");
+        assert_eq!(stand_in_presence(true, true, false, false), (false, false), "out of touch: out of the world");
+        assert_eq!(stand_in_presence(false, false, true, false), (false, false), "elsewhere: out of this world");
+        assert_eq!(stand_in_presence(true, false, false, true), (false, false), "loading: out of the world at once");
+        assert_eq!(stand_in_presence(true, false, true, true), (false, false), "down and loading: out of the world");
     }
 
     /// [observed: buckallobill, in game, FNV 1.4.0.525] A guest whose own game finished Ghost Town
@@ -6744,6 +6929,132 @@ mod tests {
         assert!(!world.is_enabled(FormId(UNPLACED)).unwrap() && g.is_dead(FormId(UNPLACED)), "a sample at the origin is no place: left for the next");
         // Revived where the host has it, not where the corpse (or nothing) put it here.
         assert_eq!(world.peek(FormId(ALIVE)).map(|s| s.pos), Some([10.0, 20.0, 30.0]), "stands up at the host's feet");
+    }
+
+    fn test_game_data(table: &fnv_sim::RefTable) -> fnv_game::GameData {
+        let empty = crate::outfits::tests::empty_world_data();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let functions = fnv_script::FunctionTable::load(&path).unwrap();
+        fnv_game::GameData::build(empty.lo, empty.schema, functions, &json, table)
+    }
+
+    /// A creature killed on the host gets its death item in the real simulation world,
+    /// not `rt.game`'s stand-in world (which has no state for the body and would record
+    /// the drop as owed there while leaving the real body empty for the guest).
+    #[test]
+    fn a_dead_creature_from_the_host_gets_its_death_item_in_the_real_world() {
+        const CELL: u32 = 0x0010_C000;
+        const MEAT: u32 = 0x0010_0881;
+        const DROPS: u32 = 0x0010_0890;
+        const CREA: u32 = 0x0010_0840;
+        const BEAST: u32 = 0x0010_0320;
+        let mut table = fnv_sim::RefTable::default();
+        let mut beast = placed(BEAST, false);
+        beast.sig = *b"ACRE";
+        beast.base = FormId(CREA);
+        beast.cell = Some(FormId(CELL));
+        table.refs.insert(beast.id, beast);
+        let mut forms = fnv_sim::FormStore::default();
+        forms.sigs.insert(FormId(CREA), *b"CREA");
+        forms.bases.insert(FormId(CREA), fnv_sim::forms::BaseForm {
+            id: FormId(CREA),
+            sig: *b"CREA",
+            edid: None,
+            name: None,
+            script: None,
+            prompt: None,
+            voice_filter: false,
+            data: fnv_sim::forms::BaseData::Actor(fnv_sim::forms::ActorBase { entries: Vec::new(), attributes: None }),
+        });
+        forms.sigs.insert(FormId(DROPS), *b"LVLI");
+        forms.bases.insert(FormId(DROPS), fnv_sim::forms::BaseForm {
+            id: FormId(DROPS),
+            sig: *b"LVLI",
+            edid: None,
+            name: None,
+            script: None,
+            prompt: None,
+            voice_filter: false,
+            data: fnv_sim::forms::BaseData::LeveledItem(fnv_sim::forms::LeveledList {
+                chance_none: 0,
+                all_levels: false,
+                each: false,
+                use_all: false,
+                global: None,
+                entries: vec![fnv_sim::forms::LeveledEntry { level: 1, item: FormId(MEAT), count: 1, condition: None }],
+            }),
+        });
+        let mut data = test_game_data(&table);
+        data.actors.insert(FormId(CREA), fnv_game::data::ActorDef { sig: *b"CREA", death_item: Some(FormId(DROPS)), ..Default::default() });
+        let mut world = fnv_sim::World::new(&forms, &table, Default::default());
+        // The real world has state for the live creature; the stand-in world does not.
+        assert_eq!(world.item_count(FormId(BEAST), FormId(MEAT)).unwrap(), 0);
+        let stand_in = fnv_sim::World::new(&forms, &table, Default::default());
+        let mut g = fnv_game::Game::new(&data, stand_in, Default::default());
+        let mut npcs = HashMap::new();
+        let mut t = NpcTrack::default();
+        t.samples.push_back((10.0, net::NpcState { reference: BEAST, feet: [10.0, 20.0, 30.0], heading: 0.0, pitch: 0.0, flags: npc_flag::DEAD, weapon: 0, attacks: 0, blocks: 0, furniture: 0, base: 0, level: 0, all_levels: false, rolls: 0, hostile: false, space: 0 }));
+        npcs.insert(BEAST, t);
+
+        let died = follow_deaths(&mut g, Some(&mut world), &npcs);
+        assert_eq!(died, vec![BEAST]);
+        assert!(g.is_dead(FormId(BEAST)));
+        assert_eq!(world.item_count(FormId(BEAST), FormId(MEAT)).unwrap(), 1, "death item rolled into the real body");
+        assert!(g.world.owed_death_items().is_empty(), "nothing owed on the stand-in world");
+        assert_eq!(g.world.item_count(FormId(BEAST), FormId(MEAT)).unwrap(), 0, "stand-in stays untouched");
+    }
+
+    /// A dead actor revived to match the host restocks its carried items in the real
+    /// simulation world, not `rt.game`'s stand-in world.
+    #[test]
+    fn a_revived_actor_from_the_host_restocks_in_the_real_world() {
+        const CELL: u32 = 0x0010_C000;
+        const ITEM: u32 = 0x0010_0882;
+        const NPC: u32 = 0x0010_0841;
+        const ALIVE: u32 = 0x0010_4C70;
+        let mut table = fnv_sim::RefTable::default();
+        let mut player = placed(FormId::PLAYER_REF.0, false);
+        player.cell = Some(FormId(CELL));
+        table.refs.insert(player.id, player);
+        let mut actor = placed(ALIVE, false);
+        actor.sig = *b"ACHR";
+        actor.base = FormId(NPC);
+        actor.cell = Some(FormId(CELL));
+        table.refs.insert(actor.id, actor);
+        let mut forms = fnv_sim::FormStore::default();
+        forms.sigs.insert(FormId(NPC), *b"NPC_");
+        forms.bases.insert(FormId(NPC), fnv_sim::forms::BaseForm {
+            id: FormId(NPC),
+            sig: *b"NPC_",
+            edid: None,
+            name: None,
+            script: None,
+            prompt: None,
+            voice_filter: false,
+            data: fnv_sim::forms::BaseData::Actor(fnv_sim::forms::ActorBase {
+                entries: vec![fnv_sim::forms::Entry::new(FormId(ITEM), 1)],
+                attributes: None,
+            }),
+        });
+        let data = test_game_data(&table);
+        let mut world = fnv_sim::World::new(&forms, &table, Default::default());
+        let _ = world.get(FormId::PLAYER_REF).unwrap();
+        // Looted while dead in the real world; untouched in the stand-in.
+        assert_eq!(world.remove_item(FormId(ALIVE), FormId(ITEM), 1).unwrap(), 1);
+        assert_eq!(world.item_count(FormId(ALIVE), FormId(ITEM)).unwrap(), 0);
+        let stand_in = fnv_sim::World::new(&forms, &table, Default::default());
+        let mut g = fnv_game::Game::new(&data, stand_in, Default::default());
+        g.extra.entry(FormId(ALIVE)).or_default().dead = true;
+        let mut npcs = HashMap::new();
+        let mut t = NpcTrack::default();
+        t.samples.push_back((10.0, net::NpcState { reference: ALIVE, feet: [10.0, 20.0, 30.0], heading: 0.0, pitch: 0.0, flags: 0, weapon: 0, attacks: 0, blocks: 0, furniture: 0, base: 0, level: 0, all_levels: false, rolls: 0, hostile: false, space: 0 }));
+        npcs.insert(ALIVE, t);
+
+        place_like_host(&mut world, &mut g, &npcs, &HashSet::new(), 5.0, 10.2);
+        assert!(!g.is_dead(FormId(ALIVE)));
+        assert_eq!(world.item_count(FormId(ALIVE), FormId(ITEM)).unwrap(), 1, "revive restocks the real body");
+        assert!(g.world.peek(FormId(ALIVE)).is_none(), "stand-in stays untouched");
     }
 
     /// The host's doors reach a guest's: a door the host opened opens, one only the
