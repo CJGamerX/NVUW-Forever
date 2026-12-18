@@ -2677,8 +2677,9 @@ pub struct Game<'a> {
     /// form-list edits a guest's looks read). Before, nothing set it, so a guest ran every
     /// story quest's script in the host's world: a guest whose own save had They Went
     /// That-a-Way at stage 50 looted Jessup's note, its own VMQ01QuestScript set stage 100
-    /// with its RewardXP 1000, and the host's completion gave it 1000 again (user report,
-    /// Assault Tiger, v0.10.0; rel-0.10.0 run lqx3) [design: a found bug].
+    /// and paid the quest's reward, and the host's completion paid it again (#8696)
+    /// [observed: the `xp:` log lines of the pair runs in that PR, a 1000 XP award twice]
+    /// [design: a found bug].
     pub story_plugins: Vec<u8>,
     /// Co-op replication, the host's: the cell each guest stands in, where the guests are
     /// away from the host ([`Game::set_coop_cells`]). The cells around each load for
