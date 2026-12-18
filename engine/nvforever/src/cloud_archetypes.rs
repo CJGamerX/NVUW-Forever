@@ -1012,6 +1012,10 @@ pub struct CloudLab {
     pub overcast: f32,
     /// LAB: synthetic lightning flash strength (`0.0` = disabled; uses live `SkyState::flash` only).
     pub flash: f32,
+    /// LAB `fadecurve`, 0..1: how far the cloud terms follow the shaped path through a weather
+    /// fade while the volume is drawn ([`cloud_fade_shares`]): 0 the fade's own fraction (linear,
+    /// as before), 1 the shaped path (default), values between a blend. CPU side only.
+    pub fadecurve: f32,
     /// LAB: the edge and variety experiments (`lab9`..`lab11`).
     pub edges: EdgeLab,
 }
@@ -2189,6 +2193,7 @@ impl CloudLab {
             night: 1.0,
             overcast: 1.0,
             flash: 0.0,
+            fadecurve: 1.0,
             edges: EdgeLab::SHIPPED,
         }
     }
@@ -2248,6 +2253,7 @@ impl CloudLab {
                 "night" => lab.night = v,
                 "overcast" => lab.overcast = v,
                 "flash" => lab.flash = v.clamp(0.0, 4.0),
+                "fadecurve" => lab.fadecurve = v.clamp(0.0, 1.0),
                 "feather" => lab.edges.feather = v,
                 "vapour" => lab.edges.vapour = v,
                 "toe" => lab.edges.toe = v,
@@ -2411,6 +2417,22 @@ pub(crate) struct ExtractedCloudArchetype {
 /// `nvf_archetype_active` and cloud_ibl.wesl stop at `map_xform.w <= 0.002` [design, #6078].
 pub const MIN_DRAWN_AMOUNT: f32 = 0.002;
 
+/// The cloud amount over which the archetype clouds fade in above [`MIN_DRAWN_AMOUNT`]
+/// ([`drawn_share`]): the floor [`shape_params`] holds the picture at (and the uniform's threshold
+/// clamp of 0.98 about there), so below it the picture no longer thins with the amount.
+pub const HANDOVER_AMOUNT: f32 = 0.02;
+
+/// The share of their density the archetype clouds (and their ground shadow) are drawn with at
+/// this cloud amount: 0 at [`MIN_DRAWN_AMOUNT`], where the march stops, rising smoothly to 1 at
+/// [`HANDOVER_AMOUNT`], 1 above [design, #5492: between the two the picture was frozen at the
+/// floor's map share of some 2 % of the sky and then cut off in one frame when the march stopped,
+/// a candidate for the play-test snap of a rain-to-clear fade; faded, the cut is invisible. This
+/// changes the picture only at amounts under 0.02: a weather whose own cover is that thin draws
+/// its clouds fainter than before]. Not a number: 0.
+pub fn drawn_share(amount: f32) -> f32 {
+    if amount.is_finite() { smoothstep(MIN_DRAWN_AMOUNT, HANDOVER_AMOUNT, amount) } else { 0.0 }
+}
+
 /// Whether the archetype march draws anything at this cloud amount (not a number: no).
 pub fn drawn_amount(amount: f32) -> bool {
     amount > MIN_DRAWN_AMOUNT
@@ -2462,18 +2484,42 @@ impl CloudMarch {
     }
 }
 
-/// [`CloudMarch`] for this frame, named in the log when it changes.
+/// Whether the archetype march could draw the clouds whatever their amount (main world,
+/// `PostUpdate`, last frame's when the sky reads it): its volumes baked and the physical aerial
+/// LUT in force (outdoors, under Physical lighting, the camera's atmospheric fog), the conditions
+/// of [`CloudMarch::decide`] without the medium's trace and the amount, which both follow the
+/// cover. A stretched weather fade is decided from it once, when the fade starts (sky.rs
+/// `fade_cadence`, `sky::Look::stretched`, the drawn fade's): decided from [`CloudMarch`], the stretch and the
+/// shaped curve it brings fed back on the amount the march is chosen by, and in a fade from or
+/// to a weather of almost no cover the marches and the fade's rate took turns [design, #5492].
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CloudArchetypeReady(pub bool);
+
+/// [`CloudMarch`] for this frame, named in the log when it changes, and [`CloudArchetypeReady`].
 fn follow_cloud_march(
     request: Option<Res<crate::medium::MediumRequest>>,
     arch: Res<MainCloudArchetype>,
     aerial: Option<Res<crate::physical_aerial::MainPhysicalAerial>>,
+    assets: Option<Res<CloudArchetypeAssets>>,
+    sky: Option<Res<crate::sky::SkyState>>,
     mut march: ResMut<CloudMarch>,
+    mut ready: ResMut<CloudArchetypeReady>,
 ) {
     let traced = request.is_some_and(|r| r.trace.is_some());
-    let now = CloudMarch::decide(traced, arch.active, arch.uniform.map_xform.w, aerial.is_some_and(|a| a.active));
+    let aerial = aerial.is_some_and(|a| a.active);
+    let amount = arch.uniform.map_xform.w;
+    let now = CloudMarch::decide(traced, arch.active, amount, aerial);
     if *march != now {
-        info!("volumetric clouds: drawn by {}", now.line());
+        // With the amount it was chosen at and the weather fade's fraction (1 with none under
+        // way), so a handover in a fade can be placed in it (#5492).
+        let fade = sky.as_deref().map_or(1.0, |s| if s.look.prev.is_some() { s.look.fade } else { 1.0 });
+        info!("volumetric clouds: drawn by {} (cloud amount {amount:.4}, fade {fade:.3})", now.line());
         *march = now;
+    }
+    let baked = assets.is_some_and(|a| a.shape.is_some() && a.detail.is_some());
+    let now_ready = CloudArchetypeReady(baked && aerial);
+    if *ready != now_ready {
+        *ready = now_ready;
     }
 }
 
@@ -2650,6 +2696,7 @@ impl Plugin for CloudArchetypesPlugin {
         app.init_resource::<MainCloudArchetype>()
             .init_resource::<CloudAtmosphereState>()
             .init_resource::<CloudMarch>()
+            .init_resource::<CloudArchetypeReady>()
             .init_resource::<crate::cloud_height::CloudHeight>()
             .add_systems(
                 Update,
@@ -3177,11 +3224,106 @@ pub(crate) fn cloud_altitude_sun_transmittance(sun_y: f32, clearness: f32) -> Ve
 pub(crate) const GAME_HOUR_TO_CLOUD_SECS: f64 = 120.0;
 /// Game-hour jump threshold (3 game minutes in one frame) that triggers a Wait/Fast-Travel skip.
 const GAME_TIME_JUMP_HOURS: f64 = 0.05;
-/// Smooth rolling atmospheric transition parameters for live region/weather triggers (~20-24 s
-/// for a full Clear <-> Overcast shift so weather fronts build organically instead of snapping).
+/// Smooth rolling atmospheric transition parameters for changes of the targets outside a weather
+/// fade (~20-24 s for a full Clear <-> Overcast shift so they build organically instead of
+/// snapping); in a fade the fade sets the pace ([`FADE_FOLLOW_TAU_SECS`]).
 const WEATHER_SLEW_TAU_SECS: f32 = 9.0;
 const WEATHER_SLEW_MAX_RATE: f32 = 0.045;
 const LIFT_SLEW_MAX_RATE: f32 = 220.0;
+/// The shaped path's amount: the cloudier weather's share of the cloud amount is `c^1.5` of its
+/// share `c` of the fade ([`cloud_fade_shares`]) [design, #5492]. The fair and broken layers' map is
+/// cut at `1 - min(amount k_loss, 0.5 + 0.5 amount)` ([`shape_params`], `k_loss` 1.18 to 1.62), so
+/// their area grows 1.2 to 1.6 times faster than the amount until the cut's cap, and their thin
+/// vapour fringe with it: a slow start evens that out.
+const FADE_AMOUNT_POWER: f32 = 1.5;
+/// The shaped path's weights: the cloudier weather's share of the archetype weights is the
+/// exponential ease `(e^(k c) - 1) / (e^k - 1)` of its share `c` of the fade, k this, in place of
+/// the linear path's smoothstep [design, #5492]. The overcast and storm deck is a thin medium over
+/// the whole sky whose density is its share of the weights times the deck's own
+/// (cloud_archetype_march.wesl `arch_sample_density`), and the deck is optically thick: its
+/// opacity `1 - e^(-tau share)` saturates by a share of about 0.1 to 0.2, which a smoothstep blend
+/// reaches by a fifth of the fade (the milky veil over the whole sky at 16-32 s of a 120 s fade). The
+/// ease holds the share under 0.1 to about 60 % of the fade and brings it in over the rest. Larger
+/// closes the deck later when gathering and opens it sooner when clearing.
+const FADE_DECK_EASE: f32 = 6.0;
+/// The cloud amount at which the two weathers' deck shares are compared to tell the cloudier one
+/// ([`cloud_fade_shares`]): their classifications alone decide, so the choice never changes in a
+/// fade (a cover composed late does not flip it).
+const FADE_REFERENCE_AMOUNT: f32 = 0.5;
+
+/// The incoming weather's shares in the cloud terms at the fade's fraction `fade` from the weather
+/// of classification `prev_cls` to the one of `cur_cls`: (its share of the cloud amount, its share of
+/// the archetype weights, deck and storm included), with `curve` ([`CloudLab::fadecurve`]) of the
+/// shaped path [design, #5492: decided from stills of a 120 s fair-to-rain fade, 13 Dec 2026, whose
+/// visible change was over by half way]. `curve` 0: `(fade, smoothstep(fade))`, the path as before,
+/// exactly. Otherwise the cloudier weather (the larger deck share at [`FADE_REFERENCE_AMOUNT`]) takes
+/// `c^`[`FADE_AMOUNT_POWER`] of the amount and the [`FADE_DECK_EASE`] ease of the weights at its own
+/// share `c` of the fade (`fade` when it fades in: gathering; `1 - fade` when it fades out:
+/// clearing, the same curve mirrored), blended with the linear path by `curve`. A fade turned round
+/// (fade' = 1 - fade, the weathers swapped) gives the same shares, so reversing is continuous. Two
+/// weathers alike in deck share keep the linear path. Each share is monotone in `fade`, 0 at its
+/// start and 1 at its end. The sky's colours, fog and light keep the fade's own fraction.
+pub(crate) fn cloud_fade_shares(fade: f32, cur_cls: u8, prev_cls: u8, curve: f32) -> (f32, f32) {
+    let u = if fade.is_finite() { fade.clamp(0.0, 1.0) } else { 1.0 };
+    let linear = (u, smoothstep(0.0, 1.0, u));
+    let k = if curve.is_finite() { curve.clamp(0.0, 1.0) } else { 0.0 };
+    if k <= 0.0 {
+        return linear;
+    }
+    let deck = |cls: u8| {
+        let w = lab_archetype_weights(FADE_REFERENCE_AMOUNT, cls);
+        w[2] + w[3]
+    };
+    let (d_in, d_out) = (deck(cur_cls), deck(prev_cls));
+    let gathering = if d_in > d_out + 1e-3 {
+        true
+    } else if d_out > d_in + 1e-3 {
+        false
+    } else {
+        return linear;
+    };
+    let c = if gathering { u } else { 1.0 - u };
+    let amount = c + (c.powf(FADE_AMOUNT_POWER) - c) * k;
+    let ease = ((FADE_DECK_EASE * c).exp() - 1.0) / (FADE_DECK_EASE.exp() - 1.0);
+    let smooth = smoothstep(0.0, 1.0, c);
+    let weights = smooth + (ease - smooth) * k;
+    if gathering { (amount, weights) } else { (1.0 - amount, 1.0 - weights) }
+}
+
+/// The [`CloudLab::fadecurve`] the cloud terms take now: the lab's in a stretched fade of the
+/// lengthened length (`SkyState::look_lengthened`, the drawn fade's: the stretch decided when the fade starts and
+/// never from the amount this curve moves, and no script's transition time, which keeps its
+/// length), 0 (the fade's own fraction, as before) otherwise [design, #5492].
+pub(crate) fn fade_curve_for(sky: &crate::sky::SkyState) -> f32 {
+    if sky.look_lengthened() { cloud_lab().fadecurve } else { 0.0 }
+}
+
+/// While the cloud terms follow the shaped path ([`cloud_fade_shares`] with a curve) in a fade
+/// and its tail, the weights, amount and high layer move at most this much a second, and the lift
+/// [`FADE_FOLLOW_LIFT_MAX_RATE`] units: the ease's steepest part, at the fade's end, asks up to about
+/// 6 times the deck's share over the fade's length (0.056 a second over 91 s, a lift of some 340
+/// units a second), above [`WEATHER_SLEW_MAX_RATE`] and [`LIFT_SLEW_MAX_RATE`]; the target is
+/// continuous there, so the higher limit shows no step [design, #5492]. Without a curve the limits
+/// stay as they were.
+const FADE_FOLLOW_MAX_RATE: f32 = 0.15;
+const FADE_FOLLOW_LIFT_MAX_RATE: f32 = 900.0;
+/// While a weather fade runs (and for [`FADE_FOLLOW_TAIL_SECS`] after it), the eased terms
+/// follow the fade's own blend with this time constant instead of [`WEATHER_SLEW_TAU_SECS`]: the
+/// fade sets the pace (lengthened, 91 to 120 real seconds, sky.rs
+/// `VOLUME_FADE_EXTRA_SECS`), and the easing is only a low-pass so that nothing steps. Behind a
+/// target moving at rate r the terms trail by about r times this, a second behind the sky: in a
+/// 105 s fade from a fair weather to a rainy one (cover 0.28 to 0.85) the amount by 0.005, the
+/// weights (whose target moves with the amount and the fade together, at up to 0.03 a second) by
+/// 0.03, the lift by 255 units and the high layer by 0.003; at 9 s they trailed by 0.05, 0.23,
+/// 1,950 units and 0.026, the light dimming well before the clouds had gathered
+/// (`the_cloud_terms_follow_a_fade_as_long_as_a_stretched_one`) [design, #5492]. The rate limits
+/// ([`WEATHER_SLEW_MAX_RATE`], [`LIFT_SLEW_MAX_RATE`]) stay: above the stretched fade's steepest
+/// rates, they hold back a step (a cover composed late) and a script's override fade of less than
+/// about a minute, which the clouds then trail.
+const FADE_FOLLOW_TAU_SECS: f32 = 1.0;
+/// Real seconds after a fade ends that the terms still follow at [`FADE_FOLLOW_TAU_SECS`], so the
+/// last of their lag closes in a few seconds (e^-3 of it) and not over the nine-second ease.
+const FADE_FOLLOW_TAIL_SECS: f32 = 3.0;
 
 #[inline]
 fn slew_toward(cur: f32, target: f32, dt: f32, tau: f32, max_rate: f32) -> f32 {
@@ -3191,6 +3333,30 @@ fn slew_toward(cur: f32, target: f32, dt: f32, tau: f32, max_rate: f32) -> f32 {
     cur + exp_step.clamp(-max_step, max_step)
 }
 
+/// The archetype weights [`CloudAtmosphereState::step`] eases toward at the cloud amount
+/// `amount`: the shown weather's (classification `cur_cls`), or in a fade (`prev_cls` and `fade`
+/// under 1) the two weathers' blended by the incoming one's share ([`cloud_fade_shares`] with
+/// `curve`: smoothstep(fade) without one, the shaped path with one, #5492), renormalised.
+pub(crate) fn fade_weights_target(amount: f32, cur_cls: u8, prev_cls: Option<u8>, fade: f32, curve: f32) -> [f32; 4] {
+    let w_cur = lab_archetype_weights(amount, cur_cls);
+    let Some(prev_cls) = prev_cls.filter(|_| fade < 1.0) else { return w_cur };
+    let w_prev = lab_archetype_weights(amount, prev_cls);
+    let f = cloud_fade_shares(fade, cur_cls, prev_cls, curve).1;
+    let mut w = [
+        w_prev[0] + (w_cur[0] - w_prev[0]) * f,
+        w_prev[1] + (w_cur[1] - w_prev[1]) * f,
+        w_prev[2] + (w_cur[2] - w_prev[2]) * f,
+        w_prev[3] + (w_cur[3] - w_prev[3]) * f,
+    ];
+    let sum = w[0] + w[1] + w[2] + w[3];
+    if sum > 1e-5 {
+        for x in &mut w {
+            *x /= sum;
+        }
+    }
+    w
+}
+
 /// Shared runtime state for Physical volumetric clouds and their ground shadows (`cloud_shadows.rs`).
 ///
 /// Handles two player-facing continuity guarantees:
@@ -3198,10 +3364,11 @@ fn slew_toward(cur: f32, target: f32, dt: f32, tau: f32, max_rate: f32) -> f32 {
 ///    (`SkyState::clock_hours`: the calendar's date, which turns at midnight, plus the hour),
 ///    advancing cloud drift when the
 ///    player skips game time (while remaining 100% frozen under `NVF_PLAY_DEBUG_CLOUD_PHASE`).
-/// 2. **Organic rolling weather transitions:** rate-limits region/weather changes (e.g. walking
-///    into Black Mountain or Searchlight) over ~20-25 s and reverses cleanly if a player straddles
-///    a region boundary, while snapping immediately on startup, interior exits, teleports/forced
-///    weather, or Wait/Fast-Travel time jumps.
+/// 2. **Organic rolling weather transitions:** follows a weather fade's blend closely (the fade,
+///    91 to 120 s with the volume drawn, sets the pace: [`FADE_FOLLOW_TAU_SECS`], #5492), eases
+///    other changes of its targets over ~20-25 s, reverses cleanly if a player straddles a region
+///    boundary, and snaps immediately on startup, interior exits, teleports/forced weather, or
+///    Wait/Fast-Travel time jumps.
 #[derive(Resource, Clone, Debug)]
 pub(crate) struct CloudAtmosphereState {
     pub initialized: bool,
@@ -3217,10 +3384,19 @@ pub(crate) struct CloudAtmosphereState {
     /// [`crate::sky::SkyState::clock_source`] of `last_game_hours` ([`Self::follow_clock_source`]).
     clock_source: Option<u64>,
     last_weather_id: Option<u32>,
-    last_prev_id: Option<u32>,
+    /// `SkyState::instant_changes` at the last step (a change of it snaps).
+    last_instant: Option<u64>,
     was_interior: bool,
     /// The last [`Self::step`] snapped to its targets.
     snapped: bool,
+    /// Real seconds the terms go on following a fade at [`FADE_FOLLOW_TAU_SECS`]: refilled to
+    /// [`FADE_FOLLOW_TAIL_SECS`] while a fade runs, counted down after it (0: the plain ease).
+    follow_secs: f32,
+    /// The last [`Self::step`] followed a fade on the shaped path ([`Self::max_rates`]).
+    shaped: bool,
+    /// The amount's target last taken ([`atmosphere_target`]), and whether it fell back to the
+    /// composed mean cover; for the log [design, #5492].
+    pub(crate) last_target: Option<(f32, bool)>,
 }
 
 impl Default for CloudAtmosphereState {
@@ -3236,9 +3412,12 @@ impl Default for CloudAtmosphereState {
             last_game_hours: None,
             clock_source: None,
             last_weather_id: None,
-            last_prev_id: None,
+            last_instant: None,
             was_interior: false,
             snapped: false,
+            follow_secs: 0.0,
+            shaped: false,
+            last_target: None,
         }
     }
 }
@@ -3257,6 +3436,11 @@ pub(crate) struct AtmosphereInput {
     pub cur_classification: u8,
     pub prev_classification: Option<u8>,
     pub target_amount: f32,
+    /// `SkyState::instant_changes`: a change from the last step's snaps.
+    pub instant_changes: u64,
+    /// [`fade_curve_for`]: how far the cloud terms take the shaped path through a fade (0: the
+    /// fade's own fraction).
+    pub curve: f32,
 }
 
 impl CloudAtmosphereState {
@@ -3278,26 +3462,7 @@ impl CloudAtmosphereState {
             return;
         }
         let amount_target = inp.target_amount.clamp(0.0, 1.0);
-        let w_cur = lab_archetype_weights(amount_target, inp.cur_classification);
-        let weights_target = if let Some(prev_cls) = inp.prev_classification.filter(|_| inp.fade < 1.0) {
-            let w_prev = lab_archetype_weights(amount_target, prev_cls);
-            let f = smoothstep(0.0, 1.0, inp.fade.clamp(0.0, 1.0));
-            let mut w = [
-                w_prev[0] + (w_cur[0] - w_prev[0]) * f,
-                w_prev[1] + (w_cur[1] - w_prev[1]) * f,
-                w_prev[2] + (w_cur[2] - w_prev[2]) * f,
-                w_prev[3] + (w_cur[3] - w_prev[3]) * f,
-            ];
-            let sum = w[0] + w[1] + w[2] + w[3];
-            if sum > 1e-5 {
-                for x in &mut w {
-                    *x /= sum;
-                }
-            }
-            w
-        } else {
-            w_cur
-        };
+        let weights_target = fade_weights_target(amount_target, inp.cur_classification, inp.prev_classification, inp.fade, inp.curve);
 
         // Detect Wait / Sleep / Fast Travel in-game clock jumps (>= 3 game minutes in one frame).
         let time_jumped = if let Some(prev_gh) = self.last_game_hours {
@@ -3318,18 +3483,34 @@ impl CloudAtmosphereState {
         let cloud_secs = inp.frozen_phase.unwrap_or(inp.real_secs + self.jump_offset_secs);
         self.cloud_secs = cloud_secs;
 
-        // Instant forced weather change (ForceWeather / --weather / worldspace switch):
-        // weather_id changed directly with no active fade (both before and now).
-        let instant_weather = inp.prev_id.is_none()
-            && self.last_prev_id.is_none()
-            && self.last_weather_id.is_some_and(|id| id != inp.weather_id);
+        // Instant forced weather change (ForceWeather / --weather / worldspace switch): the
+        // weather changed with no fade now, also one that cut a fade short (ForceWeather to a
+        // third weather mid-fade; the sky snapped while the clouds trailed it by 15-20 s), or
+        // the sky counted a change made at once (ForceWeather to the weather fading in:
+        // `SkyState::instant_changes`) [design, #5492].
+        let instant_weather = inp.prev_id.is_none() && self.last_weather_id.is_some_and(|id| id != inp.weather_id);
+        let counted = self.last_instant.is_some_and(|n| n != inp.instant_changes);
         let snap = !self.initialized
             || self.was_interior
             || inp.frozen_phase.is_some()
             || time_jumped
-            || instant_weather;
+            || instant_weather
+            || counted;
 
         let dt = inp.dt_secs.clamp(0.0, 0.25);
+        // In a fade (and its short tail) the fade sets the pace: the terms follow its blend
+        // closely ([`FADE_FOLLOW_TAU_SECS`]); otherwise today's ease. A snap ends any tail.
+        let fading = inp.prev_id.is_some() && inp.fade < 1.0;
+        self.follow_secs = if fading {
+            FADE_FOLLOW_TAIL_SECS
+        } else if snap {
+            0.0
+        } else {
+            (self.follow_secs - dt).max(0.0)
+        };
+        self.shaped = inp.curve > 0.0 && self.follow_secs > 0.0;
+        let tau = self.ease_tau();
+        let (max_rate, lift_max_rate) = self.max_rates();
         if snap {
             self.weights = weights_target;
             self.amount = amount_target;
@@ -3339,8 +3520,8 @@ impl CloudAtmosphereState {
                     *w,
                     target,
                     dt,
-                    WEATHER_SLEW_TAU_SECS,
-                    WEATHER_SLEW_MAX_RATE,
+                    tau,
+                    max_rate,
                 )
                 .max(0.0);
             }
@@ -3356,8 +3537,8 @@ impl CloudAtmosphereState {
                 self.amount,
                 amount_target,
                 dt,
-                WEATHER_SLEW_TAU_SECS,
-                WEATHER_SLEW_MAX_RATE,
+                tau,
+                max_rate,
             )
             .clamp(0.0, 1.0);
         }
@@ -3370,8 +3551,8 @@ impl CloudAtmosphereState {
                 self.total_lift,
                 lift_target,
                 dt,
-                WEATHER_SLEW_TAU_SECS,
-                LIFT_SLEW_MAX_RATE,
+                tau,
+                lift_max_rate,
             );
         }
 
@@ -3379,7 +3560,14 @@ impl CloudAtmosphereState {
         self.was_interior = false;
         self.snapped = snap;
         self.last_weather_id = Some(inp.weather_id);
-        self.last_prev_id = inp.prev_id;
+        self.last_instant = Some(inp.instant_changes);
+    }
+
+    /// The last [`Self::step`] snapped to its targets (ForceWeather, an interior exit, a wait or
+    /// a fast travel, a load): the ground shadow map snaps with it (cloud_shadows.rs
+    /// `ground_compose_due`, #5492).
+    pub(crate) fn snapped(&self) -> bool {
+        self.snapped
     }
 
     /// LAB `high`: ease [`Self::upper`] toward `target` (`None`: no cover composed, it holds) over
@@ -3389,10 +3577,67 @@ impl CloudAtmosphereState {
     pub(crate) fn ease_upper(&mut self, target: Option<f32>, dt_secs: f32) {
         let Some(target) = target.filter(|t| t.is_finite()).map(|t| t.clamp(0.0, 1.0)) else { return };
         let dt = dt_secs.clamp(0.0, 0.25);
+        let tau = self.ease_tau();
+        let max_rate = self.max_rates().0;
         self.upper = Some(match self.upper {
-            Some(u) if !self.snapped => slew_toward(u, target, dt, WEATHER_SLEW_TAU_SECS, WEATHER_SLEW_MAX_RATE).clamp(0.0, 1.0),
+            Some(u) if !self.snapped => slew_toward(u, target, dt, tau, max_rate).clamp(0.0, 1.0),
             _ => target,
         });
+    }
+
+    /// The eases' time constant now: [`FADE_FOLLOW_TAU_SECS`] in a weather fade and its tail
+    /// (the last [`Self::step`]'s), [`WEATHER_SLEW_TAU_SECS`] otherwise [design, #5492].
+    fn ease_tau(&self) -> f32 {
+        if self.follow_secs > 0.0 { FADE_FOLLOW_TAU_SECS } else { WEATHER_SLEW_TAU_SECS }
+    }
+
+    /// The eases' rate limits now (the weights, amount and high layer's; the lift's):
+    /// [`FADE_FOLLOW_MAX_RATE`] and [`FADE_FOLLOW_LIFT_MAX_RATE`] while the last [`Self::step`]
+    /// followed a fade on the shaped path, [`WEATHER_SLEW_MAX_RATE`] and [`LIFT_SLEW_MAX_RATE`]
+    /// otherwise [design, #5492].
+    fn max_rates(&self) -> (f32, f32) {
+        if self.shaped { (FADE_FOLLOW_MAX_RATE, FADE_FOLLOW_LIFT_MAX_RATE) } else { (WEATHER_SLEW_MAX_RATE, LIFT_SLEW_MAX_RATE) }
+    }
+}
+
+/// The cloud amount the atmosphere eases toward: the live weathers' own covers blended by the
+/// fade's weights this frame (`volumetric_clouds::blend_covers` over
+/// `CloudCoverOutput::contributors`, the amount the refined march draws and the weights
+/// `upper_layer_presence` takes), so it moves with the fade every frame. The composed
+/// `mean_cover` is recomposed only when a weight has moved by 1/64 (about every 1.9 s of a 120 s
+/// fade) and held through the first composition's wait, and at the 1 s follow those steps
+/// showed as pulses in the amount, the weights and the ground shadows [design, #5492]. Where a
+/// live weather's own cover is missing (no blend), the composed mean, as before.
+///
+/// With a curve (`curve`, [`fade_curve_for`]) the live weathers are weighted by the shaped amount
+/// share ([`shaped_contributors`]).
+#[cfg(test)]
+pub(crate) fn atmosphere_target_amount(sky: &crate::sky::SkyState, cover: &crate::cloud_shadows::CloudCoverOutput, curve: f32) -> f32 {
+    atmosphere_target(sky, cover, curve).0
+}
+
+/// [`atmosphere_target_amount`], and whether it is the composed mean (a live weather's own cover
+/// missing, or the covers not yet in the live weathers' order after a fade's end or turn).
+pub(crate) fn atmosphere_target(sky: &crate::sky::SkyState, cover: &crate::cloud_shadows::CloudCoverOutput, curve: f32) -> (f32, bool) {
+    let blended = crate::volumetric_clouds::blend_covers(shaped_contributors(sky, cover, curve), &cover.weathers);
+    (blended.map_or(cover.mean_cover, |b| b.amount).clamp(0.0, 1.0), blended.is_none())
+}
+
+/// `CloudCoverOutput::contributors` with, while a fade runs and no first cover is held, the live
+/// weights replaced by the incoming weather's shaped amount share ([`cloud_fade_shares`]) and its
+/// remainder: the amount and the high layer's presence take the shaped path [design, #5492]. As
+/// `contributors` exactly with `curve` 0.
+pub(crate) fn shaped_contributors(sky: &crate::sky::SkyState, cover: &crate::cloud_shadows::CloudCoverOutput, curve: f32) -> [(Option<u32>, f32); 2] {
+    let live = cover.contributors(sky);
+    if curve <= 0.0 || live != crate::cloud_shadows::live_weathers(sky) {
+        return live;
+    }
+    match sky.look.prev.as_ref().filter(|_| sky.look.fade < 1.0) {
+        Some(prev) => {
+            let share = cloud_fade_shares(sky.look.fade, sky.weather.classification, prev.classification, curve).0;
+            [(live[0].0, share), (live[1].0, 1.0 - share)]
+        }
+        None => live,
     }
 }
 
@@ -3403,10 +3648,28 @@ fn advance_cloud_atmosphere(
     mut state: ResMut<CloudAtmosphereState>,
 ) {
     let Some(sky) = sky else { return };
-    let target_amount = cover
-        .as_deref()
-        .and_then(|p| p.0.as_ref())
-        .map_or(state.amount, |c| c.mean_cover.clamp(0.0, 1.0));
+    let curve = fade_curve_for(&sky);
+    let composed = cover.as_deref().and_then(|p| p.0.as_ref());
+    let target = composed.map(|c| atmosphere_target(&sky, c, curve));
+    let target_amount = target.map_or(state.amount, |t| t.0);
+    // One line each time the target turns to or from the composed mean outdoors (#5492: the
+    // play-test snap of a rain-to-clear fade; a frame of the old order after the fade's end).
+    // At debug level: it turns at every fade's start and end, stretched or not.
+    if let (Some((_, from_mean)), Some(c), None) = (target, composed, sky.interior.as_ref()) {
+        if state.last_target.is_none_or(|(_, was)| was != from_mean) {
+            let fade = if sky.look.prev.is_some() { sky.look.fade } else { 1.0 };
+            let covers = c.weathers.map(|w| w.map(|w| (format!("{:08X}", w.id), w.mean)));
+            let live = shaped_contributors(&sky, c, curve).map(|(id, w)| (id.map(|id| format!("{id:08X}")), w));
+            if from_mean {
+                debug!("cloud archetypes: the amount's target from the composed mean cover {:.3} (a live weather's own cover missing or out of order; fade {fade:.3}, live {live:?}, covers {covers:?})", c.mean_cover);
+            } else {
+                debug!("cloud archetypes: the amount's target from the live weathers' own covers (fade {fade:.3}, live {live:?}, covers {covers:?})");
+            }
+        }
+    }
+    if let Some(t) = target {
+        state.last_target = Some(t);
+    }
     // Continuous through noon and midnight (`SkyState::clock_hours`): `days_passed * 24 + hour`
     // stepped a day on at the hour the game began (noon in a new game) and a day back at
     // midnight, each taken for a 24-hour wait (#7797). A script that writes the date moves this
@@ -3420,14 +3683,16 @@ fn advance_cloud_atmosphere(
         game_hours,
         interior: sky.interior.is_some(),
         weather_id: sky.weather.form_id,
-        prev_id: sky.prev.as_ref().map(|p| p.form_id),
-        fade: sky.fade,
+        prev_id: sky.look.prev.as_ref().map(|p| p.form_id),
+        fade: sky.look.fade,
         cur_classification: sky.weather.classification,
-        prev_classification: sky.prev.as_ref().map(|p| p.classification),
+        prev_classification: sky.look.prev.as_ref().map(|p| p.classification),
         target_amount,
+        instant_changes: sky.instant_changes,
+        curve,
     });
     if sky.interior.is_none() {
-        let upper = cover.as_deref().and_then(|p| p.0.as_ref()).and_then(|c| upper_layer_presence(&c.weathers, c.contributors(&sky)));
+        let upper = cover.as_deref().and_then(|p| p.0.as_ref()).and_then(|c| upper_layer_presence(&c.weathers, shaped_contributors(&sky, c, curve)));
         state.ease_upper(upper, time.delta_secs());
     }
 }
@@ -3495,6 +3760,33 @@ impl LightningStrikeState {
         self.was_flashing = is_flashing;
         self.pos.extend(1.0 / LIGHTNING_STRIKE_RADIUS)
     }
+}
+
+/// The cloud terms the amount line last named ([`update_cloud_archetype_uniform`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LoggedTerms {
+    amount: f32,
+    weights: [f32; 4],
+    /// The fade's twentieth (20 with none under way).
+    step: i32,
+}
+
+impl LoggedTerms {
+    /// A new line is due at `now`: the amount moved by more than 0.05; with `fine` (a stretched
+    /// fade, #5492) also the amount or a weight by more than 0.02, or the fade into another 5 %.
+    fn due(&self, now: &Self, fine: bool) -> bool {
+        let amount = (self.amount - now.amount).abs();
+        let weight = self.weights.iter().zip(&now.weights).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        amount > 0.05 || (fine && (amount > 0.02 || weight > 0.02 || self.step != now.step))
+    }
+}
+
+/// The cloud terms' line is logged finely ([`LoggedTerms::due`] with `fine`) only while a stretched
+/// drawn fade runs: `Look::stretched` stays as decided after its fade has ended (the fade's tail takes the
+/// shaped rates by it, [`fade_curve_for`]), and the finer lines went on through the steady sky
+/// after it [design, #5492].
+fn fine_terms_logging(sky: &crate::sky::SkyState) -> bool {
+    sky.look.stretched && sky.look.prev.is_some()
 }
 
 /// The sun's height (Bevy y of the unit direction toward it) at which the archetype clouds'
@@ -3573,8 +3865,9 @@ fn update_cloud_archetype_uniform(
     cam: Query<&GlobalTransform, With<crate::fly::FlyCam>>,
     time: Res<Time>,
     mut out: ResMut<MainCloudArchetype>,
-    mut logged_amount: Local<Option<f32>>,
+    mut logged_amount: Local<(Option<LoggedTerms>, Option<LoggedTerms>)>,
     mut lightning: Local<LightningStrikeState>,
+    march: Option<Res<CloudMarch>>,
 ) {
     let (Some(sky), Some(assets)) = (sky, assets) else {
         out.active = false;
@@ -3600,9 +3893,9 @@ fn update_cloud_archetype_uniform(
     } else {
         let mc = c.mean_cover.clamp(0.0, 1.0);
         let w_cur = lab_archetype_weights(mc, sky.weather.classification);
-        let w = if let Some(prev) = sky.prev.as_ref().filter(|_| sky.fade < 1.0) {
+        let w = if let Some(prev) = sky.look.prev.as_ref().filter(|_| sky.look.fade < 1.0) {
             let w_prev = lab_archetype_weights(mc, prev.classification);
-            let f = smoothstep(0.0, 1.0, sky.fade.clamp(0.0, 1.0));
+            let f = smoothstep(0.0, 1.0, sky.look.fade.clamp(0.0, 1.0));
             Vec4::new(
                 w_prev[0] + (w_cur[0] - w_prev[0]) * f,
                 w_prev[1] + (w_cur[1] - w_prev[1]) * f,
@@ -3725,20 +4018,46 @@ fn update_cloud_archetype_uniform(
     lab8[1] = lab8[1].clamp(0.45, 1.6);
     let edges = day_edges.uniform();
     // One line when the clouds first draw and whenever the amount has moved by more than 0.05:
-    // what the weather asks for and where the map is cut for it.
-    if logged_amount.is_none_or(|last| (last - amount).abs() > 0.05) {
-        *logged_amount = Some(amount);
-        info!(
-            "cloud archetypes: cloud amount {:.3}, weights fair {:.2} broken {:.2} overcast {:.2} storm {:.2}, threshold t {:.3} (map share above it {:.3}), window {:.3}",
+    // what the weather asks for and where the map is cut for it, with the weather fade's own
+    // fraction (1 with none under way) and the shaped path's curve in force (#5492). After a
+    // stretched fade began, finer: whenever the amount or a weight has moved by more than 0.02 and
+    // at every 5 % of the fade, with the amount's target, its source and the march drawing, so one
+    // run places a snap in the fade (the play-test fault of a rain-to-clear fade, #5492). The info
+    // lines keep main's rule (the amount moved by more than 0.05 since the last of them); the finer
+    // ones, 30 to 50 a stretched fade, are at debug level, and only while that fade runs
+    // ([`fine_terms_logging`]).
+    let fade = if sky.look.prev.is_some() { sky.look.fade } else { 1.0 };
+    let now_terms = LoggedTerms { amount, weights: weights.to_array(), step: (fade.clamp(0.0, 1.0) * 20.0).floor() as i32 };
+    let coarse = logged_amount.0.is_none_or(|last| last.due(&now_terms, false));
+    let fine = fine_terms_logging(&sky) && logged_amount.1.is_none_or(|last| last.due(&now_terms, true));
+    if coarse || fine {
+        logged_amount.1 = Some(now_terms);
+        if coarse {
+            logged_amount.0 = Some(now_terms);
+        }
+        let (target, from_mean) = atmo.as_deref().and_then(|s| s.last_target).unwrap_or((amount, false));
+        let line = format!(
+            "cloud archetypes: cloud amount {:.3} (fade {:.2}, curve {:.2}), weights fair {:.2} broken {:.2} overcast {:.2} storm {:.2}, threshold t {:.3} (map share above it {:.3}), window {:.3}; target {:.3}{}, {:?}, stretched {}",
             amount,
+            fade,
+            fade_curve_for(&sky),
             weights.x,
             weights.y,
             weights.z,
             weights.w,
             shape.t,
             1.0 - shape.t,
-            shape.window
+            shape.window,
+            target,
+            if from_mean { " (the composed mean)" } else { "" },
+            march.as_deref().copied().unwrap_or_default(),
+            sky.look.stretched
         );
+        if coarse {
+            info!("{line}");
+        } else {
+            debug!("{line}");
+        }
     }
 
     let (cam_xz, cam_fwd_xz) = cam
@@ -3779,7 +4098,11 @@ fn update_cloud_archetype_uniform(
         .unwrap_or(0.0);
     let lab15 = day_deal_terms(day_t, day_edges.dayvar);
     let (high_terms, high_l20) = high_layer_terms(&day_edges, upper, amount, lab15, cloud_secs);
-    let lab19 = day_edges.uniform_height() + Vec4::new(0.0, high_terms.x, high_terms.y, high_terms.z);
+    // The high layer and the cirrus veil fade out with the clouds over the amounts just above the
+    // march's cut ([`drawn_share`], #5492): the march stops there, and the refined march that
+    // takes over draws neither, so unfaded they went (or came) in one frame. 1 from 0.02 up.
+    let share = drawn_share(amount);
+    let lab19 = day_edges.uniform_height() + Vec4::new(0.0, high_terms.x * share, high_terms.y, high_terms.z);
     // LAB deckfog in lab20.w (0 at the off value).
     let lab20 = high_l20 + Vec4::new(0.0, 0.0, 0.0, day_edges.uniform_deck_fog());
     // LAB high: the day's form (0 with the layer off); underlight in y by the storm weight
@@ -3800,8 +4123,9 @@ fn update_cloud_archetype_uniform(
         light_dir: light_dir.extend(twilight_vis),
         sun_color: sun_rgb.extend(boil_clock),
         sky_upper: sky_upper.extend(1.0),
-        sky_horizon: sky_horizon.extend(cirrus_strength),
-        ground_bounce: ground_bounce.extend(density_mult * day_dens),
+        sky_horizon: sky_horizon.extend(cirrus_strength * share),
+        // Faded in over the amounts just above the march's cut ([`drawn_share`], #5492).
+        ground_bounce: ground_bounce.extend(density_mult * day_dens * share),
         flash: flash_rgb.extend(cloud_lab().overcast),
         flash_pos,
         wind: archetype_wind_at(c.drift, cloud_secs, day_world).extend(cloud_lab().detmip).extend(cloud_lab().sunset * cloud_graze_fade(sun_dir.y)),
@@ -4537,6 +4861,7 @@ mod tests {
         let lab = CloudLab { edges: EdgeLab::OFF, ..CloudLab::shipped() };
         assert_eq!((lab.dens, lab.stops, lab.window, lab.carve, lab.thr), (1.0, None, None, None, 0.0));
         assert_eq!((lab.bodywarp, lab.detmip, lab.sunset, lab.night, lab.overcast, lab.flash), (0.06, -1.0, 1.0, 1.0, 1.0, 0.0));
+        assert_eq!(lab.fadecurve, 1.0, "the shaped weather fade (#5492)");
         assert_eq!(lab.lab0, [2.0, 0.0, 1.0, 0.30]);
         assert_eq!(lab.lab1, [1.0, 0.80, 1.25, 0.30]);
         assert_eq!(lab.lab2, [0.55, 1.0, 0.45, -1.0]);
@@ -4620,6 +4945,7 @@ mod tests {
             ("night", |l| Some(l.night)),
             ("overcast", |l| Some(l.overcast)),
             ("flash", |l| Some(l.flash)),
+            ("fadecurve", |l| Some(l.fadecurve)),
             ("feather", |l| Some(l.edges.feather)),
             ("vapour", |l| Some(l.edges.vapour)),
             ("toe", |l| Some(l.edges.toe)),
@@ -6185,10 +6511,69 @@ mod tests {
         assert_eq!(wrap_unit(0.25), 0.25);
     }
 
+    /// #5492: the cloud terms' finer lines (debug level) only while a stretched fade runs, not after
+    /// it, where `Look::stretched` stays as decided; main's coarser rule (info) is the amount alone.
+    #[test]
+    fn the_fine_cloud_lines_only_in_a_stretched_fade() {
+        use fnv_world::sky::Weather;
+        let mut sky = crate::sky::SkyState::default();
+        (sky.look.stretched, sky.look.prev) = (true, Some(Weather { form_id: 1, ..Default::default() }));
+        assert!(fine_terms_logging(&sky), "a stretched fade");
+        sky.look.prev = None;
+        assert!(sky.look.stretched && !fine_terms_logging(&sky), "its fade over, the stretch kept: no finer lines");
+        (sky.look.stretched, sky.look.prev) = (false, Some(Weather { form_id: 1, ..Default::default() }));
+        assert!(!fine_terms_logging(&sky), "a fade not stretched");
+        let last = LoggedTerms { amount: 0.30, weights: [1.0, 0.0, 0.0, 0.0], step: 4 };
+        let now = LoggedTerms { amount: 0.33, weights: [0.97, 0.03, 0.0, 0.0], step: 5 };
+        assert!(!last.due(&now, false) && last.due(&now, true), "0.03: a fine line, no coarse one");
+        assert!(last.due(&LoggedTerms { amount: 0.36, ..now }, false), "0.06: a coarse line");
+    }
+
     /// #6078: the archetype march draws only when traced, with the archetype uniform active, the
     /// aerial LUT active (the trace's `NVF_AERIAL_LUT` variant) and an amount the shader draws;
     /// every other traced frame is the refined march's. Each consumer follows this one decision:
     /// the light volume is not swept and the cloud shadows take the archetype map only then.
+    /// #5492: the archetype clouds fade in over the amounts just above the march's cut, so the
+    /// march stopping at [`MIN_DRAWN_AMOUNT`] cuts nothing visible; at and above
+    /// [`HANDOVER_AMOUNT`] (the shape's floor) they are drawn whole, as before. The share reaches
+    /// what is drawn: the uniform's cloud density (`ground_bounce.w`, which the march, the IBL and
+    /// the shadow field scale by), the cirrus veil (`sky_horizon.w`) and the high layer (`lab19.y`)
+    /// in `update_cloud_archetype_uniform`, and the published ground shadow's strength in
+    /// cloud_shadows.rs `override_archetype_cloud_shadows` (read from the source: the systems need
+    /// the baked volumes and the GPU's images to run).
+    #[test]
+    fn the_archetype_clouds_fade_out_before_the_march_stops() {
+        assert_eq!((drawn_share(0.0), drawn_share(MIN_DRAWN_AMOUNT), drawn_share(f32::NAN)), (0.0, 0.0, 0.0));
+        assert_eq!((drawn_share(HANDOVER_AMOUNT), drawn_share(0.289), drawn_share(1.0)), (1.0, 1.0, 1.0));
+        let mut last = 0.0f32;
+        for i in 0..=100 {
+            let share = drawn_share(MIN_DRAWN_AMOUNT + (HANDOVER_AMOUNT - MIN_DRAWN_AMOUNT) * i as f32 / 100.0);
+            assert!(share >= last && share - last < 0.02, "smooth and rising: {last} -> {share}");
+            last = share;
+        }
+        // Below the floor the shape no longer thins with the amount: the fade is what thins it.
+        let fair = [1.0, 0.0, 0.0, 0.0];
+        assert_eq!(shape_params(fair, 0.004).t, shape_params(fair, HANDOVER_AMOUNT).t);
+        // The wiring, each system's own body (to its closing brace at the line's start).
+        let body = |src: &'static str, start: &str| {
+            let src = src.replace('\r', "");
+            let from = src.find(start).unwrap_or_else(|| panic!("{start}"));
+            let len = src[from..].find("\n}\n").expect("its end");
+            src[from..from + len].to_string()
+        };
+        let uniform = body(include_str!("cloud_archetypes.rs"), "fn update_cloud_archetype_uniform(");
+        for term in [
+            "let share = drawn_share(amount);",
+            "Vec4::new(0.0, high_terms.x * share, high_terms.y, high_terms.z)",
+            "sky_horizon: sky_horizon.extend(cirrus_strength * share),",
+            "ground_bounce: ground_bounce.extend(density_mult * day_dens * share),",
+        ] {
+            assert!(uniform.contains(term), "the uniform: {term}");
+        }
+        let shadows = body(include_str!("cloud_shadows.rs"), "pub(crate) fn override_archetype_cloud_shadows(");
+        assert!(shadows.contains("* crate::cloud_archetypes::drawn_share(mean_cover),"), "the ground shadow's strength");
+    }
+
     #[test]
     fn the_march_that_draws_decides_the_cloud_shadow_source() {
         use CloudMarch::*;
@@ -6391,6 +6776,8 @@ mod tests {
             cur_classification: 1,
             prev_classification: None,
             target_amount: 0.29,
+            instant_changes: 0,
+            curve: 0.0,
         };
         s.step(base);
         let secs0 = s.cloud_secs;
@@ -6460,6 +6847,8 @@ mod tests {
             cur_classification: 1,
             prev_classification: None,
             target_amount: 0.3,
+            instant_changes: 0,
+            curve: 0.0,
         };
         // Walk `fine` from `c` by `hours` in steps of 0.02 h (1.2 game minutes, under the 3 a
         // jump takes); every step must move the clock by the step and the drift by nothing.
@@ -6564,6 +6953,8 @@ mod tests {
                 cur_classification: 1,
                 prev_classification: None,
                 target_amount: 0.3,
+                instant_changes: 0,
+                curve: 0.0,
             };
             s.follow_clock_source(sky.clock_source());
             s.step(base);
@@ -6671,6 +7062,8 @@ mod tests {
             cur_classification: 1, // Pleasant clear
             prev_classification: None,
             target_amount: 0.28,
+            instant_changes: 0,
+            curve: 0.0,
         };
         s.step(clear);
         assert!(s.weights[0] > 0.85, "starts clear: {:?}", s.weights);
@@ -6746,6 +7139,232 @@ mod tests {
         );
     }
 
+    /// #5492: through a fade as long as a stretched one (105 s), on the plain path (curve 0, the
+    /// fade's own fraction; the shaped path a stretch brings is `a_shaped_fade_ends_at_the_target`'s
+    /// and `reversing_a_shaped_fade_is_continuous`'s), the eased terms move with the fade:
+    /// the amount, the weights, the lift and the high layer stay within a second or so of the
+    /// fade's own blend all the way (never ahead of it), are within that at the fade's end, and
+    /// settle on the new weather a few seconds after; not on a clock of their own. The amount's
+    /// target is taken as the game takes it ([`atmosphere_target_amount`]) from a cover as the
+    /// producer publishes it: the incoming weather's own cover missing for the first 1.5 s (the
+    /// outgoing one held, `settling`), the composed mean recomposed only at each 1/64 of the
+    /// fade; the target is the per-frame blend all the same, and the amount rises without pulses.
+    #[test]
+    fn the_cloud_terms_follow_a_fade_as_long_as_a_stretched_one() {
+        use crate::cloud_shadows::{CloudCoverOutput, WeatherCover};
+        use fnv_world::sky::Weather;
+        const FADE_SECS: f32 = 105.0;
+        const DT: f32 = 1.0 / 60.0;
+        const HOLD_SECS: f32 = 1.5;
+        const CLEAR: u32 = 10;
+        const RAIN: u32 = 20;
+        let (clear_amount, rain_amount) = (0.28f32, 0.85f32);
+        let own = |id: u32, mean: f32| WeatherCover { id, mean, shares: [mean, 0.0, 0.0, 0.0] };
+        let mut sky = crate::sky::SkyState::default();
+        sky.weather = Weather { form_id: RAIN, classification: 4, ..Default::default() };
+        sky.look.prev = Some(Weather { form_id: CLEAR, classification: 1, ..Default::default() });
+        let mut cover = CloudCoverOutput {
+            settling: Some((RAIN, CLEAR)),
+            uv_scale: Vec2::splat(1.0 / crate::cloud_shadows::REPEAT_UNITS),
+            drift: [0.0; 2],
+            plane_height: 20_000.0,
+            mean_cover: clear_amount,
+            layer_cover: [[0.0; 4], [clear_amount, 0.0, 0.0, 0.0]],
+            layer_weathers: [Some(RAIN), Some(CLEAR)],
+            weathers: [None, Some(own(CLEAR, clear_amount))],
+            left_out: Vec::new(),
+        };
+        let mut s = CloudAtmosphereState::default();
+        let base = AtmosphereInput {
+            real_secs: 0.0,
+            dt_secs: DT,
+            frozen_phase: None,
+            game_hours: 15.0,
+            interior: false,
+            weather_id: CLEAR,
+            prev_id: None,
+            fade: 1.0,
+            cur_classification: 1,
+            prev_classification: None,
+            target_amount: clear_amount,
+            instant_changes: 0,
+            curve: 0.0,
+        };
+        s.step(base);
+        s.ease_upper(Some(0.4), DT);
+        // The weights' blend at the fade's own amount, as `step` takes it (no curve here).
+        let weights_target = |amount: f32, fade: f32| fade_weights_target(amount, 4, Some(1), fade, 0.0);
+        let frames = (FADE_SECS / DT).round() as u32;
+        let ramp = (rain_amount - clear_amount) / FADE_SECS * DT;
+        let (mut worst_amount, mut worst_weight, mut worst_lift, mut worst_upper) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let (mut composed_at, mut least_rise, mut most_rise) = (0.0f32, f32::MAX, 0.0f32);
+        for frame in 1..=frames + (FADE_FOLLOW_TAIL_SECS / DT) as u32 {
+            let t = frame as f32 * DT;
+            let fade = (frame as f32 / frames as f32).min(1.0);
+            sky.look.fade = fade;
+            if fade >= 1.0 {
+                sky.look.prev = None;
+            }
+            // The producer: the incoming cover lands after the hold; the composed mean moves only
+            // at each 1/64 of weight.
+            if t >= HOLD_SECS {
+                cover.settling = None;
+                cover.weathers = if sky.look.prev.is_some() { [Some(own(RAIN, rain_amount)), Some(own(CLEAR, clear_amount))] } else { [Some(own(RAIN, rain_amount)), None] };
+                if (fade - composed_at).abs() >= 1.0 / 64.0 || fade >= 1.0 {
+                    composed_at = fade;
+                    cover.mean_cover = clear_amount + (rain_amount - clear_amount) * composed_at;
+                }
+            }
+            let target_amount = atmosphere_target_amount(&sky, &cover, 0.0);
+            let blend = clear_amount + (rain_amount - clear_amount) * fade;
+            if t >= HOLD_SECS {
+                assert!((target_amount - blend).abs() < 1e-5, "the per-frame blend, not the composed step: {target_amount} against {blend}");
+            } else {
+                assert_eq!(target_amount, clear_amount, "the outgoing cover held while the incoming one is composed");
+            }
+            let before = s.amount;
+            s.step(AtmosphereInput {
+                real_secs: f64::from(t),
+                game_hours: 15.0 + f64::from(t) * 30.0 / 3600.0,
+                weather_id: RAIN,
+                prev_id: sky.look.prev.as_ref().map(|p| p.form_id),
+                fade,
+                cur_classification: 4,
+                prev_classification: sky.look.prev.as_ref().map(|p| p.classification),
+                target_amount,
+                ..base
+            });
+            let upper = 0.4 + (0.1 - 0.4) * fade;
+            s.ease_upper(Some(upper), DT);
+            if frame > frames {
+                continue;
+            }
+            if frame == frames {
+                assert!((s.amount - rain_amount).abs() < 0.01, "at the fade's end: {}", s.amount);
+            }
+            let w = weights_target(blend, fade);
+            let lift = cloud_lift(w, cloud_lab().edges.storm);
+            assert!(s.amount <= blend + 1e-5, "the amount never ahead of the fade: {} against {blend}", s.amount);
+            worst_amount = worst_amount.max((s.amount - blend).abs());
+            worst_weight = s.weights.iter().zip(&w).map(|(a, b)| (a - b).abs()).fold(worst_weight, f32::max);
+            worst_lift = worst_lift.max((s.total_lift - lift).abs());
+            worst_upper = worst_upper.max((s.upper.unwrap() - upper).abs());
+            if frame > frames / 5 && frame < frames * 4 / 5 {
+                let rise = (s.amount - before) / ramp;
+                (least_rise, most_rise) = (least_rise.min(rise), most_rise.max(rise));
+            }
+        }
+        // A second or so behind (worked out of the same rules: amount 0.008 with the hold, weights
+        // 0.029, whose target moves at up to 0.03 a second with the amount and the fade together,
+        // lift 255 units, its own second on top of the weights', high layer 0.003; at the old nine
+        // seconds 0.05, 0.23, 1,950 and 0.026).
+        assert!(worst_amount < 0.012, "amount trailed by {worst_amount}");
+        assert!(worst_weight < 0.04, "weights trailed by {worst_weight}");
+        assert!(worst_lift < 0.1 * FAIR_ALTITUDE_LIFT, "lift trailed by {worst_lift}");
+        assert!(worst_upper < 0.01, "high layer trailed by {worst_upper}");
+        // No pulses: in the middle of the fade every frame's rise is the fade's own (the composed
+        // mean's 1/64 steps at a 1 s follow would swing it from near nothing to twice that).
+        assert!(least_rise > 0.9 && most_rise < 1.1, "the amount's rise per frame over the ramp's: {least_rise}..{most_rise}");
+        // Settled after the tail.
+        let w_end = lab_archetype_weights(rain_amount, 4);
+        assert!((s.amount - rain_amount).abs() < 1e-3, "settled: {}", s.amount);
+        assert!(s.weights.iter().zip(&w_end).all(|(a, b)| (a - b).abs() < 2e-3), "{:?} against {w_end:?}", s.weights);
+        assert!((s.upper.unwrap() - 0.1).abs() < 1e-3);
+        // Then the plain nine-second ease again: a step of the target (a cover composed late) moves
+        // the amount by 0.2 (1 - e^(-DT / 9)), 0.00037, where the fade's second would take 0.00075.
+        let t = (frames + (FADE_FOLLOW_TAIL_SECS / DT) as u32 + 1) as f32 * DT;
+        let before = s.amount;
+        s.step(AtmosphereInput {
+            real_secs: f64::from(t),
+            game_hours: 15.0 + f64::from(t) * 30.0 / 3600.0,
+            weather_id: RAIN,
+            cur_classification: 4,
+            target_amount: rain_amount - 0.2,
+            ..base
+        });
+        assert!(before - s.amount > 0.0 && before - s.amount < 0.0005, "the nine-second ease: {before} -> {}", s.amount);
+    }
+
+    /// #5492: an instant change that cuts a fade short snaps the clouds with the sky: ForceWeather
+    /// to a third weather (the weather changes with no fade now), and to the weather fading in
+    /// (the sky counts it, `SkyState::instant_changes`); a fade that ends by itself does not snap,
+    /// and a snap ends the fade's follow at once.
+    #[test]
+    fn an_instant_change_in_a_fade_snaps_the_clouds() {
+        let base = AtmosphereInput {
+            real_secs: 0.0,
+            dt_secs: 1.0 / 60.0,
+            frozen_phase: None,
+            game_hours: 15.0,
+            interior: false,
+            weather_id: 10,
+            prev_id: None,
+            fade: 1.0,
+            cur_classification: 1,
+            prev_classification: None,
+            target_amount: 0.28,
+            instant_changes: 0,
+            curve: 0.0,
+        };
+        let mid_fade = || {
+            let mut s = CloudAtmosphereState::default();
+            s.step(base);
+            for k in 1..=60 {
+                let fade = k as f32 / 600.0;
+                s.step(AtmosphereInput { real_secs: f64::from(k as f32 / 60.0), weather_id: 20, prev_id: Some(10), fade, cur_classification: 4, prev_classification: Some(1), target_amount: 0.28 + 0.57 * fade, ..base });
+            }
+            assert!(s.follow_secs > 0.0 && s.amount < 0.4);
+            s
+        };
+        let at = AtmosphereInput { real_secs: 1.1, weather_id: 30, cur_classification: 2, target_amount: 0.7, ..base };
+        let mut s = mid_fade();
+        s.step(at);
+        assert!(s.snapped && s.amount == 0.7 && s.follow_secs == 0.0, "ForceWeather to a third weather: {} {}", s.amount, s.follow_secs);
+        let mut s = mid_fade();
+        s.step(AtmosphereInput { weather_id: 20, cur_classification: 4, target_amount: 0.85, instant_changes: 1, ..at });
+        assert!(s.snapped && s.amount == 0.85, "ForceWeather to the weather fading in: {}", s.amount);
+        let mut s = mid_fade();
+        s.step(AtmosphereInput { weather_id: 20, cur_classification: 4, target_amount: 0.85, ..at });
+        assert!(!s.snapped && s.amount < 0.4, "a fade's own end eases on: {}", s.amount);
+    }
+
+    /// #5492: the shaped path's shares are monotone in the fade, 0 at its start and 1 at its end,
+    /// for gathering, clearing and blends of the curve; at curve 0 they are the linear path's
+    /// exactly (`(fade, smoothstep(fade))`); two weathers alike in deck share stay linear; the
+    /// default is the shaped path, also without a lab.
+    #[test]
+    fn the_fade_curve_is_monotone_and_ends_at_0_and_1() {
+        assert_eq!(CloudLab::shipped().fadecurve, 1.0);
+        assert_eq!(cloud_lab_from(None).fadecurve, 1.0);
+        let mut lab = CloudLab::shipped();
+        lab.apply("fadecurve=3");
+        assert_eq!(lab.fadecurve, 1.0, "held to 0..1");
+        for (cur, prev) in [(4u8, 1u8), (1, 4), (2, 1), (1, 2), (1, 1)] {
+            for k in [0.0f32, 0.25, 0.5, 1.0] {
+                assert_eq!(cloud_fade_shares(0.0, cur, prev, k), (0.0, 0.0), "{cur} {prev} {k}");
+                let end = cloud_fade_shares(1.0, cur, prev, k);
+                assert!((end.0 - 1.0).abs() < 1e-6 && (end.1 - 1.0).abs() < 1e-6, "{cur} {prev} {k}: {end:?}");
+                let mut last = (0.0f32, 0.0f32);
+                for i in 1..=400 {
+                    let u = i as f32 / 400.0;
+                    let now = cloud_fade_shares(u, cur, prev, k);
+                    assert!(now.0 >= last.0 - 1e-6 && now.1 >= last.1 - 1e-6, "monotone: {cur} {prev} {k} at {u}: {last:?} -> {now:?}");
+                    if k == 0.0 || cur == prev {
+                        assert_eq!(now, (u, smoothstep(0.0, 1.0, u)), "the linear path exactly");
+                    }
+                    last = now;
+                }
+            }
+        }
+        // Gathering holds the deck back (a fifth in: 0.006 of the weights, against 0.104), clearing
+        // gives it up early (the mirror).
+        let g = cloud_fade_shares(0.2, 4, 1, 1.0);
+        assert!(g.1 < 0.01 && g.0 < 0.2, "{g:?}");
+        let c = cloud_fade_shares(0.2, 1, 4, 1.0);
+        assert!(c.1 > 0.5 && c.0 > 0.2, "{c:?}");
+        assert!(cloud_fade_shares(f32::NAN, 4, 1, 1.0) == (1.0, 1.0) && cloud_fade_shares(0.3, 4, 1, f32::NAN) == (0.3, smoothstep(0.0, 1.0, 0.3)));
+    }
+
     /// #5492: the overcast and storm deck's share of the clouds' extinction (the shaders'
     /// `arch_deck_gain`) fades to 0 at the weight under which the march, the shadow field and the
     /// IBL skip the deck. Before, the share was the weight itself down to that cut, 0.005 of an
@@ -6761,12 +7380,15 @@ mod tests {
     /// weather change left behind for good, the eased weights never reaching 0). After a 30 s
     /// change from storm to overcast the storm layer's gate closes within 70 s of its start. The
     /// CPU ground shadow map, the fourth consumer, takes the deck by the same function and gates
-    /// ([`deck_gain`], [`ground_deck_weights`]).
+    /// ([`deck_gain`], [`ground_deck_weights`]). The shaped path (#5492: [`fade_weights_target`] on
+    /// the curve a stretched fade takes) clears the deck late in the fade, and the share glides
+    /// there too, where the old one stepped by the cut.
     #[test]
     fn the_deck_fades_out_at_its_cut() {
         const CUT: f32 = DECK_CUT;
         const FULL: f32 = DECK_FULL;
         let gain = deck_gain;
+        let old = |w: f32| if w > CUT { w } else { 0.0 };
         assert_eq!(gain(0.0), 0.0);
         assert_eq!(gain(CUT), 0.0);
         for i in 0..=1000 {
@@ -6776,15 +7398,16 @@ mod tests {
                 assert_eq!(gain(w), w, "a steady deck as before: {w}");
             }
         }
-        // Continuous and monotone in the weight across the cut (the old share, the weight itself
-        // down to the cut, stepped by the cut there).
-        let mut last = 0.0f32;
+        // Continuous and monotone in the weight across the cut (the old share steps by the cut).
+        let (mut last, mut last_old, mut old_step) = (0.0f32, 0.0f32, 0.0f32);
         for i in 0..=4000 {
             let w = i as f32 * 1e-5;
-            let g = gain(w);
+            let (g, o) = (gain(w), old(w));
             assert!(g >= last && g - last < 1e-4, "at {w}: {last} -> {g}");
-            last = g;
+            old_step = old_step.max(o - last_old);
+            (last, last_old) = (g, o);
         }
+        assert!(old_step >= CUT - 1e-4, "the old share stepped: {old_step}");
         // This branch's clearing path: rain (rainy, 0.88) to clear (pleasant, 0.29) over a 30 s fade,
         // the weights eased by `step`, then the clear sky until the deck is gone. Where the deck's
         // weight is in the eased band (under 0.02) the share moves under 0.001 a frame (the old one
@@ -6802,6 +7425,9 @@ mod tests {
             cur_classification: 4,
             prev_classification: None,
             target_amount: 0.88,
+            instant_changes: 0,
+            // The plain path (no stretch, the fade's own fraction).
+            curve: 0.0,
         };
         let mut s = CloudAtmosphereState::default();
         s.step(rain);
@@ -6837,17 +7463,23 @@ mod tests {
         // A layer a weather change leaves behind: a storm (rainy, 0.88: the storm layer alone at
         // the shipped rainstorm) turning overcast (cloudy, 0.88) over 30 s. The deck stays whole;
         // the storm's weight, eased, never reaches 0, so a gate at `> 0.0` read its map on every
-        // deck sample for good. Gated on its share of the deck it closes some 35 s after the fade
-        // ends (65 s in the f64 model of `step`); dropping it then moves the deck's normalised cover
+        // deck sample for good. Gated on its share of the deck it closes near the fade's end
+        // (about 30.2 s in an f64 model of `step`, which follows a fade at FADE_FOLLOW_TAU_SECS; 65 s
+        // with the 9 s ease alone); dropping it then moves the deck's normalised cover
         // by its share times a map value in 0..1, so by less than the gate.
         const LAYER_CUT: f32 = 0.005;
         let mut s = CloudAtmosphereState::default();
         s.step(rain);
         assert!(s.weights[3] > 0.9, "a storm deck: {:?}", s.weights);
-        let mut closed = None;
+        let (mut closed, mut target_closed) = (None, None);
         for frame in 1..=(240 * 60) {
             let t = frame as f32 * dt;
             let fade = (t / 30.0).min(1.0);
+            // The weights `step` eases toward this frame (the plain path, as `rain.curve`).
+            let target = fade_weights_target(rain.target_amount, 2, (fade < 1.0).then_some(4), fade, 0.0);
+            if target_closed.is_none() && target[3] <= LAYER_CUT * (target[2] + target[3]) {
+                target_closed = Some(t);
+            }
             s.step(AtmosphereInput {
                 real_secs: f64::from(t),
                 weather_id: 30,
@@ -6863,8 +7495,45 @@ mod tests {
             }
         }
         let closed = closed.expect("the storm layer's gate closes");
-        assert!(closed > 30.0 && closed < 70.0, "the storm layer's gate closes at {closed} s");
+        let target_closed = target_closed.expect("the target's storm share passes the gate in the fade");
+        // What the bound means under the follow, whatever FADE_FOLLOW_TAU_SECS is tuned to: the eased
+        // storm share trails its target (an ease toward a falling target never passes it), so the
+        // gate closes no earlier than the target's own share does (in the fade's last tenth, the
+        // smoothstep's tail); and the follow closes the rest within its tail after the fade's end
+        // (FADE_FOLLOW_TAIL_SECS, e^-3 of the lag at FADE_FOLLOW_TAU_SECS), not on the 9 s ease; and
+        // before 70 s whatever the constants. A bare `closed > 30.0` held by 0.2 s only at a 1 s
+        // follow and would fail at 0.85 s, guarding nothing.
+        assert!(target_closed > 27.0, "the target closes in the fade's last tenth: {target_closed} s");
+        assert!(closed >= target_closed, "the gate closes at {closed} s, not before its target ({target_closed} s)");
+        let follow_bound = 30.0 + FADE_FOLLOW_TAIL_SECS;
+        // The tail outlasts the follow's time constant.
+        const { assert!(FADE_FOLLOW_TAU_SECS < FADE_FOLLOW_TAIL_SECS) };
+        assert!(closed <= follow_bound && closed < 70.0, "the storm layer's gate closes at {closed} s, after {follow_bound} s");
         assert!(s.weights[3] > 0.0, "the eased storm weight is not 0 after 240 s: {:?}", s.weights);
+        // The real clearing path, rain (rainy) to clear (pleasant), the amount from 0.88 to 0.29 on
+        // its shaped share: the deck weight passes the cut late in the fade, and the share glides.
+        let (rain_cls, clear_cls) = (4u8, 1u8);
+        let deck_at = |u: f32| {
+            let amount = 0.88 + (0.29 - 0.88) * cloud_fade_shares(u, clear_cls, rain_cls, 1.0).0;
+            let w = fade_weights_target(amount, clear_cls, Some(rain_cls), u, 1.0);
+            w[2] + w[3]
+        };
+        let (mut crossed, mut max_new, mut max_old) = (None, 0.0f32, 0.0f32);
+        let mut prev = deck_at(0.5);
+        for i in 1..=1000 {
+            let u = 0.5 + 0.5 * i as f32 / 1000.0;
+            let now = deck_at(u);
+            if prev > CUT && now <= CUT {
+                crossed = Some(u);
+            }
+            max_new = max_new.max((gain(prev) - gain(now)).abs());
+            max_old = max_old.max((old(prev) - old(now)).abs());
+            prev = now;
+        }
+        let at = crossed.expect("the deck weight passes the cut in the fade's second half");
+        assert!((0.6..0.95).contains(&at), "late in the fade: {at}");
+        assert!(max_old >= CUT - 1e-3, "the old share stepped there: {max_old}");
+        assert!(max_new < 1e-3, "the share glides: {max_new}");
         // The three shaders: the same function and cut, the deck's share through it, and each of the
         // deck's layers read while its share of the deck is over the layer cut.
         let clean = |src: &'static str| src.replace('\r', "");
@@ -6924,6 +7593,203 @@ mod tests {
         assert!(!body.contains(".skip(2)"), "no raw deck weights");
     }
 
+    /// #5492: the shaped path only while the volume is drawn; otherwise the cloud terms take the
+    /// fade's own fraction, as before.
+    #[test]
+    fn the_fade_curve_needs_the_volume() {
+        let mut sky = crate::sky::SkyState::default();
+        assert_eq!(fade_curve_for(&sky), 0.0);
+        sky.look.stretched = true;
+        assert_eq!(fade_curve_for(&sky), cloud_lab().fadecurve);
+        // A script's transition time is not stretched: the linear path, with the sky.
+        sky.weather_visual_overrides.transition_seconds = Some(10.0);
+        assert_eq!(fade_curve_for(&sky), 0.0);
+    }
+
+    /// #5492: a shaped fade turned round where it stands (a region border crossed back: the sky's
+    /// fade becomes 1 - fade with the weathers swapped) moves neither the amount's target nor the
+    /// weights' share.
+    #[test]
+    fn reversing_a_shaped_fade_is_continuous() {
+        use crate::cloud_shadows::{CloudCoverOutput, WeatherCover};
+        use fnv_world::sky::Weather;
+        let (clear, rain) = (Weather { form_id: 10, classification: 1, ..Default::default() }, Weather { form_id: 20, classification: 4, ..Default::default() });
+        let own = |id: u32, mean: f32| Some(WeatherCover { id, mean, shares: [mean, 0.0, 0.0, 0.0] });
+        for u in [0.1f32, 0.3, 0.5, 0.77] {
+            let mut sky = crate::sky::SkyState::default();
+            (sky.weather, sky.look.prev, sky.look.fade) = (rain.clone(), Some(clear.clone()), u);
+            let cover = CloudCoverOutput {
+                settling: None,
+                uv_scale: Vec2::splat(1.0 / crate::cloud_shadows::REPEAT_UNITS),
+                drift: [0.0; 2],
+                plane_height: 20_000.0,
+                mean_cover: 0.5,
+                layer_cover: [[0.0; 4]; 2],
+                layer_weathers: [Some(20), Some(10)],
+                weathers: [own(20, 0.85), own(10, 0.28)],
+                left_out: Vec::new(),
+            };
+            let before = (atmosphere_target_amount(&sky, &cover, 1.0), cloud_fade_shares(u, 4, 1, 1.0).1);
+            (sky.weather, sky.look.prev, sky.look.fade) = (clear.clone(), Some(rain.clone()), 1.0 - u);
+            let turned = CloudCoverOutput { layer_weathers: [Some(10), Some(20)], weathers: [own(10, 0.28), own(20, 0.85)], ..cover.clone() };
+            let after = (atmosphere_target_amount(&sky, &turned, 1.0), 1.0 - cloud_fade_shares(1.0 - u, 1, 4, 1.0).1);
+            assert!((before.0 - after.0).abs() < 1e-5 && (before.1 - after.1).abs() < 1e-5, "at {u}: {before:?} -> {after:?}");
+        }
+    }
+
+    /// #5492: on the shaped path a 105 s fair-to-rain fade holds the deck back (a fifth in, its share
+    /// of the weights is near nothing where the linear path had a milky tenth), keeps the amount
+    /// within a second of its shaped target, and ends on the new weather.
+    #[test]
+    fn a_shaped_fade_ends_at_the_target() {
+        use crate::cloud_shadows::{CloudCoverOutput, WeatherCover};
+        use fnv_world::sky::Weather;
+        const DT: f32 = 1.0 / 60.0;
+        let own = |id: u32, mean: f32| Some(WeatherCover { id, mean, shares: [mean, 0.0, 0.0, 0.0] });
+        let mut sky = crate::sky::SkyState::default();
+        sky.look.stretched = true;
+        sky.weather = Weather { form_id: 20, classification: 4, ..Default::default() };
+        sky.look.prev = Some(Weather { form_id: 10, classification: 1, ..Default::default() });
+        let mut cover = CloudCoverOutput {
+            settling: None,
+            uv_scale: Vec2::splat(1.0 / crate::cloud_shadows::REPEAT_UNITS),
+            drift: [0.0; 2],
+            plane_height: 20_000.0,
+            mean_cover: 0.28,
+            layer_cover: [[0.0; 4]; 2],
+            layer_weathers: [Some(20), Some(10)],
+            weathers: [own(20, 0.85), own(10, 0.28)],
+            left_out: Vec::new(),
+        };
+        let base = AtmosphereInput {
+            real_secs: 0.0,
+            dt_secs: DT,
+            frozen_phase: None,
+            game_hours: 15.0,
+            interior: false,
+            weather_id: 10,
+            prev_id: None,
+            fade: 1.0,
+            cur_classification: 1,
+            prev_classification: None,
+            target_amount: 0.28,
+            instant_changes: 0,
+            curve: 1.0,
+        };
+        let mut s = CloudAtmosphereState::default();
+        s.step(base);
+        let frames = (105.0 / DT).round() as u32;
+        let mut worst_amount = 0.0f32;
+        for frame in 1..=frames + (FADE_FOLLOW_TAIL_SECS / DT) as u32 {
+            let t = frame as f32 * DT;
+            let fade = (frame as f32 / frames as f32).min(1.0);
+            sky.look.fade = fade;
+            if fade >= 1.0 {
+                sky.look.prev = None;
+                cover.weathers = [own(20, 0.85), None];
+            }
+            let target_amount = atmosphere_target_amount(&sky, &cover, fade_curve_for(&sky));
+            s.step(AtmosphereInput {
+                real_secs: f64::from(t),
+                game_hours: 15.0 + f64::from(t) * 30.0 / 3600.0,
+                weather_id: 20,
+                prev_id: sky.look.prev.as_ref().map(|p| p.form_id),
+                fade,
+                cur_classification: 4,
+                prev_classification: sky.look.prev.as_ref().map(|p| p.classification),
+                target_amount,
+                ..base
+            });
+            if frame <= frames {
+                let shaped = 0.28 + 0.57 * cloud_fade_shares(fade, 4, 1, 1.0).0;
+                assert!((target_amount - shaped).abs() < 1e-5, "the shaped target: {target_amount} against {shaped}");
+                worst_amount = worst_amount.max((s.amount - shaped).abs());
+            }
+            if frame == frames / 5 {
+                let deck = s.weights[2] + s.weights[3];
+                assert!(deck < 0.02, "a fifth in, the deck held back: {deck}");
+            }
+            if frame == frames {
+                assert!((s.amount - 0.85).abs() < 0.015, "at the fade's end: {}", s.amount);
+            }
+        }
+        assert!(worst_amount < 0.015, "the amount trailed its shaped target by {worst_amount}");
+        let w_end = lab_archetype_weights(0.85, 4);
+        assert!((s.amount - 0.85).abs() < 1e-3, "settled: {}", s.amount);
+        assert!(s.weights.iter().zip(&w_end).all(|(a, b)| (a - b).abs() < 5e-3), "{:?} against {w_end:?}", s.weights);
+    }
+
+    /// #5492, at the level the game runs: the real systems in order (`sky::fade_cadence`, which
+    /// reads the Volumetric clouds row and the archetype march's readiness, the fade taking the
+    /// stretch when SetWeather starts it, then `advance_cloud_atmosphere`, which takes the curve,
+    /// the cover and the fade) through 34.8 s of a 120 s fair-to-rain fade at 60 fps, the fade's
+    /// fraction 0.29 at the end. With the march ready (the shaped path, the default curve 1) the
+    /// deck holds back and the amount follows c^1.5; with it not (curve 0) the linear path: storm
+    /// about 0.16, amount about 0.45, as a run's log showed for both settings when the curve did
+    /// not take effect. The march drawn turning in the fade (the amount at the cut) moves nothing.
+    #[test]
+    fn the_running_systems_take_the_shaped_path_in_a_fade_started_stretched() {
+        use crate::cloud_shadows::{CloudCoverOutput, CloudCoverPublished, WeatherCover};
+        use crate::graphics::{Graphics, Preset};
+        use crate::volumetric_clouds::CloudVolumeShown;
+        use fnv_world::sky::Weather;
+        const DT: f32 = 1.0 / 60.0;
+        let own = |id: u32, mean: f32| Some(WeatherCover { id, mean, shares: [mean, 0.0, 0.0, 0.0] });
+        let run = |ready: bool| -> (f32, [f32; 4], bool) {
+            let mut sky = crate::sky::SkyState::default();
+            sky.weather = Weather { form_id: 10, classification: 1, ..Default::default() };
+            let mut app = App::new();
+            app.insert_resource(Graphics { volumetric_clouds: true, ..Graphics::preset(Preset::Vanilla) })
+                .insert_resource(CloudVolumeShown(true))
+                .insert_resource(CloudArchetypeReady(ready))
+                .insert_resource(sky)
+                .insert_resource(Time::<()>::default())
+                .insert_resource(CloudAtmosphereState::default())
+                .insert_resource(CloudCoverPublished(Some(CloudCoverOutput {
+                    settling: None,
+                    uv_scale: Vec2::splat(1.0 / crate::cloud_shadows::REPEAT_UNITS),
+                    drift: [0.0; 2],
+                    plane_height: 20_000.0,
+                    mean_cover: 0.28,
+                    layer_cover: [[0.0; 4]; 2],
+                    layer_weathers: [Some(10), None],
+                    weathers: [own(10, 0.28), None],
+                    left_out: Vec::new(),
+                })))
+                .add_systems(Update, (crate::sky::fade_cadence, advance_cloud_atmosphere).chain());
+            app.update();
+            // SetWeather to the rain weather: the fade starts.
+            app.world_mut().resource_mut::<crate::sky::SkyState>().script_weather(Weather { form_id: 20, classification: 4, ..Default::default() }, [None; 6], false, true);
+            {
+                let mut cover = app.world_mut().resource_mut::<CloudCoverPublished>();
+                let c = cover.0.as_mut().unwrap();
+                (c.weathers, c.layer_weathers) = ([own(20, 0.85), own(10, 0.28)], [Some(20), Some(10)]);
+            }
+            let frames = (34.8 / DT).round() as u32;
+            for frame in 1..=frames {
+                // The archetype march's readiness flickering in the fade does not turn the stretch.
+                app.world_mut().resource_mut::<CloudArchetypeReady>().0 = ready && frame % 7 != 0;
+                app.world_mut().resource_mut::<crate::sky::SkyState>().look.fade = frame as f32 * DT / 120.0;
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(DT));
+                app.update();
+            }
+            let stretched = app.world().resource::<crate::sky::SkyState>().look.stretched;
+            let s = app.world().resource::<CloudAtmosphereState>();
+            (s.amount, s.weights, stretched)
+        };
+        let (shaped_amount, shaped_w, stretched) = run(true);
+        assert!(stretched, "the march ready when the fade started: the fade stretched");
+        let (linear_amount, linear_w, plain) = run(false);
+        assert!(!plain);
+        let deck = |w: [f32; 4]| w[2] + w[3];
+        // The model at fade 0.29: shaped amount 0.28 + 0.57 * 0.29^1.5 = 0.369 and deck about 0.01;
+        // linear amount 0.445 and storm about 0.16 (each a second behind its target).
+        assert!(shaped_amount > 0.34 && shaped_amount < 0.385, "shaped amount: {shaped_amount}");
+        assert!(deck(shaped_w) < 0.03, "shaped: the deck held back: {shaped_w:?}");
+        assert!(linear_amount > 0.42 && linear_amount < 0.46, "linear amount: {linear_amount}");
+        assert!(linear_w[3] > 0.12 && linear_w[3] < 0.2, "linear: the storm share as the run logged: {linear_w:?}");
+    }
+
     #[test]
     fn mod_wthr_contract_handles_cloudless_sparse_stylized_and_storm_inputs() {
         // 1. Cloudless / Clarity-style mod weather (amount == 0.0): valid weights.
@@ -6948,6 +7814,8 @@ mod tests {
             cur_classification: 1,
             prev_classification: None,
             target_amount: 0.25,
+            instant_changes: 0,
+            curve: 0.0,
         });
         s.step(AtmosphereInput {
             real_secs: 0.016,
@@ -6961,6 +7829,8 @@ mod tests {
             cur_classification: 4,
             prev_classification: None,
             target_amount: 0.88,
+            instant_changes: 0,
+            curve: 0.0,
         });
         assert!(
             (s.amount - 0.88).abs() < 1e-4 && s.weights[3] > 0.45,
