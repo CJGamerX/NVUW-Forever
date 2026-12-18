@@ -327,6 +327,9 @@ impl RewardLedger {
     }
 }
 
+/// One quest's taken rewards: the host's stage when they were taken, and the `(xp, caps)` pairs.
+type TakenAt = (Option<i32>, BTreeSet<(u32, i32)>);
+
 /// Per-session guard on a co-op guest against taking the same host quest reward twice
 /// within one completion (for example, a live broadcast delivery followed by a `Returns`
 /// catch-up replay after a `LOADING_CAP` pause or transient disconnect).
@@ -339,7 +342,7 @@ impl RewardLedger {
 pub struct TakenRewards {
     /// For each quest, the host's stage when its current completion's rewards were taken,
     /// and the `(xp, caps)` pairs already taken at that stage.
-    by_quest: BTreeMap<FormId, (Option<i32>, BTreeSet<(u32, i32)>)>,
+    by_quest: BTreeMap<FormId, TakenAt>,
 }
 
 impl TakenRewards {
