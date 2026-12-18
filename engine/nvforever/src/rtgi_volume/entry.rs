@@ -173,7 +173,7 @@ pub(crate) fn add(app: &mut App) {
     if again {
         info!("rtgi entry: test aid {AGAIN_AID}: the first travel's visit is travelled into again while its room is solved");
     }
-    app.insert_resource(Entry { visits, worker: Worker::default(), link: link.clone(), budget, taken: None, again: again.then_some(None), travelled: None, mode: Mode::default(), fading: None, remove: None, shown: None })
+    app.init_resource::<Arrival>().insert_resource(Entry { visits, worker: Worker::default(), link: link.clone(), budget, taken: None, again: again.then_some(None), travelled: None, mode: Mode::default(), fading: None, remove: None, shown: None })
         .add_systems(Last, (entry.before(nvf_play::loading::LoadingFinish), uncovered.after(nvf_play::loading::LoadingFinish)));
     // F8 and the debug line, a developer's: only in a build with the aids.
     if crate::dev_aids::ON {
@@ -285,6 +285,32 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
+/// A New Game intro and a seamless swap do not raise a start or travel screen (#8339).
+/// They grant the destination a bounded opportunity to bind its warm texture, without
+/// blocking play. Script startup can give that same room its first game token after the
+/// intro, so follow that one transition. A replacement game or trip never inherits it.
+#[derive(Resource, Default)]
+pub(super) struct Arrival {
+    visit: Option<(Place, Instant)>,
+}
+
+impl Arrival {
+    fn step(&mut self, here: Option<Place>, opening: bool, swapped: bool, now: Instant) {
+        self.visit = here.and_then(|p| {
+            if opening || swapped {
+                return Some((p, now + GIVE_UP));
+            }
+            let (old, until) = self.visit?;
+            let same = p.cell == old.cell && p.travels == old.travels && (old.game.is_none() || p.game == old.game);
+            (same && now < until).then_some((p, until))
+        });
+    }
+
+    pub(super) fn admits(&self, here: Option<Place>) -> bool {
+        self.visit.is_some_and(|(p, _)| Some(p) == here)
+    }
+}
+
 /// The travel messages, the live light and the visit's request, taken together (one system parameter).
 type TravelAndLight<'w, 's> = (MessageReader<'w, 's, nvf_play::Travel>, MessageWriter<'w, nvf_play::loading::TravelRequest>, Option<ResMut<'w, live::LiveLight>>, Option<ResMut<'w, RtgiRequest>>);
 /// Once a frame in `Last`, before the loading screen looks: the worker's result, then the visit's
@@ -293,6 +319,10 @@ type TravelAndLight<'w, 's> = (MessageReader<'w, 's, nvf_play::Travel>, MessageW
 fn entry(
     mut commands: Commands,
     mut entry: ResMut<Entry>,
+    mut arrival: ResMut<Arrival>,
+    menu: Option<Res<nvf_play::main_menu::MainMenu>>,
+    intro: Option<Res<nvf_play::intro::Intro>>,
+    staged: Option<Res<nvf_play::seamless::Staged>>,
     streamer: Option<Res<Streamer>>,
     script: Option<Res<nvf_play::script::ScriptState>>,
     mut loading: Option<ResMut<nvf_play::loading::Loading>>,
@@ -305,10 +335,17 @@ fn entry(
     if let Some(t) = travels.read().last() {
         e.travelled = Some(*t);
     }
-    let here = place(streamer.as_deref(), script.as_deref());
-    // A start's or a travel's screen up (not a cover's): what a stock light does with the request
-    // turns on it (visit.rs `Visit::stocked`).
+    // The menu hides a room whose script game has not started yet. Consuming that
+    // visit would leave it in Phase::Stock before the player chooses New Game.
     let screen = loading.as_deref().is_some_and(|l| l.starting() || l.travelling());
+    let in_menu = !screen && menu.as_deref().is_some_and(|m| m.open);
+    let here = place(streamer.as_deref(), script.as_deref()).filter(|_| !in_menu);
+    let opening = intro.as_deref().is_some_and(|i| i.holds_game() && !i.playing_script_film());
+    // Includes an immediate cut, where Staged::arrival_black() returns None.
+    let swapped = staged.as_deref().and_then(|s| s.crossing).is_some_and(|c| c.swapped.is_some() && c.drawn.is_none());
+    let destination = if screen || in_menu { None } else { here.or_else(|| super::exterior_place(streamer.as_deref(), script.as_deref(), world.as_deref())) };
+    arrival.step(destination, opening, swapped, Instant::now());
+    let arriving = arrival.admits(here);
     let before = e.visits.visit().copied();
     match e.worker.poll(here) {
         Polled::Done(Ok(report)) => e.result(report, screen, &mut commands),
@@ -326,14 +363,19 @@ fn entry(
     };
     let loaded = streamer.as_deref().is_some_and(|s| s.settled && s.loaded.contains_key(&INTERIOR));
     let now = Instant::now();
-    // The scripts and a save put back are waited for under the start's screen alone (a start or a
-    // load); a travel's screen does not wait for them.
+    // Under the intro, the scripts can stay held until the opening begins. Specialise
+    // the warm view while hidden but wait for the real game before taking its room.
     let starting = loading.as_deref().is_some_and(|l| l.starting());
+    let scripts = !(starting || arriving) || script.as_deref().is_none_or(|s| !s.loading() && !s.pending_game_waiting());
+    let prewarm = arriving && opening && !scripts && capability.as_ref().is_some_and(Result::is_ok);
+    if let Some(p) = here.filter(|p| prewarm && request.as_deref().is_none_or(|r| r.place() != *p)) {
+        commands.insert_resource(RtgiRequest::empty(p, WARM));
+    }
     let frame = Frame {
         now,
         here,
-        screen,
-        scripts: !starting || script.as_deref().is_none_or(|s| !s.loading() && !s.pending_game_waiting()),
+        screen: screen || arriving,
+        scripts,
         loaded,
         device: capability.as_ref().map(|c| c.as_ref().map(|_| ()).map_err(String::as_str)),
         room: loaded && streamer.as_deref().is_some_and(|s| s.spawning.is_empty()) && !e.worker.busy(),
@@ -391,11 +433,16 @@ fn entry(
 /// frame ([`Entry::removal`]); then a screen that came down in this frame before the visit was done
 /// leaves it the stock light in the same frame, before anything of a published volume is drawn
 /// uncovered; with the screen down the view keeps its bindings (visit.rs `Visit::stocked`).
-fn uncovered(mut commands: Commands, mut entry: ResMut<Entry>, mut loading: Option<ResMut<nvf_play::loading::Loading>>) {
+fn uncovered(mut commands: Commands, mut entry: ResMut<Entry>, mut loading: Option<ResMut<nvf_play::loading::Loading>>, arrival: Option<Res<Arrival>>) {
     let screen = loading.as_deref().is_some_and(|l| l.starting() || l.travelling());
     let e = &mut *entry;
     e.removal(screen, &mut commands);
     if screen {
+        return;
+    }
+    // An unscreened arrival waits for scripts, the room and the device only. As
+    // soon as the worker starts, lift immediately into the normal late fade.
+    if e.visits.visit().is_some_and(|v| matches!(v.phase, Phase::Unarmed | Phase::Armed) && arrival.as_deref().is_some_and(|a| a.admits(Some(v.place)))) {
         return;
     }
     if let Some(d) = e.visits.uncovered(Instant::now()) {
@@ -498,7 +545,8 @@ fn debug_line(mut commands: Commands, entry: Res<Entry>, light: Option<Res<live:
 /// What the screen waits for of the visit.
 fn tell(visits: &Visits, loading: Option<&mut nvf_play::loading::Loading>) {
     let Some(l) = loading else { return };
-    let wait = visits.wait();
+    // The intro and a seamless swap own their own timing. They never wait for RTGI.
+    let wait = if l.starting() || l.travelling() { visits.wait() } else { Wait::Nothing };
     let (busy, drawing) = (wait == Wait::Light, wait == Wait::Draw);
     if (l.rtgi_busy, l.rtgi_drawing) != (busy, drawing) {
         (l.rtgi_busy, l.rtgi_drawing) = (busy, drawing);

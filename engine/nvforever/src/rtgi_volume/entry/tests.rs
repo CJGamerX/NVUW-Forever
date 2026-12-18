@@ -50,6 +50,80 @@ fn stock(steps: &[Do]) -> Option<&str> {
     })
 }
 
+#[test]
+fn the_intro_grants_only_its_opening_room_and_the_first_script_game() {
+    let (now, place) = (Instant::now(), doc(0));
+    let pending = Place { game: None, ..place };
+    let mut arrival = super::Arrival::default();
+    arrival.step(Some(pending), false, false, now);
+    assert!(!arrival.admits(Some(pending)), "the room under the menu is not an arrival");
+    arrival.step(Some(pending), true, false, now);
+    assert!(arrival.admits(Some(pending)));
+    arrival.step(Some(pending), false, false, ms(now, 1));
+    arrival.step(Some(place), false, false, ms(now, 5));
+    assert!(arrival.admits(Some(place)), "scripts started after the intro released them");
+    assert!(!arrival.admits(Some(pending)));
+    let replacement = Place { game: Some(8), ..place };
+    arrival.step(Some(replacement), false, false, ms(now, 6));
+    assert!(!arrival.admits(Some(replacement)), "a loaded game cannot inherit the opening");
+}
+
+#[test]
+fn a_seamless_swap_can_warm_either_side_but_never_another_trip_or_a_refused_device() {
+    let now = Instant::now();
+    for p in [doc(1), Place { cell: 0x0000_7E57, ..doc(2) }] {
+        let mut arrival = super::Arrival::default();
+        arrival.step(Some(p), false, true, now);
+        arrival.step(Some(p), false, false, ms(now, 100));
+        let key = RtgiRequest::empty(p, WARM).key();
+        let state = Now { here: Some(p), hook: HookState::Installed, admission: Admission::Granted, open: arrival.admits(Some(p)), views: true, ended: None };
+        assert_eq!(plan(Some(key), &state, None), Plan::Bind { new: true });
+        let refused = Now { admission: Admission::Refused, ..state };
+        assert_eq!(plan(Some(key), &refused, None), Plan::Stock(super::super::plan::Why::Refused));
+        let next = Place { travels: p.travels + 1, ..p };
+        arrival.step(Some(next), false, false, ms(now, 110));
+        assert!(!arrival.admits(Some(next)));
+        arrival.step(Some(p), false, true, now);
+        arrival.step(Some(p), false, false, now + GIVE_UP);
+        assert!(!arrival.admits(Some(p)), "the arrival cannot leave admission open");
+    }
+}
+
+#[test]
+fn an_unscreened_arrival_waits_for_the_room_then_fades_without_holding_play() {
+    let (now, p) = (Instant::now(), doc(1));
+    let mut arrival = super::Arrival::default();
+    arrival.step(Some(p), false, true, now);
+    let mut v = visits();
+    let mut f = Frame { loaded: false, room: false, ..at(now, 0, Some(p)) };
+    assert!(v.frame(&f).is_empty());
+    let mut world = World::new();
+    world.insert_resource(entry_of(v));
+    world.insert_resource(arrival);
+    world.run_system_once(uncovered).unwrap();
+    assert_eq!(phase(&world.resource::<Entry>().visits), Some(Phase::Unarmed));
+    f.loaded = true;
+    assert_eq!(world.resource_mut::<Entry>().visits.frame(&f), [Do::Warm(p)]);
+    world.run_system_once(uncovered).unwrap();
+    assert_eq!(phase(&world.resource::<Entry>().visits), Some(Phase::Armed));
+    let mut idle = Loading::default();
+    super::tell(&world.resource::<Entry>().visits, Some(&mut idle));
+    assert!(!idle.rtgi_busy && !idle.rtgi_drawing);
+    f.room = true;
+    assert_eq!(world.resource_mut::<Entry>().visits.frame(&f), [Do::Take(p, now + GIVE_UP)]);
+    world.run_system_once(uncovered).unwrap();
+    let mut entry = world.resource_mut::<Entry>();
+    let v = &mut entry.visits;
+    assert_eq!((phase(v), v.wait()), (Some(Phase::Late), Wait::Nothing));
+    assert_eq!(v.solved(p, ms(now, 250)), Some(Admitted::Late { lifted: false }));
+    assert_eq!(v.level(ms(now, 250)), 0.0);
+    f.acked = Some((p, SOLVED));
+    f.now = ms(now, 300);
+    f.screen = false;
+    assert_eq!(v.frame(&f), [Do::Lit(p)]);
+    assert_eq!(v.level(ms(now, 300) + FADE), 1.0);
+}
+
 /// The whole way: armed, warmed, taken, published, drawn; the screen waits for the light up to the
 /// publication and for its draw after it.
 #[test]
@@ -811,7 +885,7 @@ fn the_render_worlds_end_of_the_light_ends_the_visit() {
     assert_eq!(stock(&steps), Some("the render world: Refused"));
 }
 
-/// A visit that begins with no start's or travel's screen up is never armed; one whose screen came
+/// A visit without a loading screen or arrival ticket is never armed; one whose screen came
 /// down first ends, in the frame it came down.
 #[test]
 fn no_screen_no_entry() {

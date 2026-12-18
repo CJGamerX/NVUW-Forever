@@ -126,7 +126,8 @@ pub(crate) enum Wait {
 pub(crate) struct Frame<'a> {
     pub(crate) now: Instant,
     pub(crate) here: Option<Place>,
-    /// A start's or a travel's screen is up, not a cover's.
+    /// Admission window for a start, travel, New Game or seamless swap. An ordinary
+    /// cover never opens it. Only a start or travel waits for this visit (`entry::tell`).
     pub(crate) screen: bool,
     /// The scripts are made and a save put back, or there are none.
     pub(crate) scripts: bool,
