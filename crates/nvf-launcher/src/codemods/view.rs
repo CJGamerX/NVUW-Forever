@@ -455,11 +455,16 @@ impl Browser {
             }
         }
         // A protocol invocation asks for consent before starting any catalog request.
-        if !self.ready && !self.panel.as_ref().is_some_and(|p| p.from_link) {
-            self.reload(home, ui.ctx());
-        } else if self.sources.is_empty() {
-            // Opened from a link: the list is read (no fetch) so Check knows what is already a source.
-            self.sources = install::sources(home).unwrap_or_default();
+        if !self.ready {
+            if self.panel.as_ref().is_some_and(|p| p.from_link) {
+                if self.sources.is_empty() {
+                    // Opened from a link: read the registry and off list (no fetch) so the panel
+                    // and Check see what is already a source and which ones are switched off.
+                    self.read_sources(home);
+                }
+            } else {
+                self.reload(home, ui.ctx());
+            }
         }
 
         if self.game_running() {
@@ -585,9 +590,8 @@ impl Browser {
         }
     }
 
-    fn reload(&mut self, home: &EngineHome, ctx: &egui::Context) {
-        self.ready = true;
-        let sources = match install::sources(home) {
+    fn read_sources(&mut self, home: &EngineHome) {
+        self.sources = match install::sources(home) {
             Ok(sources) => sources,
             Err(error) => {
                 self.note = Some((error, true));
@@ -601,14 +605,18 @@ impl Browser {
                 Vec::new()
             }
         };
-        self.sources = sources.clone();
+    }
+
+    fn reload(&mut self, home: &EngineHome, ctx: &egui::Context) {
+        self.ready = true;
+        self.read_sources(home);
         self.catalogs.clear();
         self.offline.clear();
         self.source_filter = self
             .source_filter
             .take()
-            .filter(|r| sources.iter().any(|s| s.matches(r)));
-        let on: Vec<Repo> = sources.into_iter().filter(|r| !self.is_off(r)).collect();
+            .filter(|r| self.sources.iter().any(|s| s.matches(r)));
+        let on: Vec<Repo> = self.sources.iter().filter(|r| !self.is_off(r)).cloned().collect();
         self.fetch_sources(home, ctx, on);
     }
 

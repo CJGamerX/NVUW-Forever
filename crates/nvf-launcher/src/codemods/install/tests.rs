@@ -1238,7 +1238,10 @@ fn removing_a_source_takes_the_lock_once_and_a_busy_lock_changes_nothing() {
     assert!(remove_repo(&home.0, &other).is_err());
     drop(held);
     assert!(sources(&home.0).unwrap().iter().any(|r| r.matches(&other)), "still a source");
+    assert!(sources_off(&home.0).unwrap().iter().any(|r| r.matches(&other)), "still off");
+    let _ = take_lock_calls();
     remove_repo(&home.0, &other).unwrap();
+    assert_eq!(take_lock_calls(), 1, "registry and off-list share one lock");
     assert!(!sources(&home.0).unwrap().iter().any(|r| r.matches(&other)));
     assert!(sources_off(&home.0).unwrap().is_empty());
 }

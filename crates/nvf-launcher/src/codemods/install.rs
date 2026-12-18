@@ -71,8 +71,8 @@ pub(super) fn add_repo(home: &EngineHome, repo: Repo) -> Result<(), String> {
 
 pub(super) fn remove_repo(home: &EngineHome, repo: &Repo) -> Result<(), String> {
     // One lock for the registry and the off-list, so a busy lock cannot leave one done.
-    let _lock = lock(home)?;
-    edit_sources_locked(home, |repos| {
+    let guard = lock(home)?;
+    edit_sources_locked(home, &guard, |repos| {
         if repo.verified() {
             return Err("The stock source is part of NVForever.".into());
         }
@@ -82,7 +82,7 @@ pub(super) fn remove_repo(home: &EngineHome, repo: &Repo) -> Result<(), String> 
     // What was kept for it is of no use now; a leftover is harmless, so a failure is not one.
     let _ = fs::remove_file(saved_path(home, repo));
     if sources_off(home).is_ok_and(|off| off.iter().any(|r| r.matches(repo))) {
-        let _ = write_off(home, &[], |off| off.retain(|r| !r.matches(repo)));
+        let _ = write_off(home, &guard, &[], |off| off.retain(|r| !r.matches(repo)));
     }
     Ok(())
 }
@@ -109,6 +109,7 @@ pub(super) fn sources_off(home: &EngineHome) -> Result<Vec<Repo>, String> {
 /// the page believes is off) instead of failing on every press; a file that cannot be read still fails.
 fn write_off(
     home: &EngineHome,
+    _lock: &HomeLock,
     known: &[Repo],
     edit: impl FnOnce(&mut Vec<Repo>),
 ) -> Result<(), String> {
@@ -130,8 +131,8 @@ pub(super) fn set_source_on(
     repo: &Repo,
     on: bool,
 ) -> Result<(), String> {
-    let _lock = lock(home)?;
-    write_off(home, known, |off| {
+    let guard = lock(home)?;
+    write_off(home, &guard, known, |off| {
         off.retain(|r| !r.matches(repo));
         if !on {
             off.push(repo.clone());
@@ -219,13 +220,14 @@ fn edit_sources(
     home: &EngineHome,
     edit: impl FnOnce(&mut Vec<Repo>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let _lock = lock(home)?;
-    edit_sources_locked(home, edit)
+    let guard = lock(home)?;
+    edit_sources_locked(home, &guard, edit)
 }
 
 /// `edit_sources` for a caller that holds the lock.
 fn edit_sources_locked(
     home: &EngineHome,
+    _lock: &HomeLock,
     edit: impl FnOnce(&mut Vec<Repo>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut repos = sources(home)?;
@@ -1044,7 +1046,19 @@ impl Drop for HomeLock {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LOCK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_lock_calls() -> usize {
+    LOCK_CALLS.with(|calls| calls.replace(0))
+}
+
 pub(crate) fn lock(home: &EngineHome) -> Result<HomeLock, String> {
+    #[cfg(test)]
+    LOCK_CALLS.with(|calls| calls.set(calls.get() + 1));
     guard_write(&home.root, None).map_err(string)?;
     fs::create_dir_all(&home.root).map_err(string)?;
     let state = home.root.join(BROWSER);

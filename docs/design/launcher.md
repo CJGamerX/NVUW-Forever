@@ -225,7 +225,7 @@ Graphics, the launcher on High performance [design].
   copy that is missing, corrupt or too big is no copy and the error stands. One source failing never
   hides the others. **Files**: `codemod_sources.toml` is as before (`deny_unknown_fields`, so a
   launcher from before reads it); which sources are off is `.codemod-browser/sources-off.json`, which
-  such a launcher never opens (it then lists a source this one switched off, as it always did) [hypothesis: no older launcher was run; the registry file is tested byte for byte].
+  such a launcher never opens (it then lists a source this one switched off, as it always did) [hypothesis] (no older launcher was run; the registry file is tested byte for byte).
   **Finding** [design]: search (names, descriptions, authors) and the source and status filters
   and the order (name or source) are always above the grid; **More filters** opens a pop-up with
   the tier and the permission: the permissions some mod on the tab has (and the one selected),

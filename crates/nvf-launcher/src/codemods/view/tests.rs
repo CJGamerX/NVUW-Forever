@@ -2017,15 +2017,38 @@ fn a_switch_waits_for_a_load_and_a_result_for_a_source_switched_off_is_dropped()
 fn a_panel_opened_from_a_link_knows_the_sources_and_check_refuses_one_already_added() {
     let (_temp, home, _browser) = developer_browser();
     install::add_repo(&home, repo_of("Community/CodeMods")).unwrap();
+    install::set_source_on(&home, &[], &repo_of("Community/CodeMods"), false).unwrap();
     let uri = std::ffi::OsString::from("nvforever://add-source?github=community/codemods");
     let mut browser = Browser::from_cli(cli_source(["--add-source".into(), uri]).unwrap());
     let mut window = Window::new();
-    window.settle(&mut browser, &home);
+    window.size = egui::vec2(1180.0, 900.0);
+    let words = window.settle(&mut browser, &home);
     assert!(browser.refresh.is_none() && browser.sources.len() == 2, "read, not fetched");
+    assert!(browser.is_off(&repo_of("Community/CodeMods")));
+    assert!(shows(&words, "Switch on"), "{words:?}");
+    assert!(shows(&words, "Off · its mods are not listed in Browse"), "{words:?}");
     browser.check_source(&egui::Context::default());
     let panel = browser.panel.as_ref().unwrap();
     assert!(panel.checking.is_none());
     assert!(panel.checked.as_ref().is_some_and(|(_, r)| r.as_ref().is_err_and(|e| e.contains("already"))));
+}
+
+#[test]
+fn a_link_opened_panel_reports_a_bad_registry_once() {
+    let (_temp, home, _browser) = developer_browser();
+    std::fs::create_dir_all(&home.root).unwrap();
+    std::fs::write(home.root.join("codemod_sources.toml"), "not = [toml").unwrap();
+    let uri = std::ffi::OsString::from("nvforever://add-source?github=New/Source");
+    let mut browser = Browser::from_cli(cli_source(["--add-source".into(), uri]).unwrap());
+    let mut window = Window::new();
+    window.settle(&mut browser, &home);
+    assert!(browser.refresh.is_none());
+    assert_eq!(browser.sources, vec![repo_of(OFFICIAL)]);
+    assert!(browser.note.as_ref().is_some_and(|(_, err)| *err), "{:?}", browser.note);
+
+    browser.note = None;
+    window.settle(&mut browser, &home);
+    assert!(browser.note.is_none(), "registry is not re-read every frame");
 }
 
 #[test]
@@ -2044,6 +2067,33 @@ fn a_catalog_that_could_not_be_kept_is_reported_not_dropped() {
     std::fs::create_dir_all(home.root.join(".codemod-browser/catalogs/good~one.json")).unwrap();
     let result = fetched(&home, a.clone(), Ok((Catalog::parse(&bytes, &a).unwrap(), bytes)));
     assert!(result.1.is_ok() && result.3.as_ref().is_some_and(|e| e.contains("Good/One")), "{:?}", result.3);
+}
+
+#[test]
+fn add_checked_reports_when_the_catalog_could_not_be_kept() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.sources = vec![repo_of(OFFICIAL)];
+    let (repo, bytes) = made_up_bytes("New/Source", 1, |_| {});
+    browser.panel = Some(Panel {
+        input: "New/Source".into(),
+        checked: Some((
+            "New/Source".into(),
+            Ok(Checked {
+                catalog: Catalog::parse(&bytes, &repo).unwrap(),
+                repo: repo.clone(),
+                index: bytes,
+            }),
+        )),
+        ..Panel::default()
+    });
+    std::fs::create_dir_all(home.root.join(".codemod-browser/catalogs/new~source.json")).unwrap();
+    browser.add_checked(&home);
+    assert!(install::sources(&home).unwrap().iter().any(|r| r.matches(&repo)));
+    assert!(browser.sources.iter().any(|r| r.matches(&repo)));
+    assert!(browser.catalogs.iter().any(|(r, c)| r.matches(&repo) && c.is_ok()));
+    assert!(browser.panel.as_ref().unwrap().input.is_empty());
+    let (note, error) = browser.note.as_ref().expect("save error reported");
+    assert!(*error && note.contains("Source added, but its catalog could not be kept"), "{note}");
 }
 
 #[test]
