@@ -1859,9 +1859,7 @@ mod tests {
         assert_eq!(n.nightly_warning(&profiler), None, "a profiler build loads a nightly's save");
         assert_eq!(SaveHeader { build: None, ..header() }.nightly_warning(&profiler), None, "and a stable one");
         // This build stamps by its channel: none on stable.
-        if nvf_build::channel() == Channel::Stable {
-            assert_eq!(SaveHeader::new(SaveKind::Manual).build, None);
-        }
+        assert_eq!(SaveHeader::new(SaveKind::Manual).build.as_deref(), nvf_build::channel_describe());
     }
 
     /// A save a newer build or a newer header format made asks before loading in any

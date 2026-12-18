@@ -163,6 +163,11 @@ pub fn sender(developer_data: bool) -> Result<Sender, String> {
 /// switch with a test server, a home without reports on sends under an identity made for
 /// that one send and kept nowhere (a test server takes any).
 pub fn sender_in(home: &EngineHome, env: &Env, forced_off: Option<&'static str>) -> Result<Sender, String> {
+    sender_in_for(home, env, forced_off, nvf_build::channel())
+}
+
+/// [`sender_in`] for a given build channel (the tests pick one whatever they are built as).
+pub fn sender_in_for(home: &EngineHome, env: &Env, forced_off: Option<&'static str>, channel: nvf_build::Channel) -> Result<Sender, String> {
     let r = Reports::load(home);
     let reports_on = r.send == Some(true) && r.install_id.is_some() && r.delete_token.is_some();
     let (install_id, delete_token) = if env.test_on && env.endpoint_env.is_some() && !reports_on {
@@ -182,7 +187,7 @@ pub fn sender_in(home: &EngineHome, env: &Env, forced_off: Option<&'static str>)
         forced_off,
         official: super::OFFICIAL_BUILD,
         production: super::production_allowed(),
-        channel: nvf_build::channel(),
+        channel,
     })
 }
 
@@ -822,25 +827,37 @@ mod tests {
     /// byte for byte after a send's decision, whether reports are off there or never answered.
     #[test]
     fn the_test_switch_leaves_the_reports_choice_as_it_was() {
+        const STABLE: nvf_build::Channel = nvf_build::Channel::Stable;
         let (dir, _, _) = temp("switch");
         let env = Env { test_on: true, endpoint_env: Some("http://127.0.0.1:9".into()), ..Env::default() };
         let home = EngineHome::new(dir.join("never-asked"));
-        let s = sender_in(&home, &env, Some("a developer or smoke run (--data)")).unwrap();
+        let s = sender_in_for(&home, &env, Some("a developer or smoke run (--data)"), STABLE).unwrap();
         assert_eq!((s.endpoint.as_str(), s.keep_for_later), ("http://127.0.0.1:9", false));
         assert!(!home.config_file().exists(), "no INI written");
         let home = EngineHome::new(dir.join("off"));
         std::fs::create_dir_all(&home.root).unwrap();
         let ini = "[Reports]\nSend=0\nConsentVersion=1\n";
         std::fs::write(home.config_file(), ini).unwrap();
-        let a = sender_in(&home, &env, None).unwrap();
-        let b = sender_in(&home, &env, None).unwrap();
+        let a = sender_in_for(&home, &env, None, STABLE).unwrap();
+        let b = sender_in_for(&home, &env, None, STABLE).unwrap();
         assert_ne!(a.install_id, b.install_id, "an identity for that one send");
         assert_eq!(std::fs::read_to_string(home.config_file()).unwrap(), ini);
         // A home with reports on sends as its own install.
         let home = EngineHome::new(dir.join("on"));
         std::fs::create_dir_all(&home.root).unwrap();
         std::fs::write(home.config_file(), "[Reports]\nSend=1\nConsentVersion=1\nInstallId=id-9\nDeleteToken=tok-9\n").unwrap();
-        assert_eq!(sender_in(&home, &env, None).unwrap().install_id, "id-9");
+        assert_eq!(sender_in_for(&home, &env, None, STABLE).unwrap().install_id, "id-9");
+        // A profiler build never uploads, and decides that before it touches the INI.
+        let home = EngineHome::new(dir.join("profiler"));
+        assert_eq!(
+            sender_in_for(&home, &env, None, nvf_build::Channel::Profiler).err().as_deref(),
+            Some("profiler builds do not upload benchmark results")
+        );
+        assert!(!home.config_file().exists(), "no INI written");
+        if nvf_build::channel() == nvf_build::Channel::Profiler {
+            assert_eq!(sender_in(&home, &env, None).err().as_deref(), Some("profiler builds do not upload benchmark results"));
+            assert!(!home.config_file().exists(), "no INI written");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

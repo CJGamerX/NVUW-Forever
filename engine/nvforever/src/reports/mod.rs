@@ -477,7 +477,7 @@ fn log_directives(ini: &str) -> String {
 /// The settings page's row (nvf-play's settings_layout names it).
 pub const SETTING_KEY: &str = "send-reports";
 
-/// Collects this session's summary while reports are on; adds the settings row always.
+/// Collects this session's summary while reports are on; adds the settings row outside profiler builds.
 pub struct ReportsPlugin {
     /// The plugins loaded, in order.
     pub plugins: Vec<String>,

@@ -96,7 +96,7 @@ impl Build {
     /// `0.9.2`, `0.9.2+nightly.20261210.1` (`0.9.2+nightly` without an id), or
     /// `0.9.2+profiler.20261210.1`.
     pub fn describe(&self) -> String {
-        match (self.channel, self.id.as_deref()) {
+        match (self.channel, self.id.as_deref().filter(|id| !id.is_empty())) {
             (Channel::Stable, _) => self.version.clone(),
             (c, None) => format!("{}+{}", self.version, c.as_str()),
             (c, Some(id)) => format!("{}+{}.{id}", self.version, c.as_str()),
@@ -391,6 +391,8 @@ mod tests {
         let none = Build::from_vars("0.9.2", Some("profiler"), None);
         assert_eq!((none.describe(), none.display()), ("0.9.2+profiler".into(), "Profiler (after 0.9.2)".into()));
         assert_eq!(Build::from_vars("0.9.2", Some("profiler"), Some("a/b")).describe(), "0.9.2+profiler");
+        let empty = Build { version: "0.9.2".into(), channel: Channel::Profiler, id: Some(String::new()) };
+        assert_eq!(empty.describe(), "0.9.2+profiler", "an empty id is no id");
     }
 
     #[test]
