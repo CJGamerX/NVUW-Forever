@@ -5458,6 +5458,11 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     estimated at a tenth to a quarter of a second each, not measured]. The map's steps are the 1/64
     ones as before, at most 0.25 s plus a composition's time behind the clouds (test
     `the_ground_schedule_composes_off_the_main_thread_and_at_most_four_times_a_second`).
+    Near the camera the fair and broken clouds' shadows are carved with the march's own 3D shape
+    noise on a finer map (1024 a side, a 140,000-unit region around the camera, the envelope beyond
+    it, the same mapping for every reader), and the archetype ground map ships at strength 0.8 where
+    the flat layers keep 0.6 [design: chosen by the contributor on 15 Dec 2026 from stills at 0.6, 0.8
+    and 1.0]: [cloud-ground-carve.md](cloud-ground-carve.md).
     Every consumer follows the march that draws, one decision (`CloudMarch`):
 
     | Drawn by | Light volume | Surfaces (sun_visibility, `Auto`) | Light in the air (medium_air_grid) | Shadow field, sky IBL, water mirror |
@@ -5598,7 +5603,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     veil and the high layer (their offsets above the slab, which the march measures from the base it is
     given), the bend (its radius from the whole height, so the base still meets the reference's
     horizontal at 420,000 units), the lightning strikes (base plus 0.28 to 0.72 of the slab), the
-    archetype ground map's plane (cloud_shadows.rs `archetype_shadow_plane`) and through it the sun
+    archetype ground map's plane (cloud_shadows.rs `archetype_shadow_plane`; the carved ground map's
+    columns are traced from it through the raised slab, docs/design/cloud-ground-carve.md) and through it the sun
     visibility and the light in the air, the cloud image-based light (at its next periodic refresh,
     within 12 frames, physical_ibl.rs) and the water's mirrored clouds (both read the same uniform). The maps' spans do not scale [design]: the clouds keep their real
     size, so higher clouds read smaller and more of them are in view. The height in force is a resource

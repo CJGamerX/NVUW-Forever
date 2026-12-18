@@ -393,7 +393,7 @@ fn dither_byte(x: f32, px: usize, py: usize, salt: u32) -> u8 {
 }
 
 /// Fill `buf` row by row (`row_len` items a row) on up to `workers` threads: `fill(y, row)`.
-fn par_rows<T: Send>(buf: &mut [T], row_len: usize, workers: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
+pub(crate) fn par_rows<T: Send>(buf: &mut [T], row_len: usize, workers: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
     if workers <= 1 {
         for (y, row) in buf.chunks_mut(row_len).enumerate() {
             fill(y, row);
@@ -878,7 +878,7 @@ const SHADOW_SHADER_HANDLE: Handle<Shader> = uuid_handle!("b7c3e904-2d18-4f5a-8e
 /// Uniform uploaded to `@group(2) @binding(0)` of `medium_trace.wesl` (via
 /// `cloud_archetype_march.wesl`) under Physical lighting. Layout: 576 bytes (36 × vec4: 14
 /// the look's, 22 the lab's).
-#[derive(Clone, Copy, Debug, Default, ShaderType)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
 pub struct CloudArchetypeUniform {
     pub weights: Vec4,
     pub map_xform: Vec4,
@@ -1852,6 +1852,24 @@ fn deck_gain(w_deck: f32) -> f32 {
     w_deck * smoothstep(DECK_CUT, DECK_FULL, w_deck)
 }
 
+/// The most threads the ground map's rows are composed on when it is composed on the main thread
+/// ([`CloudArchetypeCpuMaps::compose_ground_envelope`]; with a lab term on).
+pub(crate) const ENVELOPE_WORKERS: usize = 8;
+
+/// The deck's share from which the fair and broken cells ease out, and the share at or over which
+/// there are none (the shaders' ARCH_CELLS_FULL and ARCH_CELLS_CUT).
+pub(crate) const CELLS_FULL: f32 = 0.88;
+pub(crate) const CELLS_OFF_AT: f32 = 0.95;
+
+/// The cells' ease under a heavy deck at the deck's share `w_deck`: 1 up to [`CELLS_FULL`], 0 from
+/// [`CELLS_OFF_AT`], a smoothstep between (cloud_shadow_field.wesl and cloud_ibl.wesl scale the
+/// cells' density by it; cloud_archetype_march.wesl `arch_cells_gain` is `(1 - w_deck)` times it).
+/// The one definition the ground map ([`CloudArchetypeCpuMaps::compose_ground_envelope`]) and the
+/// carved map (cloud_ground_carve.rs `cells_share`) take, so the two cannot drift.
+pub(crate) fn cells_ease(w_deck: f32) -> f32 {
+    1.0 - smoothstep(CELLS_FULL, CELLS_OFF_AT, w_deck)
+}
+
 /// The overcast and storm layers' weights the CPU ground shadow map takes, by the rule the shaders
 /// take the deck with (cloud_shadow_field.wesl `shadow_macro_sigma`): none at or under DECK_CUT,
 /// the deck's share [`deck_gain`] of its weight above it, and a layer only while its share of the
@@ -2390,7 +2408,7 @@ pub fn shape_params(weights: [f32; 4], amount: f32) -> ShapeParams {
 }
 
 #[derive(Resource, Default, Clone)]
-struct MainCloudArchetype {
+pub(crate) struct MainCloudArchetype {
     active: bool,
     uniform: CloudArchetypeUniform,
     archetype_array: Option<Handle<Image>>,
@@ -2398,6 +2416,15 @@ struct MainCloudArchetype {
     curl_map: Option<Handle<Image>>,
     shape: Option<Handle<Image>>,
     detail: Option<Handle<Image>>,
+}
+
+impl MainCloudArchetype {
+    /// The march's uniform as last set (`PostUpdate`, so the frame before to a system in
+    /// `Update`), while the archetype path draws; the carved ground map reads its terms from it
+    /// (cloud_ground_carve.rs), so the two cannot differ.
+    pub(crate) fn drawn_uniform(&self) -> Option<CloudArchetypeUniform> {
+        self.active.then_some(self.uniform)
+    }
 }
 
 #[derive(Resource, Default)]
@@ -2744,6 +2771,9 @@ pub struct CloudArchetypeCpuMaps {
     /// Per layer, `[R, G]` a texel: P and V for the fair and broken layers, coverage and top
     /// height for the overcast and storm layers.
     pub rg: std::sync::Arc<Vec<Vec<[u8; 2]>>>,
+    /// What the carved ground map reads besides (cloud_ground_carve.rs): the shape volume, the
+    /// regime, the height LUT and the curl map's level; `None` until given ([`Self::with_carve`]).
+    pub carve: Option<std::sync::Arc<crate::cloud_ground_carve::CarveInputs>>,
 }
 
 impl CloudArchetypeCpuMaps {
@@ -2764,7 +2794,13 @@ impl CloudArchetypeCpuMaps {
             let mip0 = &baked.archetype_array_bytes[base..base + side * side * 4];
             layers.push(mip0.as_chunks::<4>().0.iter().map(|px| [px[0], px[1]]).collect());
         }
-        Self { rg: std::sync::Arc::new(layers) }
+        Self { rg: std::sync::Arc::new(layers), carve: None }
+    }
+
+    /// These maps with the carved ground map's inputs.
+    pub fn with_carve(mut self, carve: crate::cloud_ground_carve::CarveInputs) -> Self {
+        self.carve = Some(std::sync::Arc::new(carve));
+        self
     }
 
     /// Compose a `512×512` `R8Unorm` ground transmittance map (`255` = clear sun, `0` = opaque)
@@ -2780,7 +2816,18 @@ impl CloudArchetypeCpuMaps {
     /// [`Self::compose_shadow_map`] with the cloud lab's terms that change a cloud's whole column
     /// ([`GroundLab`]: the per-cloud density, the thin fade), so the ground shadows thin where the
     /// clouds do. With them off ([`GroundLab::default`]) the map is the one without the lab.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn compose_shadow_map_lab(&self, weights: [f32; 4], mean_cover: f32, lab: &GroundLab) -> Vec<u8> {
+        self.compose_ground_envelope(weights, mean_cover, lab, ENVELOPE_WORKERS).bytes
+    }
+
+    /// [`Self::compose_shadow_map_lab`] with the parts the carved ground map takes from it
+    /// ([`GroundEnvelope`]): the deck's optical depth per texel, `tau` and the overcast lift. The
+    /// bytes are the map's, unchanged. The rows are composed on up to `max_workers` threads (at
+    /// most the machine's, one without a lab term): [`ENVELOPE_WORKERS`] on the main thread, the
+    /// carve's own cap on the compute pool (cloud_shadows.rs), beside the game's threads. The bytes
+    /// do not depend on the count.
+    pub fn compose_ground_envelope(&self, weights: [f32; 4], mean_cover: f32, lab: &GroundLab, max_workers: usize) -> GroundEnvelope {
         let side = ARCHETYPE_SIZE as usize;
         let n = side * side;
         let cover_gain = (0.86 + 0.36 * mean_cover.clamp(0.0, 1.0)).clamp(0.86, 1.24);
@@ -2790,6 +2837,9 @@ impl CloudArchetypeCpuMaps {
         let cells_w: f32 = weights[..2].iter().filter(|w| **w > 1e-4).sum();
         let deck_w = ground_deck_weights(weights);
         let deck_active = deck_w[0] > 0.0 || deck_w[1] > 0.0;
+        // The cells' ease under a heavy deck, as the shadow field, the cloud light and the march
+        // take it: 1 up to a deck share of 0.88 (the bytes as before), none from 0.95.
+        let cells_k = cells_ease((weights[2] + weights[3]).clamp(0.0, 1.0));
         let lab_on = lab.on();
         let deck_lab_on = lab.deck_on() && deck_active;
         let inv_cells = if cells_w > 0.0 { 1.0 / (255.0 * cells_w) } else { 0.0 };
@@ -2797,20 +2847,23 @@ impl CloudArchetypeCpuMaps {
         let inv_window = 1.0 / shape.window.max(0.01);
         let march_cov_scale = 0.76 + 0.42 * smoothstep(0.08, 0.90, mean_cover);
         let workers = if lab_on || deck_lab_on {
-            std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).clamp(1, 8)
+            std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).clamp(1, 8).min(max_workers.max(1))
         } else {
             1
         };
-        let mut raw = vec![1.0f32; n];
-        par_rows(&mut raw, side, workers, |ty, row| {
+        // A texel's `[transmittance, the deck's optical depth]`: the deck's part is kept for the
+        // carved map (cloud_ground_carve.rs), written in the same row pass.
+        let mut texels = vec![[1.0f32, 0.0f32]; n];
+        par_rows(&mut texels, side, workers, |ty, row| {
             let row_base = ty * side;
             let uv_y = (ty as f32 + 0.5) * inv_side;
             for (tx, slot) in row.iter_mut().enumerate() {
                 let i = row_base + tx;
                 let mut opt = 0.0f32;
                 // Fair and broken: the blended percentile against the threshold, as the shader does,
-                // with its floor under thin coverage; the column's top from the vigour.
-                if cells_w > 0.0 {
+                // with its floor under thin coverage; the column's top from the vigour; eased out
+                // under a heavy deck ([`cells_ease`]).
+                if cells_w > 0.0 && cells_k > 0.0 {
                     let (mut p, mut v) = (0.0f32, 0.0f32);
                     for (k, &w) in weights[..2].iter().enumerate() {
                         if w > 1e-4 {
@@ -2822,7 +2875,7 @@ impl CloudArchetypeCpuMaps {
                     if !lab_on {
                         let cov = shape.cover(p * inv_cells);
                         let cov = cov * smoothstep(0.10, 0.26, cov);
-                        opt += cells_w * cov * (0.35 + 0.65 * shape.top_at(v * inv_cells));
+                        opt += cells_w * cov * (0.35 + 0.65 * shape.top_at(v * inv_cells)) * cells_k;
                     } else {
                         let uv = Vec2::new((tx as f32 + 0.5) * inv_side, uv_y);
                         // LAB varheight: a raised cloud casts from higher up, so the cloud whose shadow
@@ -2891,7 +2944,7 @@ impl CloudArchetypeCpuMaps {
                         // shaders' `top_c`).
                         let top = shape.top_at(v * inv_cells) * flat_k;
                         let top = if raise > 0.0 { top.min(1.0 - raise) } else { top };
-                        let mut cell_opt = cells_w * cov * (0.35 + 0.65 * top);
+                        let mut cell_opt = cells_w * cov * (0.35 + 0.65 * top) * cells_k;
                         if cell_opt > 0.0 {
                             cell_opt *= thin_keep(lab.l16, d_cap);
                             if lab.l14.x != 0.0 {
@@ -2902,6 +2955,8 @@ impl CloudArchetypeCpuMaps {
                         opt += cell_opt;
                     }
                 }
+                // What the cells gave: the rest of `opt` is the deck's (the carved map keeps it).
+                let cells_opt = opt;
                 // LAB relief and lidcap: the deck's cover and top factors here (1 and 1 without).
                 // Skipped when `deck_w` is zero (`w_deck <= DECK_CUT`) so fair skies after a fade
                 // never compute unused relief hashes.
@@ -2932,9 +2987,14 @@ impl CloudArchetypeCpuMaps {
                         opt += w * (((thickness * 255.0 + 0.5) as u8) as f32 * (1.0 / 255.0)) * cover_gain;
                     }
                 }
-                *slot = (-tau * opt.clamp(0.0, 1.25)).exp().clamp(0.0, 1.0);
+                *slot = [(-tau * opt.clamp(0.0, 1.25)).exp().clamp(0.0, 1.0), opt - cells_opt];
             }
         });
+        // The pair split: the transmittance, and the deck's optical depth only when a deck layer
+        // is in play (empty otherwise: zero everywhere).
+        let raw: Vec<f32> = texels.iter().map(|t| t[0]).collect();
+        let deck_opt: Vec<f32> = if deck_active { texels.iter().map(|t| t[1]).collect() } else { Vec::new() };
+        drop(texels);
         // Under overcast/storm decks, gently lift the 92nd-percentile sky breaks toward full sun
         // so bright breaks cast unmistakable luminous pools across the Mojave valley without
         // crushing uniform overcast flat.
@@ -2960,8 +3020,21 @@ impl CloudArchetypeCpuMaps {
             let t = (raw[i] * inv_ref).clamp(0.0, 1.0);
             out[i] = (t * 255.0 + 0.5) as u8;
         }
-        out
+        GroundEnvelope { bytes: out, deck_opt, tau, inv_ref }
     }
+}
+
+/// The ground map of the 2D maps alone ([`CloudArchetypeCpuMaps::compose_ground_envelope`]) with
+/// the parts the carved map (cloud_ground_carve.rs) builds on: the deck's optical depth per texel
+/// (empty with no deck layer in play: zero everywhere), `tau` and the overcast lift `inv_ref`, so
+/// a texel's transmittance is `clamp(exp(-tau clamp(opt, 0, 1.25)) inv_ref, 0, 1)`.
+#[derive(Clone, Debug, Default)]
+pub struct GroundEnvelope {
+    /// The map ([`ARCHETYPE_SIZE`] a side, R8: 255 clear sun).
+    pub bytes: Vec<u8>,
+    pub deck_opt: Vec<f32>,
+    pub tau: f32,
+    pub inv_ref: f32,
 }
 
 /// Bakes started in a run at most: a bake whose thread did not start or failed is started again
@@ -3004,6 +3077,8 @@ fn ensure_cloud_archetypes(
             detail_means: v.detail_means(),
             workers: v.workers,
             millis: v.millis,
+            // Last: the CPU copy the carved ground map reads (moved, after every read of `v`).
+            shape_cpu: v.shape,
         }
     });
     match task {
@@ -3023,6 +3098,8 @@ struct BakedCloudBundle {
     detail_means: [f32; 2],
     workers: usize,
     millis: f32,
+    /// The shape volume's CPU copy (cloud_ground_carve.rs reads it).
+    shape_cpu: crate::cloud_noise::NoiseVolume,
 }
 
 /// The running bake of the archetype maps and 3D noise volumes (removed once adopted).
@@ -3047,7 +3124,7 @@ fn adopt_cloud_volumes(
         warn!("cloud archetypes: the bake thread failed; no archetype clouds until a bake finishes (started again up to {BAKE_ATTEMPTS} times a run)");
         return;
     };
-    let cpu_maps = CloudArchetypeCpuMaps::from_baked(&done.maps);
+    let cpu_maps = CloudArchetypeCpuMaps::from_baked(&done.maps).with_carve(crate::cloud_ground_carve::CarveInputs::new(&done.maps, done.shape_cpu));
     let mut assets = build_gpu_images(&mut images, &done.maps);
     info!(
         "cloud archetypes: baked {}x{}x{} weather maps ({} mips), {}x{} height LUT, {}x{} curl map in {:.1} ms; shape ({}x{}x{} R8) and detail ({}x{}x{} RGBA8) in {:.0} ms on {} threads (means shape {:.3}, wisp {:.3}, billow {:.3})",
@@ -3389,6 +3466,10 @@ pub(crate) struct CloudAtmosphereState {
     was_interior: bool,
     /// The last [`Self::step`] snapped to its targets.
     snapped: bool,
+    /// The last [`Self::step`] snapped for a change (the first step, an interior exit, a clock
+    /// jump, an instant weather change), not only because the scroll clock is frozen
+    /// ([`Self::snapped_by_change`]).
+    snapped_by_change: bool,
     /// Real seconds the terms go on following a fade at [`FADE_FOLLOW_TAU_SECS`]: refilled to
     /// [`FADE_FOLLOW_TAIL_SECS`] while a fade runs, counted down after it (0: the plain ease).
     follow_secs: f32,
@@ -3415,6 +3496,7 @@ impl Default for CloudAtmosphereState {
             last_instant: None,
             was_interior: false,
             snapped: false,
+            snapped_by_change: false,
             follow_secs: 0.0,
             shaped: false,
             last_target: None,
@@ -3490,12 +3572,8 @@ impl CloudAtmosphereState {
         // `SkyState::instant_changes`) [design, #5492].
         let instant_weather = inp.prev_id.is_none() && self.last_weather_id.is_some_and(|id| id != inp.weather_id);
         let counted = self.last_instant.is_some_and(|n| n != inp.instant_changes);
-        let snap = !self.initialized
-            || self.was_interior
-            || inp.frozen_phase.is_some()
-            || time_jumped
-            || instant_weather
-            || counted;
+        let changed = !self.initialized || self.was_interior || time_jumped || instant_weather || counted;
+        let snap = changed || inp.frozen_phase.is_some();
 
         let dt = inp.dt_secs.clamp(0.0, 0.25);
         // In a fade (and its short tail) the fade sets the pace: the terms follow its blend
@@ -3559,6 +3637,7 @@ impl CloudAtmosphereState {
         self.initialized = true;
         self.was_interior = false;
         self.snapped = snap;
+        self.snapped_by_change = changed;
         self.last_weather_id = Some(inp.weather_id);
         self.last_instant = Some(inp.instant_changes);
     }
@@ -3568,6 +3647,14 @@ impl CloudAtmosphereState {
     /// `ground_compose_due`, #5492).
     pub(crate) fn snapped(&self) -> bool {
         self.snapped
+    }
+
+    /// The last [`Self::step`] snapped for a change of the weather, the clock or the place: as
+    /// [`Self::snapped`] with the clock running; under a frozen scroll clock
+    /// (`NVF_PLAY_DEBUG_CLOUD_PHASE`), where every step snaps, only on such a change (the carved
+    /// ground map follows it: cloud_shadows.rs `override_archetype_cloud_shadows`).
+    pub(crate) fn snapped_by_change(&self) -> bool {
+        self.snapped_by_change
     }
 
     /// LAB `high`: ease [`Self::upper`] toward `target` (`None`: no cover composed, it holds) over
@@ -6809,6 +6896,43 @@ mod tests {
         assert_eq!(frozen.cloud_secs, f_secs);
     }
 
+    /// Under a frozen scroll clock every step snaps, but only a change (the first step, a clock
+    /// jump, an instant weather change) is `snapped_by_change`; with the clock running the two
+    /// agree.
+    #[test]
+    fn a_frozen_clock_snaps_every_frame_but_only_a_change_counts() {
+        let base = AtmosphereInput {
+            real_secs: 10.0,
+            dt_secs: 0.016,
+            frozen_phase: Some(100.0),
+            game_hours: 15.0,
+            interior: false,
+            weather_id: 1,
+            prev_id: None,
+            fade: 1.0,
+            cur_classification: 1,
+            prev_classification: None,
+            target_amount: 0.29,
+            instant_changes: 0,
+            curve: 0.0,
+        };
+        let mut s = CloudAtmosphereState::default();
+        s.step(base);
+        assert!(s.snapped() && s.snapped_by_change(), "the first step");
+        s.step(AtmosphereInput { real_secs: 10.016, game_hours: 15.001, ..base });
+        assert!(s.snapped() && !s.snapped_by_change(), "frozen, nothing changed");
+        s.step(AtmosphereInput { real_secs: 10.032, game_hours: 19.0, ..base });
+        assert!(s.snapped_by_change(), "a wait");
+        s.step(AtmosphereInput { real_secs: 10.048, game_hours: 19.0, weather_id: 2, ..base });
+        assert!(s.snapped_by_change(), "an instant weather change");
+        s.step(AtmosphereInput { real_secs: 10.064, game_hours: 19.0, weather_id: 2, ..base });
+        assert!(s.snapped() && !s.snapped_by_change());
+        let mut live = CloudAtmosphereState::default();
+        live.step(AtmosphereInput { frozen_phase: None, ..base });
+        live.step(AtmosphereInput { frozen_phase: None, real_secs: 10.016, game_hours: 15.001, ..base });
+        assert!(!live.snapped() && !live.snapped_by_change(), "the clock running: neither");
+    }
+
     /// The sky as `sky_follows_game` leaves it on a frame it follows the calendar `c` of the
     /// simulation's world numbered 1 (#7797).
     fn note_played_clock(sky: &mut crate::sky::SkyState, c: &fnv_sim::clock::Calendar) {
@@ -7586,7 +7710,7 @@ mod tests {
         assert_eq!(ground_deck_weights([0.0, 0.0, 0.006, 0.994]), [0.006, 0.994]);
         // The ground map's deck loop takes those weights, not the raw ones.
         let rs = clean(include_str!("cloud_archetypes.rs"));
-        let body = &rs[rs.find("pub fn compose_shadow_map_lab(").expect("compose_shadow_map_lab")..];
+        let body = &rs[rs.find("pub fn compose_ground_envelope(").expect("compose_ground_envelope")..];
         let body = &body[..body.find("\n    }\n").expect("its end")];
         assert!(body.contains("let deck_w = ground_deck_weights(weights);"), "the ground map's deck weights");
         assert!(body.contains("for (k, &w) in deck_w.iter().enumerate().map(|(j, w)| (j + 2, w)) {"), "its deck loop");
@@ -7965,5 +8089,153 @@ mod tests {
         assert!(march.contains("empty_streak = 0u;\n                in_cloud = dense_hit;")
             || march.contains("empty_streak = 0u;\r\n                in_cloud = dense_hit;"));
         assert!(march.contains("taken >= 0.003"));
+    }
+
+    /// The ground map without the lab as it was composed before it took the cells' ease, with the
+    /// cell term scaled by `cells_k` (1: the map as it was), one texel after another: the reference
+    /// `the_ground_maps_cells_ease_out_under_a_heavy_deck` holds the envelope to.
+    fn envelope_reference(cpu: &CloudArchetypeCpuMaps, weights: [f32; 4], mean_cover: f32, cells_k: f32) -> Vec<u8> {
+        let n = (ARCHETYPE_SIZE * ARCHETYPE_SIZE) as usize;
+        let cover_gain = (0.86 + 0.36 * mean_cover.clamp(0.0, 1.0)).clamp(0.86, 1.24);
+        let overcast = (weights[2] + 0.85 * weights[3]).clamp(0.0, 1.0);
+        let tau = 3.55 - 0.90 * overcast;
+        let shape = shape_params(weights, mean_cover);
+        let cells_w: f32 = weights[..2].iter().filter(|w| **w > 1e-4).sum();
+        let deck_w = ground_deck_weights(weights);
+        let inv_cells = if cells_w > 0.0 { 1.0 / (255.0 * cells_w) } else { 0.0 };
+        let mut raw = vec![1.0f32; n];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            let mut opt = 0.0f32;
+            if cells_w > 0.0 && cells_k > 0.0 {
+                let (mut p, mut v) = (0.0f32, 0.0f32);
+                for (k, &w) in weights[..2].iter().enumerate() {
+                    if w > 1e-4 {
+                        let [r, g] = cpu.rg[k][i];
+                        p += w * f32::from(r);
+                        v += w * f32::from(g);
+                    }
+                }
+                let cov = shape.cover(p * inv_cells);
+                let cov = cov * smoothstep(0.10, 0.26, cov);
+                opt += cells_w * cov * (0.35 + 0.65 * shape.top_at(v * inv_cells)) * cells_k;
+            }
+            for (k, &w) in deck_w.iter().enumerate().map(|(j, w)| (j + 2, w)) {
+                if w > 0.0 {
+                    let [r, g] = cpu.rg[k][i];
+                    let cov = f32::from(r) * (1.0 / 255.0);
+                    let h = f32::from(g) * (1.0 / 255.0);
+                    let thickness = (cov * (0.35 + 0.65 * h)).clamp(0.0, 1.0);
+                    opt += w * (((thickness * 255.0 + 0.5) as u8) as f32 * (1.0 / 255.0)) * cover_gain;
+                }
+            }
+            *slot = (-tau * opt.clamp(0.0, 1.25)).exp().clamp(0.0, 1.0);
+        }
+        let mut ref_t = 1.0f32;
+        if overcast > 0.15 {
+            let mut hist = [0u32; 256];
+            for &t in &raw {
+                hist[((t * 255.0 + 0.5) as usize).min(255)] += 1;
+            }
+            let target = ((n as f32) * 0.92) as u32;
+            let mut acc = 0u32;
+            for (bin, &cnt) in hist.iter().enumerate() {
+                acc += cnt;
+                if acc >= target {
+                    ref_t = (bin as f32 / 255.0).max(0.32);
+                    break;
+                }
+            }
+        }
+        let inv_ref = 1.0 / (1.0 + (ref_t - 1.0) * overcast * 0.85).max(0.32);
+        raw.iter().map(|t| ((t * inv_ref).clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect()
+    }
+
+    /// The ground map's fair and broken cells take the ease the shadow field, the cloud light and
+    /// the march take under a heavy deck ([`cells_ease`]): the bytes as they were up to a deck share
+    /// of 0.88, the cell term scaled between, none from 0.95.
+    #[test]
+    fn the_ground_maps_cells_ease_out_under_a_heavy_deck() {
+        // One definition, the shaders' constants and form.
+        assert_eq!((CELLS_FULL, CELLS_OFF_AT), (0.88, 0.95));
+        for (name, src) in [
+            ("march", include_str!("cloud_archetype_march.wesl")),
+            ("field", include_str!("cloud_shadow_field.wesl")),
+            ("ibl", include_str!("cloud_ibl.wesl")),
+        ] {
+            assert!(src.contains(&format!("const ARCH_CELLS_FULL: f32 = {CELLS_FULL:?};")), "{name}");
+            assert!(src.contains(&format!("const ARCH_CELLS_CUT: f32 = {CELLS_OFF_AT:?};")), "{name}");
+            assert!(src.contains("1.0 - smoothstep(ARCH_CELLS_FULL, ARCH_CELLS_CUT, w_deck)"), "{name}");
+        }
+        for w in [0.0f32, 0.5, 0.88] {
+            assert_eq!(cells_ease(w).to_bits(), 1.0f32.to_bits(), "{w}");
+        }
+        assert_eq!((cells_ease(0.95), cells_ease(0.97)), (0.0, 0.0));
+        assert!((cells_ease(0.9) - 0.801_749).abs() < 1e-5, "{}", cells_ease(0.9));
+
+        let cpu = CloudArchetypeCpuMaps::from_baked(&bake_all());
+        // Up to 0.88: the bytes as they were.
+        for w in [[0.3, 0.2, 0.5, 0.0], [0.07, 0.05, 0.88, 0.0]] {
+            assert_eq!(cpu.compose_shadow_map(w, 0.7), envelope_reference(&cpu, w, 0.7, 1.0), "{w:?}");
+        }
+        // Between: the cell term scaled by the ease; the map differs from what it was.
+        let w = [0.05, 0.03, 0.6, 0.32];
+        let eased = cpu.compose_shadow_map(w, 0.8);
+        assert_eq!(eased, envelope_reference(&cpu, w, 0.8, cells_ease((w[2] + w[3]).clamp(0.0, 1.0))));
+        assert_ne!(eased, envelope_reference(&cpu, w, 0.8, 1.0));
+        // From 0.95: the deck alone, the cells' term gone.
+        for w in [[0.03, 0.02, 0.95, 0.0], [0.02, 0.01, 0.6, 0.37]] {
+            let map = cpu.compose_shadow_map(w, 0.85);
+            assert_eq!(map, envelope_reference(&cpu, w, 0.85, 0.0), "{w:?}");
+            assert_ne!(map, envelope_reference(&cpu, w, 0.85, 1.0), "{w:?}: the cells were there before");
+        }
+    }
+
+    /// The ground map's bytes and the deck's depth do not depend on how many threads compose its
+    /// rows (the main thread's [`ENVELOPE_WORKERS`], the compute pool's carve cap, one), with the lab's
+    /// cell and deck terms on so the rows are shared out.
+    #[test]
+    fn the_ground_map_does_not_depend_on_its_worker_count() {
+        let cpu = CloudArchetypeCpuMaps::from_baked(&bake_all());
+        let lab = GroundLab { l17: Vec4::new(0.7, 0.4, 0.6, 0.0), l18: Vec4::new(0.8, 0.0, 0.0, 0.0), ..GroundLab::default() };
+        assert!(lab.on() && lab.deck_on());
+        let w = [0.3, 0.2, 0.3, 0.2];
+        let one = cpu.compose_ground_envelope(w, 0.6, &lab, 1);
+        assert!(!one.deck_opt.is_empty());
+        for workers in [2, 3, ENVELOPE_WORKERS] {
+            let many = cpu.compose_ground_envelope(w, 0.6, &lab, workers);
+            assert_eq!(many.bytes, one.bytes, "{workers}");
+            assert_eq!(many.deck_opt, one.deck_opt, "{workers}");
+            assert_eq!((many.tau, many.inv_ref), (one.tau, one.inv_ref), "{workers}");
+        }
+        assert_eq!(cpu.compose_shadow_map_lab(w, 0.6, &lab), one.bytes, "the main thread's count");
+    }
+
+    /// The deck's optical depth the carved map takes ([`GroundEnvelope::deck_opt`]) is the map's
+    /// own: with no cells, every byte is `clamp(exp(-tau clamp(deck_opt, 0, 1.25)) inv_ref, 0, 1)`
+    /// at the same texel. The relief makes the deck differ along x and y, so a texel taken from the
+    /// wrong place (a transposition, a row's offset) shows.
+    #[test]
+    fn the_decks_depth_gives_the_maps_bytes() {
+        let cpu = CloudArchetypeCpuMaps::from_baked(&bake_all());
+        let lab = GroundLab { l18: Vec4::new(0.8, 0.0, 0.0, 0.0), ..GroundLab::default() };
+        let w = [0.0, 0.0, 0.6, 0.4];
+        let env = cpu.compose_ground_envelope(w, 0.9, &lab, 4);
+        let side = ARCHETYPE_SIZE as usize;
+        assert_eq!((env.bytes.len(), env.deck_opt.len()), (side * side, side * side));
+        let mut asymmetric = 0usize;
+        for y in 0..side {
+            for x in 0..side {
+                let i = y * side + x;
+                let t = (-env.tau * env.deck_opt[i].clamp(0.0, 1.25)).exp().clamp(0.0, 1.0);
+                assert_eq!(env.bytes[i], ((t * env.inv_ref).clamp(0.0, 1.0) * 255.0 + 0.5) as u8, "texel {x}, {y}");
+                if env.bytes[i] != env.bytes[x * side + y] {
+                    asymmetric += 1;
+                }
+            }
+        }
+        assert!(asymmetric > side * side / 10, "the deck differs along x and y: {asymmetric}");
+        // Without the relief the deck's depth is the map's too.
+        let plain = cpu.compose_ground_envelope(w, 0.9, &GroundLab::default(), 1);
+        assert_ne!(plain.deck_opt, env.deck_opt, "the relief moves the deck");
     }
 }
