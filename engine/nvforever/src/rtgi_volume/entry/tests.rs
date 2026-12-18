@@ -89,6 +89,20 @@ fn a_seamless_swap_can_warm_either_side_but_never_another_trip_or_a_refused_devi
     }
 }
 
+/// The arrival closes at the visits' give-up limit, the test aid's shorter one too, not the
+/// constant's.
+#[test]
+fn an_arrival_closes_at_the_visits_give_up_limit() {
+    let (now, p) = (Instant::now(), doc(1));
+    let short = Visits::new(Limits { hold: LIMIT, give_up: Duration::from_secs(3), fade: FADE }).limits().give_up;
+    let mut arrival = super::Arrival::new(short);
+    arrival.step(Some(p), false, true, now);
+    arrival.step(Some(p), false, false, ms(now, 2900));
+    assert!(arrival.admits(Some(p)));
+    arrival.step(Some(p), false, false, ms(now, 3000));
+    assert!(!arrival.admits(Some(p)), "closed at the shortened limit");
+}
+
 #[test]
 fn an_unscreened_arrival_waits_for_the_room_then_fades_without_holding_play() {
     let (now, p) = (Instant::now(), doc(1));

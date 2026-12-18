@@ -173,7 +173,7 @@ pub(crate) fn add(app: &mut App) {
     if again {
         info!("rtgi entry: test aid {AGAIN_AID}: the first travel's visit is travelled into again while its room is solved");
     }
-    app.init_resource::<Arrival>().insert_resource(Entry { visits, worker: Worker::default(), link: link.clone(), budget, taken: None, again: again.then_some(None), travelled: None, mode: Mode::default(), fading: None, remove: None, shown: None })
+    app.insert_resource(Arrival::new(limits.give_up)).insert_resource(Entry { visits, worker: Worker::default(), link: link.clone(), budget, taken: None, again: again.then_some(None), travelled: None, mode: Mode::default(), fading: None, remove: None, shown: None })
         .add_systems(Last, (entry.before(nvf_play::loading::LoadingFinish), uncovered.after(nvf_play::loading::LoadingFinish)));
     // F8 and the debug line, a developer's: only in a build with the aids.
     if crate::dev_aids::ON {
@@ -289,16 +289,29 @@ fn ms(d: Duration) -> f64 {
 /// They grant the destination a bounded opportunity to bind its warm texture, without
 /// blocking play. Script startup can give that same room its first game token after the
 /// intro, so follow that one transition. A replacement game or trip never inherits it.
-#[derive(Resource, Default)]
+#[derive(Resource)]
 pub(super) struct Arrival {
     visit: Option<(Place, Instant)>,
+    /// How long it stays open after the last frame that granted it: the visits' give-up limit
+    /// (its test aid's too).
+    give_up: Duration,
+}
+
+impl Default for Arrival {
+    fn default() -> Arrival {
+        Arrival::new(GIVE_UP)
+    }
 }
 
 impl Arrival {
+    fn new(give_up: Duration) -> Arrival {
+        Arrival { visit: None, give_up }
+    }
+
     fn step(&mut self, here: Option<Place>, opening: bool, swapped: bool, now: Instant) {
         self.visit = here.and_then(|p| {
             if opening || swapped {
-                return Some((p, now + GIVE_UP));
+                return Some((p, now + self.give_up));
             }
             let (old, until) = self.visit?;
             let same = p.cell == old.cell && p.travels == old.travels && (old.game.is_none() || p.game == old.game);
