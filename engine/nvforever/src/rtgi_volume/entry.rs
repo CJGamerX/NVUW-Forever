@@ -396,6 +396,8 @@ fn entry(
         acked,
         ended: ended.as_ref().map(|(p, why)| (*p, why.as_str())),
     };
+    // The visit whose warm texture was asked for in this frame with nothing of its room there before.
+    let mut fresh = None;
     for step in e.visits.frame(&frame) {
         match step {
             Do::Forget => {
@@ -409,7 +411,12 @@ fn entry(
                 }
                 e.forgot();
             }
-            Do::Warm(place) => commands.insert_resource(RtgiRequest::empty(place, WARM)),
+            Do::Warm(place) => {
+                if request.as_deref().is_none_or(|r| !same_room(r.place(), place)) {
+                    fresh = Some(place);
+                }
+                commands.insert_resource(RtgiRequest::empty(place, WARM));
+            }
             Do::Take(place, deadline) => {
                 let streamer = streamer.as_deref().expect("a room is there");
                 let taken = match (world.as_deref(), data.as_deref(), streamer.loaded.get(&INTERIOR)) {
@@ -419,11 +426,7 @@ fn entry(
                     _ => Err("no game data to read the room again from".into()),
                 };
                 match taken {
-                    Err(why) => {
-                        if let Some(d) = e.visits.refused(place, Instant::now(), why) {
-                            e.conclude(&d, screen, &mut commands);
-                        }
-                    }
+                    Err(why) => e.take_refused(place, why, screen, fresh == Some(place), &mut commands),
                     // The test aid: the same travel again while this one is solved.
                     Ok(()) if place.travels > 0 && e.again == Some(None) => {
                         if let Some(t) = e.travelled {
@@ -685,6 +688,18 @@ impl Entry {
         }
     }
 
+    /// The room's take refused (`Do::Take`): the visit's stock light. In play, where its warm texture
+    /// was asked for in this very frame with nothing of the room there before (`fresh`), that request
+    /// goes too, before any view was specialised for a room refused (#8339); under the screen the
+    /// stock light's removal takes it ([`Entry::removal`]).
+    fn take_refused(&mut self, place: Place, why: String, screen: bool, fresh: bool, commands: &mut Commands) {
+        let Some(d) = self.visits.refused(place, Instant::now(), why) else { return };
+        self.conclude(&d, screen, commands);
+        if fresh && !screen {
+            take_away(commands, place);
+        }
+    }
+
     /// [design] The removal [`Entry::conclude`] left for after the screen looked in this frame
     /// (`screen`: a start's or a travel's screen up now): decided again on the screen as it is
     /// now, so that a screen that came down in this very frame (its timeout, or a settle already
@@ -773,6 +788,12 @@ fn take_away(commands: &mut Commands, place: Place) {
             world.remove_resource::<RtgiRequest>();
         }
     });
+}
+
+/// The same room: its cell and travel, whatever its game token (the opening's room is first seen
+/// without one, #8339).
+fn same_room(a: Place, b: Place) -> bool {
+    a.cell == b.cell && a.travels == b.travels
 }
 
 /// [design] The stock light in play with a volume published (`Stocked::Emptied`): the empty texture

@@ -119,6 +119,28 @@ fn an_arrival_waits_for_its_room_past_the_hold() {
     assert_eq!(stock(&v.frame(&arrival(20_000, false))), Some("the give-up limit of 20 s passed before the room could be taken"));
 }
 
+/// A take refused in play in the frame its warm texture was first asked for: that request goes
+/// with the stock light, so no view is specialised for the room refused; one already there before
+/// the frame stays (the view keeps its bindings).
+#[test]
+fn a_take_refused_in_play_takes_away_the_warm_texture_of_its_frame() {
+    let (t0, p) = (Instant::now(), doc(1));
+    for (fresh, after) in [(true, None), (false, Some(Key { place: p, revision: WARM, solved: false }))] {
+        let mut v = visits();
+        assert_eq!(v.frame(&Frame { arrival: true, ..at(t0, 0, Some(p)) }), [Do::Warm(p), Do::Take(p, t0 + GIVE_UP)]);
+        let mut world = World::new();
+        world.insert_resource(entry_of(v));
+        world
+            .run_system_once(move |mut commands: Commands, mut e: ResMut<Entry>| {
+                commands.insert_resource(RtgiRequest::empty(p, WARM));
+                e.take_refused(p, "the capture: no world camera".into(), false, fresh, &mut commands);
+            })
+            .expect("the system runs");
+        assert_eq!(phase(&world.resource::<Entry>().visits), Some(Phase::Stock));
+        assert_eq!(request_key(&world), after);
+    }
+}
+
 #[test]
 fn an_unscreened_arrival_waits_for_the_room_then_fades_without_holding_play() {
     let (now, p) = (Instant::now(), doc(1));
