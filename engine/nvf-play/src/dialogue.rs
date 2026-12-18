@@ -328,7 +328,7 @@ fn response_text(g: &Game) -> Option<String> {
 }
 
 pub(crate) fn observe_classic(state: &mut crate::dialogue_touch::classic_state::State, game: &Game) {
-    state.observe(game, response_text);
+    state.observe(game, |g| crate::voice::talk_line(response_text(g), crate::voice::dialogue_subtitles()));
 }
 
 /// The subtitle of the response being said in the conversation: "Speaker: text".
@@ -406,7 +406,8 @@ pub(crate) fn view_named(g: &Game, speaker: String) -> Option<MenuView> {
         return None;
     }
     if c.line.is_some() || c.choices.is_empty() {
-        return Some(MenuView { speaker, line: response_text(g), choices: Vec::new(), goodbye: false });
+        // Talk subtitles off: the line is heard, not shown (#7519, `crate::voice::talk_line`).
+        return Some(MenuView { speaker, line: crate::voice::talk_line(response_text(g), crate::voice::dialogue_subtitles()), choices: Vec::new(), goodbye: false });
     }
     let choices = c
         .choices
@@ -791,6 +792,7 @@ pub struct DialoguePlugin;
 
 impl Plugin for DialoguePlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::Dialogue.configure(app);
         let talks = match std::env::var("NVF_PLAY_TEST_TALK") {
             Ok(v) => match parse_talks(&v) {
                 Ok(t) => {
@@ -812,7 +814,7 @@ impl Plugin for DialoguePlugin {
             // After the keys of a script's menu (a key that answers a message box is not
             // also a choice), before the frame's scripts (a choice's line starts in the
             // frame it was made).
-            .add_systems(Update, input.in_set(PlaySet::Scripts).after(crate::script_hud::menu_keys).before(crate::script::run_scripts))
+            .add_systems(Update, input.in_set(crate::ScriptStep::Dialogue).after(crate::script_hud::menu_keys).before(crate::script::run_scripts))
             .add_plugins(crate::dialogue_menu::DialogueMenuPlugin)
             .add_systems(Update, (sync_state, draw).chain().in_set(PlaySet::Ui).before(crate::dialogue_menu::DrawMenu));
     }

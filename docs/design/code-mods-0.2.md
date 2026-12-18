@@ -74,9 +74,13 @@ import checks, and per-store guards.
   token because every call can affect only layers or handles already owned by the caller's
   store. Both reject execution inside a hook (`ErrorCode::WrongStage`).
 - **Catalog rollout.** Local folders, ZIP packages, and `fnvtool codemod check/package`
-  support `0.2` immediately. Launcher catalog publication (`crates/nvf-launcher` and
-  `schemas/codemod/codemods-index.schema.json`) updates together once live `0.2` slices
-  are ready for distribution.
+  support every API version the game takes. So do catalogs, for compiled and script mods: the schema
+  (`schemas/codemod/codemods-index.schema.json`), the launcher (`crates/nvf-launcher`) and
+  the source template (`templates/codemods-repo`) list the same versions and permissions
+  as the game, and tests hold them together. Script mods support API 0.4. Motion-tier permissions
+  require a compiled component [documented: crates/fnv-codemod/src/manifest.rs].
+  A release with one the launcher doesn't know can't be installed; the rest of its source can. The same holds for an entry with a field
+  the launcher doesn't know: it is shown greyed, and none of its releases can be installed.
 
 ---
 

@@ -339,14 +339,18 @@ impl<C> IdleSlot<C> {
         self.playing().is_some_and(|c| self.prev.is_some() || c.play.weight() >= 1.0)
     }
 
-    /// A package's idle stops now (fading out from where it is) when `package` asked for
-    /// it: RemoveScriptPackage took that package off (#6148: TTW's birth scene removes
-    /// the wheel-out package and moves the player to the playroom; finishing the 20 s
-    /// clip held the view past the "One Year Later" film) [hypothesis: the original ends
-    /// the idle with the package; design: a package that gives way to another still
-    /// finishes its pass, [`IdleSlot::check_owner`]].
+    /// A package's idle that loops until replaced stops now (fading out from where it
+    /// is) when `package` asked for it: RemoveScriptPackage took that package off (#6148:
+    /// TTW's birth scene removes the wheel-out package, `LooseCG00PlayerSection05`, Loop
+    /// Forever, and moves the player to the playroom; playing the rest of the 20 s clip
+    /// held the view past the "One Year Later" film) [hypothesis: the original ends such
+    /// an idle with the package]. An idle that plays once (or a number of times) plays
+    /// to its end: the opening's stand-up is removed with its package 9.4 s into its
+    /// 11.1 s and plainly finishes in the game (idles.md §2, §5). Called before
+    /// [`IdleSlot::check_owner`] in the same step, which would turn the loop into a last
+    /// pass first. A package that gives way to another still finishes its pass.
     fn stop_package(&mut self, package: FormId) {
-        if let Some(c) = self.cur.as_mut().filter(|c| c.source.of_package() && c.owner == Some(package)) {
+        if let Some(c) = self.cur.as_mut().filter(|c| c.source.of_package() && c.owner == Some(package) && c.play.endless()) {
             c.play.stop();
         }
     }
@@ -1037,6 +1041,8 @@ fn stops_when_fallen(source: IdleSource) -> bool {
 /// What [`drive`] reads and writes of a drawn actor.
 type Drawn = (Entity, &'static RefVisual, &'static ActorRig, Option<&'static mut ActorIdle>, Option<&'static Locomotion>, Option<&'static WeaponHold>);
 
+/// The player's controls, and the arm-wrestling table (whose chairs have no fidgets).
+type PlayerInputs<'w> = (Option<Res<'w, PlayerControl>>, Option<Res<'w, nvf_play::armwrestle::ArmTable>>);
 /// Install the input-driven cancellation ahead of the same frame's body pose.
 pub(crate) fn install_inspect_cancellation(app: &mut App) {
     app.add_systems(Update, cancel_inspect
@@ -1078,7 +1084,7 @@ pub fn drive(
     mut residents: Option<ResMut<Residents>>,
     mut sim: Option<ResMut<nvf_play::sim::SimState>>,
     player: Option<Res<Player>>,
-    control: Option<Res<PlayerControl>>,
+    (control, arm_table): PlayerInputs,
     mut parts: ResMut<ActorParts>,
     mut models: ModelCtx,
     mut actors: Query<Drawn>,
@@ -1098,6 +1104,9 @@ pub fn drive(
         None => (residents.as_deref_mut().and_then(|r| r.own_game()), false),
     };
     let Some(game) = game else { return };
+    // The arm-wrestling table's chairs: who sits there is wrestling or about to, and does not
+    // fidget (`at_arm_table`).
+    let arm_stools = arm_table.as_deref().map_or([None; 2], |t| t.stools);
     // A script's menu (a message box, the character menus) holds the game, as the AI's
     // walks are held (`residents.rs`): the idles may start but stand still until it
     // closes, so a scene goes on where it was [observed: owner's TTW run 2026-11-02, the
@@ -1131,11 +1140,21 @@ pub fn drive(
         .collect();
 
     // Idles that belong to a package or a marker that is no longer the actor's.
+    // Script packages RemoveScriptPackage took off (#6148).
+    let package_stops = std::mem::take(&mut game.package_idle_stops);
+    for &(actor, package) in &package_stops {
+        info!("idle: {} lost its script package {}: an idle it asked for that loops until replaced stops", game.data.name(actor), game.data.name(package));
+    }
     let owner_now = |game: &Game, actor: u32, source: IdleSource| match source {
         IdleSource::MarkerIdles => standing.get(&actor).copied().flatten(),
         _ => package_of(game, actor),
     };
     for slot in [&mut pi.first, &mut pi.third] {
+        // A removed script package's idle first: `check_owner` would make its loop a
+        // last pass (`IdleSlot::stop_package`).
+        for &(_, package) in package_stops.iter().filter(|(a, _)| a.0 == player_ref) {
+            slot.stop_package(package);
+        }
         slot.check_owner(|s| owner_now(game, player_ref, s));
     }
     let mut busy: HashMap<u32, bool> = HashMap::new();
@@ -1156,10 +1175,6 @@ pub fn drive(
     let talk_parts = game.talk_parts();
     // Scripts' StopIdle and ForceStopIdle (`fnv_game::nvse_plugins`).
     let stops = std::mem::take(&mut game.gaps.idle_stops);
-    let package_stops = std::mem::take(&mut game.package_idle_stops);
-    for &(actor, package) in &package_stops {
-        info!("idle: {} lost its script package {}: the idle it asked for stops", game.data.name(actor), game.data.name(package));
-    }
     let pov_stops = std::mem::take(&mut game.gaps.idle_stop_pov);
     // The actors whose fidgets with the weapon away end now (`away_fidget_ends`): the
     // one playing, and one still waiting for its clip.
@@ -1193,21 +1208,21 @@ pub fn drive(
         .filter(|a| {
             let own_idles = seated_idlers.contains(a) && game.package_idles(FormId(*a)).is_some();
             let talking = talk_parts.iter().any(|p| p.actor.0 == *a);
-            furniture_fidget_ends(on_furniture(game, *a), own_idles, talking)
+            furniture_fidget_ends(on_furniture(game, *a) && !at_arm_table(game, &arm_stools, *a), own_idles, talking)
         })
         .collect();
     drop_furniture_fidget_waits(&mut st.waiting, &furniture_off);
     for (e, v, _, idle, lo, _) in &mut actors {
         let Some(mut idle) = idle else { continue };
+        for &(_, package) in package_stops.iter().filter(|(a, _)| a.0 == v.0) {
+            idle.0.stop_package(package);
+        }
         idle.0.check_owner(|s| owner_now(game, v.0, s));
         // Shown dead, or knocked out until it has got up: what it was playing stops, but
         // for an idle a script asked for (`stops_when_fallen`). Before, a corpse went on
         // with its marker's or package's idle (#7043).
         if let Some(c) = idle.0.cur.as_mut().filter(|c| fallen.contains(e) && stops_when_fallen(c.source)) {
             c.play.stop();
-        }
-        for &(_, package) in package_stops.iter().filter(|(a, _)| a.0 == v.0) {
-            idle.0.stop_package(package);
         }
         if stops.contains(&FormId(v.0)) || pov_stops.iter().any(|(a, _)| a.0 == v.0) {
             if let Some(c) = idle.0.cur.as_mut() {
@@ -1296,13 +1311,9 @@ pub fn drive(
     }
     // On furniture in third person: may fidget there (the tree's player nodes want the
     // third person, and a fidget in first person would sway the view) [design].
-    let player_seated = on_furniture(game, player_ref) && control.as_deref().is_some_and(|c| c.third_person_view()) && package_of(game, player_ref).is_none();
+    let player_seated = on_furniture(game, player_ref) && !at_arm_table(game, &arm_stools, player_ref) && control.as_deref().is_some_and(|c| c.third_person_view()) && package_of(game, player_ref).is_none();
     if let Some(c) = pi.third.cur.as_mut().filter(|c| c.source == IdleSource::FurnitureFidget && !player_seated) {
         c.play.stop();
-    }
-    for &(_, package) in package_stops.iter().filter(|(a, _)| a.0 == player_ref) {
-        pi.first.stop_package(package);
-        pi.third.stop_package(package);
     }
     if stops.contains(&FormId(player_ref)) {
         for slot in [&mut pi.first.cur, &mut pi.third.cur].into_iter().flatten() {
@@ -1469,7 +1480,7 @@ pub fn drive(
             let folder = skeleton_folder(&rig.skeleton)?;
             let still = lo.is_some_and(|l| l.velocity == [0.0; 2]);
             let kind = if game.furniture_use(FormId(v.0)).is_some() {
-                on_furniture(game, v.0).then_some(FidgetKind::OnFurniture)?
+                (on_furniture(game, v.0) && !at_arm_table(game, &arm_stools, v.0)).then_some(FidgetKind::OnFurniture)?
             } else if folder.split('\\').any(|p| p == "creatures") {
                 // Alerted: the combat idles; calm: the tree's ordinary idles (#2051).
                 still.then_some(if game.draws_weapon(FormId(v.0)) { FidgetKind::Alerted } else { FidgetKind::Calm })?
@@ -2043,6 +2054,15 @@ fn drop_furniture_fidget_waits(waiting: &mut Vec<(IdleRequest, std::time::Instan
 /// [design, #3407].
 fn seated_dialogue_idle_ends(source: IdleSource, idle_seated: bool, now_seated: bool) -> bool {
     idle_seated && !now_seated && matches!(source, IdleSource::Speaker | IdleSource::Listener)
+}
+
+/// Whether `actor` sits on (or is getting onto) one of the arm-wrestling table's chairs: no
+/// fidget there, the match poses the arms (`armwrestle_arm`, `armwrestle_free_arm`) and a
+/// fidget's body (the chair's lean back, hands behind the head) would pull them off the
+/// table [observed: in game: the player's lean-back fidget started 3 s into the bout;
+/// design: no fidgets at the arm-wrestling table].
+fn at_arm_table(game: &Game, stools: &[Option<FormId>; 2], actor: u32) -> bool {
+    game.furniture_use(FormId(actor)).is_some_and(|u| stools.contains(&Some(u.reference)))
 }
 
 /// Talking gestures still waiting for their clip, of actors in `stale` (moving, no
@@ -2623,6 +2643,54 @@ mod tests {
         s.start(1, IdleSource::Script, None, 1, play(20.0, 0.0, None));
         s.stop_package(p);
         assert!(s.playing().is_some(), "a script's idle is nobody's package's");
+    }
+
+    /// #6148, with the opening (idles.md §2, §5): an idle that plays once is not cut
+    /// short when its package is removed (the stand-up, 9.4 s into 11.1 s, finishes), and
+    /// a looping one is stopped even though the same step's `check_owner` would make its
+    /// loop a last pass (as `drive` calls them: the stop first).
+    #[test]
+    fn a_removed_package_lets_a_one_shot_idle_finish_and_stops_a_loop_before_check_owner() {
+        let p = FormId(1);
+        let mut s: IdleSlot<u8> = IdleSlot::default();
+        s.start(1, IdleSource::PackageBegin, Some(p), 1, play(11.1, 0.0, Some(1)));
+        s.advance(9.4);
+        s.stop_package(p);
+        s.check_owner(|_| None);
+        s.advance(1.0);
+        assert!(s.playing().is_some_and(|c| c.play.weight() >= 1.0), "the stand-up plays on to its end");
+        s.advance(1.0);
+        assert!(s.playing().is_none());
+        // The wheel-out: 20 s, Loop Forever, removed 5 s in.
+        let mut s: IdleSlot<u8> = IdleSlot::default();
+        s.start(1, IdleSource::PackageBegin, Some(p), 1, play(20.0, 0.0, None));
+        s.advance(5.0);
+        s.stop_package(p);
+        s.check_owner(|_| None);
+        assert!(s.playing().is_none(), "stopped, not left to play its last 15 s");
+        s.advance(0.25);
+        assert!(s.is_empty());
+    }
+
+    /// #6148: the idle that turns the view lets the view go once its removed package
+    /// stops it (`PlayerIdles::holds_camera`, which the view's hold follows).
+    #[test]
+    fn a_removed_package_lets_go_of_the_view() {
+        let p = FormId(1);
+        let mut pi = PlayerIdles::default();
+        let clip = Arc::new(Clip {
+            name: "Wheelout".into(), start: 0.0, stop: 20.0, frequency: 1.0, cycle_type: 0,
+            tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None,
+            text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(),
+            free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+        });
+        pi.first.start(1, IdleSource::PackageBegin, Some(p), clip, play(20.0, 0.0, None));
+        pi.first.cur.as_mut().unwrap().holds = true;
+        pi.first.advance(5.0);
+        assert!(pi.holds_camera());
+        pi.first.stop_package(p);
+        pi.first.advance(0.3);
+        assert!(!pi.holds_camera(), "the view is the player's again after the fade-out");
     }
 
     #[test]
