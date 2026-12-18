@@ -159,8 +159,7 @@ fn plugin_bytes() -> Vec<u8> {
         source_script(S_STORY_QUEST, "TestStoryQuestScript", "short iDone\nbegin GameMode\nif TestGuardRef.GetDead\nset iDone to 1\nendif\nend\n"),
         // Built like the ambush, but its actors stand there from the start.
         source_script(S_SCENE, "TestSceneScript", "short bDone\nbegin OnTriggerEnter player\nif bDone == 0\nTestLocalARef.Enable\nTestLocalBRef.Enable\nset bDone to 1\nendif\nend\n"),
-        // A story NPC whose blocks answer the player's hit and kill only (Orris's, SCPT
-        // 0x00118A79, turns his thugs on the player from its `OnHit player`).
+        // A story NPC whose blocks answer the player's hit and kill only.
         source_script_with(
             S_PARTY_NPC,
             "TestPartyNpcScript",
