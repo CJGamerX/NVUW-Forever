@@ -549,13 +549,13 @@ fn format_error(err: &JoinError) -> (String, Vec<SectionLine>) {
             push_dim(&mut out, hint);
             tr("Cannot Join Co-op Lobby").to_string()
         }
-        JoinErrorDetail::Unreachable { reason, lan_hint } => {
+        JoinErrorDetail::Unreachable { reason, lan_port } => {
             push_bright(&mut out, tr_str(reason).to_string());
-            if *lan_hint {
+            if let Some(port) = lan_port {
                 push_blank(&mut out);
                 push_dim(
                     &mut out,
-                    tr("Make sure the host's lobby is open, UDP port 47960 is allowed through both firewalls, and both PCs can reach each other."),
+                    trf("Make sure the host's lobby is open, UDP port {port} is allowed through both firewalls, and both PCs can reach each other.", &[("port", port)]).to_string(),
                 );
             }
             tr("Could Not Reach Host").to_string()
@@ -678,6 +678,12 @@ mod tests {
     }
 
     #[test]
+    fn unreachable_hint_uses_the_join_port() {
+        let (_, lines) = format_error(&JoinError::unreachable("Timeout", Some(27973)));
+        assert!(lines.iter().any(|line| line.text.contains("27973")));
+    }
+
+    #[test]
     fn all_join_error_variants_format_cleanly_without_raw_placeholders() {
         let samples = [
             JoinError::load_order_mismatch(None, None, None),
@@ -687,7 +693,7 @@ mod tests {
             JoinError::required_feature_mismatch(99999, Some("0.9.3"), "0.9.2"),
             JoinError::lobby_full(),
             JoinError::auth_or_code(AuthOrCodeKind::WrongPassword, "Wrong password for this lobby."),
-            JoinError::unreachable("No answer from the host.", true),
+            JoinError::unreachable("No answer from the host.", Some(27973)),
             JoinError::rejected(RejectKind::NoAnswer, "Host did not answer."),
             JoinError::service_refusal("Maintenance window."),
         ];

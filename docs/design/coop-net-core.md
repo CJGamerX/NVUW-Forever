@@ -152,12 +152,12 @@ All of it is sans-IO and tested on its own:
   the switch is kept by the settings page with the other rows, and a later part writes the
   lobby's code for the host to copy.
 
-## Optional join diagnostics (`#7719` optional feature `372`) [design]
+## Optional join diagnostics (`#7719` optional feature `8016`) [design]
 
-- `engine/nvf-coop/features/join_diag.wire` (`372 1 optional`) carries optional pre-join
+- `engine/nvf-coop/features/join_diag.wire` (`8016 1 optional`) carries optional pre-join
   version and active plugin load-order diagnostics over kind 32 extension datagrams (`<= 1024` bytes)
-  without bumping `FAMILY` (`256`) or breaking compatibility with older peers that omit feature `372`.
-- **When both peers negotiate feature `372`:** after `Msg::Welcome`, the host streams paged
+  without bumping `FAMILY` (`256`) or breaking compatibility with older peers that omit feature `8016`.
+- **When both peers negotiate feature `8016`:** after `Msg::Welcome`, the host streams paged
   `DiagPacket::ProfilePage` packets holding its `nvf_build::describe()` version string,
   lossless FNV-1a 64-bit `load_order_hash`, truncation flag, and ordered plugin list (`<= 512`
   aggregate plugin ceiling with strict per-page header consistency); the guest validates build
@@ -165,7 +165,7 @@ All of it is sans-IO and tested on its own:
   hash when wire display names exceed 128 bytes or counts are capped, plus duplicate-aware
   `diff_load_order`) before accepting `Event::Welcomed`, sending `Msg::Bye` and emitting
   `Event::JoinRejected(JoinError)` on mismatch. Alongside `Msg::Incompatible`, a host whose
-  peer offered feature `372` may also send an admission-proved `DiagPacket::HostBuild` packet so
+  peer offered feature `8016` may also send an admission-proved `DiagPacket::HostBuild` packet so
   protocol or required-feature refusals display the host's build version.
 - **Online fallback:** `nvf-signal`'s `CreateLobby` and `LobbyInfo` carry an optional
   `#[serde(default)] plugins: Vec<String>` list alongside `load_order_hash`; when a matchmaking

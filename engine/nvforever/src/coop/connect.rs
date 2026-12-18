@@ -275,7 +275,7 @@ pub(super) fn network_side(service: &str, port: u16, name: &str, o: &HostOptions
 
 /// A guest's link to the host `at` names (an online code, an address code, or an address),
 /// with the lobby's password (empty: none; the service checks it for an online code).
-pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, Control), Box<nvf_coop::join_error::JoinError>> {
+pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, Control, Option<u16>), Box<nvf_coop::join_error::JoinError>> {
     use nvf_coop::join_error::{AuthOrCodeKind, JoinError};
 
     let my_plugins = plugins();
@@ -290,13 +290,13 @@ pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, 
         let token = stack::token_of(&me.public());
         let fp = me.fingerprint();
         let (stack, control) = Stack::join_online(&service, code, name, nvf_coop::online::GuestProfile { load_order_hash: &load_order(), plugins: &my_plugins, edition: &edition() }, password, me)
-            .map_err(|e| Box::new(JoinError::unreachable(trf("Cannot open a connection: {e}", &[("e", &e)]).to_string(), false)))?;
+            .map_err(|e| Box::new(JoinError::unreachable(trf("Cannot open a connection: {e}", &[("e", &e)]).to_string(), None)))?;
         info!("co-op: joining online code {at} through {service} as {name} (encrypted; this game's key {fp})");
         let admission = stack.admission();
         let s = Session::join_on(Box::new(stack), Box::new(admission), &[stack::ONLINE_HOST], 0, name, token);
         let link = Link::new(s).map_err(|e| Box::new(JoinError::other(e.to_string())))?;
         link.set_join_profile(nvf_build::describe(), &my_plugins);
-        return Ok((link, control));
+        return Ok((link, control, None));
     }
     let (candidates, key) = match Lobby::decode(at) {
         Some(l) => (l.candidates(reach::local_ip), l.key()),
@@ -309,8 +309,9 @@ pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, 
             tr("That is not a lobby code: check it with the host."),
         )));
     }
+    let lan_port = candidates.first().map(SocketAddr::port);
     let socks = Sockets::guest(&candidates)
-        .map_err(|e| Box::new(JoinError::unreachable(trf("Cannot open a connection: {e}", &[("e", &e)]).to_string(), true)))?;
+        .map_err(|e| Box::new(JoinError::unreachable(trf("Cannot open a connection: {e}", &[("e", &e)]).to_string(), lan_port)))?;
     let me = identity();
     let token = stack::token_of(&me.public());
     info!("co-op: joining {candidates:?} as {name} (encrypted; this game's key {})", me.fingerprint());
@@ -319,7 +320,7 @@ pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, 
     let s = Session::join_on(Box::new(stack), Box::new(admission), &candidates, key, name, token);
     let link = Link::new(s).map_err(|e| Box::new(JoinError::other(e.to_string())))?;
     link.set_join_profile(nvf_build::describe(), &my_plugins);
-    Ok((link, control))
+    Ok((link, control, lan_port))
 }
 
 /// An address typed in (a host name or IP, with or without the port).

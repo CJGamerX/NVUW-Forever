@@ -163,7 +163,7 @@ pub enum JoinErrorDetail {
     },
     Unreachable {
         reason: String,
-        lan_hint: bool,
+        lan_port: Option<u16>,
     },
     Rejected {
         kind: RejectKind,
@@ -274,11 +274,11 @@ impl JoinError {
         }
     }
 
-    pub fn unreachable(reason: impl Into<String>, lan_hint: bool) -> Self {
+    pub fn unreachable(reason: impl Into<String>, lan_port: Option<u16>) -> Self {
         let reason = reason.into();
         Self {
             summary: reason.clone(),
-            detail: JoinErrorDetail::Unreachable { reason, lan_hint },
+            detail: JoinErrorDetail::Unreachable { reason, lan_port },
         }
     }
 

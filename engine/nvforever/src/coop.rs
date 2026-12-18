@@ -380,6 +380,7 @@ pub(crate) struct Coop {
     /// Structured join failure awaiting the in-game modal popup ([`error_dialog`]).
     pending_error_popup: Option<nvf_coop::join_error::JoinError>,
     finding_since: Option<f32>,
+    join_lan_port: Option<u16>,
     /// A join from the main menu: the save that loads once the host welcomes this game,
     /// and the lobby's code and password the load carries ([`menu_join_step`]).
     load_on_welcome: Option<(std::path::PathBuf, String, String)>,
@@ -554,6 +555,7 @@ impl Coop {
             untold_failure: None,
             pending_error_popup: None,
             finding_since: None,
+            join_lan_port: None,
             load_on_welcome: None,
             forms_set: false,
             rules_set: false,
@@ -1270,6 +1272,7 @@ impl Coop {
                     self.link = Some(link);
                     self.session_seen = true;
                     self.control = None;
+                    self.join_lan_port = None;
                     self.joining = Joining::Finding;
                     self.finding_since = None;
                     self.awaiting_host = false;
@@ -1279,7 +1282,8 @@ impl Coop {
             return;
         }
         match connect::guest_link(at, &self.name, &self.join_password) {
-            Ok((link, control)) => {
+            Ok((link, control, lan_port)) => {
+                self.join_lan_port = lan_port;
                 self.joined_code = Some(at.to_string());
                 self.progress.places.reset_guest();
                 self.link = Some(link);
@@ -1631,7 +1635,7 @@ fn lobby(
             coop.control = None;
             coop.fail_detailed(nvf_coop::join_error::JoinError::unreachable(
                 tr("No answer from the host: check the code, and that their lobby is open."),
-                true,
+                coop.join_lan_port,
             ));
         }
     }

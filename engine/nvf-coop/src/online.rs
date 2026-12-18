@@ -924,7 +924,7 @@ impl Online {
                             }
                             Action::Failed if !crate::prefs::relay_through_others() => {
                                 let why = if self.no_stun { UDP_BLOCKED } else { "Couldn't reach the host from your network, and Co-op connection is set to Direct only (no relay through another player)." };
-                                record_failure(&mut self.events, &mut self.last_failure, crate::join_error::JoinError::unreachable(why, false));
+                                record_failure(&mut self.events, &mut self.last_failure, crate::join_error::JoinError::unreachable(why, None));
                                 done = true;
                             }
                             Action::Failed => {
@@ -1059,7 +1059,7 @@ impl Online {
                     }
                     relay::Action::GiveUp(_) if no_stun => {
                         log::info!("{}", Connect { host: false, path: report::Path::None, nat: self.nat, peer_nat, elapsed: self.go_at.map_or(std::time::Duration::ZERO, |t| now.saturating_duration_since(t)) });
-                        record_failure(&mut self.events, &mut self.last_failure, crate::join_error::JoinError::unreachable(UDP_BLOCKED, false));
+                        record_failure(&mut self.events, &mut self.last_failure, crate::join_error::JoinError::unreachable(UDP_BLOCKED, None));
                     }
                     relay::Action::GiveUp(_) if r.relayed_once => {
                         self.events.push(OnlineEvent::Note("the relay to the host is gone and no other player can relay: the session ends".into()));
@@ -1067,7 +1067,7 @@ impl Online {
                     }
                     relay::Action::GiveUp(why) => {
                         log::info!("{}", Connect { host: false, path: report::Path::None, nat: self.nat, peer_nat, elapsed: self.go_at.map_or(std::time::Duration::ZERO, |t| now.saturating_duration_since(t)) });
-                        record_failure(&mut self.events, &mut self.last_failure, crate::join_error::JoinError::unreachable(give_up_text(why, host_port_open(remotes)), false));
+                        record_failure(&mut self.events, &mut self.last_failure, crate::join_error::JoinError::unreachable(give_up_text(why, host_port_open(remotes)), None));
                     }
                 }
             }
