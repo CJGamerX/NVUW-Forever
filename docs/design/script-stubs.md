@@ -39,7 +39,7 @@ counts each stub's calls; condition uses (CTDA) are the catalogue's
 (`schemas/script/functions.json`, from xEdit's table and the masters' scan). It lists every
 stub and no-op with its status and catalogue origin (`GECK1`, `VEGAS1`, … or an extender's,
 with the stub count per origin in `summary.by_origin`), sorted by use, and the functions
-used but not registered at all (§6). The smoke scenario `script-stubs` (tools/smoke/scenarios.toml) checks the counts
+used but not registered at all (§6). The smoke scenario `script-stubs` (tools/smoke/scenarios/) checks the counts
 of §1, kept in tools/smoke/expected/script-stubs.toml (a branch that implements a stub
 changes them there; `cargo test -p fnv-game` checks the stub and status counts against the
 registry).
@@ -610,7 +610,8 @@ use in the masters) by the form type codes of `fnv_script::vm::form_type_code`, 
 seven more base-game functions players' games call: SameFaction, SameSex,
 HasFriendDisposition, GetFatiguePercentage, GetTimeDead, GetLastHitCritical (all
 `Impl`) and GetVampire (`NoOp`). SameSexAsPC (0x1087, condition index 135) followed in #3787,
-seen in one player's modded game (25 calls).
+seen in one player's modded game (25 calls); SameFactionAsPC (0x1085, condition index 133) in #8788,
+seen in a player's game on 0.10.0 (42 calls).
 
 Condition indices with no page in the catalogue were not counted here until #3614
 (2026-11-23): 123 and 258 reached every player (as `0x107B` and `0x1102` in the player
