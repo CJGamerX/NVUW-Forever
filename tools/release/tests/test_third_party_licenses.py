@@ -242,7 +242,9 @@ class ProfilerBuild(unittest.TestCase):
         out, _ = tpl.render(self.pkgs, "rustc 1.0.0 (test)", tracy=tpl.TRACY_NOTICES)
         self.assertTrue(out.startswith("NVForever's programs (fnvtool, nvforever-launcher, nvforever, nvf-viewer, tracy-capture) are built"))
         self.assertIn("tracy-capture is built from C and C++ sources", out)
-        self.assertEqual(out.index("NVIDIA Streamline"), out.index("NVIDIA Streamline"), "the default notices stay")
+        self.assertIn("NVIDIA Streamline 2.14.16", out, "the default notices stay")
+        self.assertEqual(tpl.NOTICES[0], STREAMLINE)
+        self.assertIn(STREAMLINE.source, out, "the default notices stay")
         for n in tpl.TRACY_NOTICES:
             self.assertIn(f"- {n.name} (", out)
             self.assertTrue(n.file.is_file(), n.file)

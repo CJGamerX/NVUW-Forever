@@ -31,25 +31,29 @@ diff --git a/capture/src/capture.cpp b/capture/src/capture.cpp
      exit( 1 );
  }
  
-@@ -51,8 +62,15 @@
+@@ -51,8 +62,19 @@
  #ifdef _WIN32
      if( !AttachConsole( ATTACH_PARENT_PROCESS ) )
      {
 -        AllocConsole();
 -        SetConsoleMode( GetStdHandle( STD_OUTPUT_HANDLE ), 0x07 );
-+        // NVForever patch: a launcher that redirected our output (a pipe or a file) wants
-+        // no console window; AllocConsole would flash one even under CREATE_NO_WINDOW.
++        // NVForever patch: with stdout and stderr absent or redirected (a pipe, a file, NUL)
++        // the launcher wants no console window; AllocConsole would flash one even under
++        // CREATE_NO_WINDOW. GetConsoleMode succeeds only on a real console handle.
 +        const HANDLE out = GetStdHandle( STD_OUTPUT_HANDLE );
-+        const bool redirected = out != nullptr && out != INVALID_HANDLE_VALUE && GetFileType( out ) != FILE_TYPE_CHAR;
-+        if( !redirected )
++        const HANDLE err = GetStdHandle( STD_ERROR_HANDLE );
++        DWORD mode = 0;
++        const bool outConsole = out != nullptr && out != INVALID_HANDLE_VALUE && GetConsoleMode( out, &mode );
++        const bool errConsole = err != nullptr && err != INVALID_HANDLE_VALUE && GetConsoleMode( err, &mode );
++        if( outConsole || errConsole )
 +        {
 +            AllocConsole();
-+            SetConsoleMode( GetStdHandle( STD_OUTPUT_HANDLE ), 0x07 );
++            if( outConsole ) SetConsoleMode( GetStdHandle( STD_OUTPUT_HANDLE ), 0x07 );
 +        }
      }
  #endif
  
-@@ -64,9 +82,10 @@
+@@ -64,9 +86,10 @@
      int port = 8086;
      int seconds = -1;
      int64_t memoryLimit = -1;
@@ -61,7 +65,7 @@ diff --git a/capture/src/capture.cpp b/capture/src/capture.cpp
      {
          switch( c )
          {
-@@ -88,6 +107,9 @@
+@@ -88,6 +111,9 @@
          case 'm':
              memoryLimit = std::clamp( atoll( optarg ), 1ll, 999ll ) * tracy::GetPhysicalMemorySize() / 100;
              break;
@@ -71,7 +75,7 @@ diff --git a/capture/src/capture.cpp b/capture/src/capture.cpp
          default:
              Usage();
              break;
-@@ -128,6 +150,8 @@
+@@ -128,6 +154,8 @@
      sigaction( SIGINT, &sigint, &oldsigint );
  #endif
  

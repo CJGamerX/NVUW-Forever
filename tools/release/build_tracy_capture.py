@@ -118,11 +118,11 @@ def fetch(src: Source, cache: Path) -> Path:
     print(f"{src.name} {src.note}: downloading {src.url}")
     part = dest.with_suffix(".part")
     req = urllib.request.Request(src.url, headers={"User-Agent": "nvforever-build"})
-    with urllib.request.urlopen(req, timeout=120) as r, open(part, "wb") as f:
-        shutil.copyfileobj(r, f)
     try:
+        with urllib.request.urlopen(req, timeout=120) as r, open(part, "wb") as f:
+            shutil.copyfileobj(r, f)
         verify(part, src.sha256)
-    except BuildError:
+    except BaseException:
         part.unlink(missing_ok=True)
         raise
     part.replace(dest)

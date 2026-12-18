@@ -91,6 +91,16 @@ class Download(unittest.TestCase):
                 btc.fetch(src, self.dir / "cache")
         self.assertEqual(list((self.dir / "cache").iterdir()), [], "neither the tarball nor a .part file is kept")
 
+    def test_a_stream_failing_midway_leaves_no_part_file(self):
+        class Broken(io.BytesIO):
+            def read(self, *a):
+                raise OSError("connection reset")
+        src = self.source(b"payload")
+        with mock.patch.object(btc.urllib.request, "urlopen", return_value=Broken(b"payload")):
+            with self.assertRaises(OSError):
+                btc.fetch(src, self.dir / "cache")
+        self.assertEqual(list((self.dir / "cache").iterdir()), [])
+
     def test_a_good_download_is_kept_and_reused_without_the_network(self):
         src = self.source(b"payload")
         with mock.patch.object(btc.urllib.request, "urlopen", return_value=io.BytesIO(b"payload")) as op:
@@ -182,8 +192,11 @@ class Patch(unittest.TestCase):
         self.assertNotIn("csvexport", self.TEXT)
 
     def test_no_console_is_allocated_for_redirected_output(self):
-        self.assertIn("GetFileType( out ) != FILE_TYPE_CHAR", self.TEXT)
-        self.assertIn("if( !redirected )", self.TEXT)
+        for need in ("GetConsoleMode( out, &mode )", "GetConsoleMode( err, &mode )",
+                     "STD_OUTPUT_HANDLE", "STD_ERROR_HANDLE", "if( outConsole || errConsole )",
+                     "if( outConsole ) SetConsoleMode"):
+            self.assertIn(need, self.TEXT)
+        self.assertNotIn("FILE_TYPE_CHAR", self.TEXT.replace("NVForever patch", ""), "NUL is a char device")
 
     def test_stdin_end_stops_the_capture_only_with_the_option(self):
         self.assertIn('"a:o:p:fs:m:e"', self.TEXT)
