@@ -88,6 +88,8 @@ pub struct Inputs {
     pub official: bool,
     /// `NVF_REPORTS_PRODUCTION=1`.
     pub production: bool,
+    /// This build's channel: a profiler build never uploads a result [design: #8602].
+    pub channel: nvf_build::Channel,
 }
 
 /// What the benchmark's destination passes as the hand report's official-build step: met
@@ -102,6 +104,9 @@ pub const ANY_BUILD_MAY_SEND: bool = true;
 /// Whether a result may be sent and where (module notes); the reason when not, in words a
 /// line of the log can carry.
 pub fn decide(i: &Inputs) -> Result<Sender, String> {
+    if i.channel == nvf_build::Channel::Profiler {
+        return Err("profiler builds do not upload benchmark results".into());
+    }
     if i.env_off {
         return Err("reports are off for this run (NVF_REPORTS=0)".into());
     }
@@ -177,6 +182,7 @@ pub fn sender_in(home: &EngineHome, env: &Env, forced_off: Option<&'static str>)
         forced_off,
         official: super::OFFICIAL_BUILD,
         production: super::production_allowed(),
+        channel: nvf_build::channel(),
     })
 }
 
@@ -545,6 +551,16 @@ mod tests {
 
     fn names(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_profiler_build_never_uploads_a_benchmark_result() {
+        use nvf_build::Channel;
+        assert!(decide(&Inputs { channel: Channel::Stable, ..on() }).is_ok());
+        assert!(decide(&Inputs { channel: Channel::Nightly, ..on() }).is_ok());
+        assert_eq!(decide(&Inputs { channel: Channel::Profiler, ..on() }).map(|s| s.endpoint), Err("profiler builds do not upload benchmark results".to_string()));
+        let test_server = Inputs { channel: Channel::Profiler, test_on: true, endpoint_env: Some("http://127.0.0.1:8787".into()), ..on() };
+        assert!(decide(&test_server).is_err(), "not even to a test server");
     }
 
     #[test]
