@@ -181,10 +181,10 @@ fn window_monitor_extent(window: Option<&Window>) -> Extent3d {
         .unwrap_or(Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 })
 }
 
-fn publish_projected_scale(projected: Option<&mut ProjectedGlassScale>, scale: Option<f32>) {
+fn publish_projected_scale(projected: Option<&mut ProjectedGlassScale>, next: ProjectedGlassScale) {
     if let Some(p) = projected {
-        if p.0 != scale {
-            p.0 = scale;
+        if *p != next {
+            *p = next;
         }
     }
 }
@@ -214,7 +214,8 @@ fn resize_monitor_target(
         }
     }
     let scale = projected_glass_scale(&monitor.glass, size);
-    publish_projected_scale(projected, Some(scale));
+    let viewport = UVec2::new(size.width, size.height);
+    publish_projected_scale(projected, ProjectedGlassScale::for_viewport(viewport, scale));
     monitor.size = size;
     info!("terminal view: monitor resized to {}x{} (projected glass scale {scale:.3})", size.width, size.height);
     true
@@ -261,6 +262,7 @@ fn show(
     mut drawn: Local<Drawn>,
 ) {
     let Some(picture) = picture.filter(|_| screen.0.is_some()) else {
+        let was_failed = drawn.failed;
         if !drawn.entities.is_empty() || view.is_some() || drawn.failed {
             for e in drawn.entities.drain(..) {
                 commands.entity(e).despawn();
@@ -269,7 +271,9 @@ fn show(
             commands.remove_resource::<MonitorView>();
             commands.remove_resource::<Monitor>();
         }
-        publish_projected_scale(projected.as_deref_mut(), None);
+        if was_failed {
+            publish_projected_scale(projected.as_deref_mut(), ProjectedGlassScale::default());
+        }
         return;
     };
     if drawn.failed {
@@ -311,10 +315,12 @@ fn show(
             drawn.warned = true;
         }
         drawn.failed = true;
+        publish_projected_scale(projected.as_deref_mut(), ProjectedGlassScale::default());
         return;
     };
     let scale = projected_glass_scale(&view.glass, size);
-    publish_projected_scale(projected.as_deref_mut(), Some(scale));
+    let viewport = UVec2::new(size.width, size.height);
+    publish_projected_scale(projected.as_deref_mut(), ProjectedGlassScale::for_viewport(viewport, scale));
     info!("terminal view: the monitor drawn ({} shapes, power button {}, {}x{}, projected glass scale {scale:.3}), the camera {DISTANCE} in front", view.shapes, if view.button.is_some() { "found" } else { "missing" }, size.width, size.height);
     commands.insert_resource(Monitor { camera: view.camera, glass: view.glass, button: view.button, size });
     commands.insert_resource(MonitorView { image: view.image });
@@ -777,14 +783,19 @@ mod tests {
         assert_eq!(projected_glass_scale(&glass, ext(7680, 4320)), nvf_play::terminal::MAX_SCALE);
     }
 
-    #[test]
-    fn monitor_preserves_logical_1350x960_uv_and_pointer_hit_testing_across_resolutions_and_resize() {
+    fn terminal_view_test_app(
+        width: u32,
+        height: u32,
+        glass_height_fraction: f32,
+        with_power_button: bool,
+        has_screen_glass: bool,
+    ) -> (App, crate::outfits::tests::TestFiles) {
         use bevy::asset::{AssetEventSystems, AssetPlugin};
         use bevy::camera::{CameraPlugin, CameraUpdateSystems};
         use bevy::mesh::MeshPlugin;
         use bevy::window::{ExitCondition, WindowPlugin};
 
-        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        let (mut app, files) = crate::outfits::tests::asset_fixture();
         app.add_plugins((
             MinimalPlugins,
             AssetPlugin::default(),
@@ -795,7 +806,7 @@ mod tests {
             bevy::input::InputPlugin,
             WindowPlugin {
                 primary_window: Some(Window {
-                    resolution: bevy::window::WindowResolution::new(1280, 720),
+                    resolution: bevy::window::WindowResolution::new(width, height),
                     ..default()
                 }),
                 exit_condition: ExitCondition::DontExit,
@@ -818,11 +829,8 @@ mod tests {
         .add_plugins(TerminalViewPlugin);
         nvf_play::terminal::register_raster_target(&mut app);
 
-        // Write a minimal authored terminal NIF matching TerminalInterface01.nif's screen:0
-        // proportions (`0.735` of view height, `(0..0.767, 0..0.755)` UVs) plus `PowerButton:0`
-        // into the test VFS.
         let view_h = 2.0 * DISTANCE * (FOV * 0.5).tan();
-        let hz = 0.735 * view_h * 0.5;
+        let hz = glass_height_fraction * view_h * 0.5;
         let hx = hz * (0.767 * TEXTURE_UNITS.x) / (0.755 * TEXTURE_UNITS.y);
         let z_mid = -DROP;
         let nif_bytes = {
@@ -856,16 +864,26 @@ mod tests {
             let mut root_full = Vec::new();
             root_full.extend([0u32, 0, u32::MAX, 14].into_iter().flat_map(u32::to_le_bytes));
             root_full.extend([0.0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 1.].into_iter().flat_map(f32::to_le_bytes));
-            root_full.extend([0u32, u32::MAX, 2, 1, 3, 0].into_iter().flat_map(u32::to_le_bytes));
-            let blocks: [(&str, Vec<u8>); 5] = [
-                ("NiNode", root_full),
-                ("NiTriStrips", push_shape(1, 2)),
-                ("NiTriStripsData", push_quad([-hx, z_mid - hz, hx, z_mid + hz], 0.0, [0.767, 0.755])),
-                ("NiTriStrips", push_shape(2, 4)),
-                ("NiTriStripsData", push_quad([hx + 0.1, z_mid - hz, hx + 0.45, z_mid - hz + 0.35], -0.10, [1.0, 1.0])),
-            ];
+            let mut blocks = Vec::new();
+            let mut block_type_idx = vec![0u16, 1, 2];
+            let screen_name = if has_screen_glass { "screen:0" } else { "case:0" };
+            let mut names = vec!["Root", screen_name];
+            if with_power_button {
+                root_full.extend([0u32, u32::MAX, 2, 1, 3, 0].into_iter().flat_map(u32::to_le_bytes));
+                blocks.push(root_full);
+                blocks.push(push_shape(1, 2));
+                blocks.push(push_quad([-hx, z_mid - hz, hx, z_mid + hz], 0.0, [0.767, 0.755]));
+                blocks.push(push_shape(2, 4));
+                blocks.push(push_quad([hx + 0.1, z_mid - hz, hx + 0.45, z_mid - hz + 0.35], -0.10, [1.0, 1.0]));
+                block_type_idx.extend([1, 2]);
+                names.push("PowerButton:0");
+            } else {
+                root_full.extend([0u32, u32::MAX, 1, 1, 0].into_iter().flat_map(u32::to_le_bytes));
+                blocks.push(root_full);
+                blocks.push(push_shape(1, 2));
+                blocks.push(push_quad([-hx, z_mid - hz, hx, z_mid + hz], 0.0, [0.767, 0.755]));
+            }
             let block_types = ["NiNode", "NiTriStrips", "NiTriStripsData"];
-            let block_type_idx = [0u16, 1, 2, 1, 2];
             let mut out = b"Gamebryo File Format, Version 20.2.0.7\n".to_vec();
             out.extend(0x1402_0007u32.to_le_bytes());
             out.push(1);
@@ -877,26 +895,50 @@ mod tests {
                 out.extend(kind.as_bytes());
             }
             for idx in block_type_idx { out.extend(idx.to_le_bytes()); }
-            for (_, b) in &blocks { out.extend((b.len() as u32).to_le_bytes()); }
-            let names = ["Root", "screen:0", "PowerButton:0"];
+            for b in &blocks { out.extend((b.len() as u32).to_le_bytes()); }
             out.extend([names.len() as u32, names.iter().map(|s| s.len() as u32).max().unwrap()].into_iter().flat_map(u32::to_le_bytes));
             for n in names {
                 out.extend((n.len() as u32).to_le_bytes());
                 out.extend(n.as_bytes());
             }
             out.extend(0u32.to_le_bytes());
-            for (_, b) in blocks { out.extend(b); }
+            for b in blocks { out.extend(b); }
             out.extend([1u32, 0].into_iter().flat_map(u32::to_le_bytes));
             out
         };
-        let nif_dir = _files.path().join("meshes/terminals");
+        let nif_dir = files.path().join("meshes/terminals");
         std::fs::create_dir_all(&nif_dir).unwrap();
         std::fs::write(nif_dir.join("terminalinterface01.nif"), nif_bytes).unwrap();
         let schema = app.world().resource::<nvf_assets::GameData>().schema.clone();
         app.insert_resource(nvf_assets::GameData::new(
-            std::sync::Arc::new(fnv_vfs::Vfs::open(_files.path(), &[]).unwrap()),
+            std::sync::Arc::new(fnv_vfs::Vfs::open(files.path(), &[]).unwrap()),
             schema,
         ));
+        (app, files)
+    }
+
+    fn test_terminal_session(label: &str) -> nvf_play::terminal::Session {
+        nvf_play::terminal::Session {
+            reference: fnv_sim::FormId(1),
+            base: fnv_sim::FormId(2),
+            page: nvf_play::terminal::Page::LockedOut([label.into(), "Test".into()]),
+        }
+    }
+
+    fn terminal_glass_material_id(app: &mut App) -> AssetId<NifMaterial> {
+        let mut mat_q = app.world_mut().query::<(&Name, &MeshMaterial3d<NifMaterial>)>();
+        mat_q
+            .iter(app.world())
+            .find(|(n, _)| n.as_str() == "Terminal monitor screen:0")
+            .unwrap()
+            .1
+             .0
+            .id()
+    }
+
+    #[test]
+    fn monitor_preserves_logical_1350x960_uv_and_pointer_hit_testing_across_resolutions_and_resize() {
+        let (mut app, _files) = terminal_view_test_app(1280, 720, 0.735, true, true);
 
         // Open a terminal at 720p -> stays 1280x960 (1.0x).
         app.world_mut().resource_mut::<TerminalScreen>().0 = Some(nvf_play::terminal::Session {
@@ -1074,140 +1116,22 @@ mod tests {
 
     #[test]
     fn direct_high_res_open_rebinds_glass_material_when_projected_scale_supersedes_window_fallback() {
-        use bevy::asset::{AssetEventSystems, AssetPlugin};
-        use bevy::camera::{CameraPlugin, CameraUpdateSystems};
-        use bevy::mesh::MeshPlugin;
-        use bevy::window::{ExitCondition, WindowPlugin};
-
-        let (mut app, _files) = crate::outfits::tests::asset_fixture();
-        app.add_plugins((
-            MinimalPlugins,
-            AssetPlugin::default(),
-            bevy::image::ImagePlugin::default(),
-            MeshPlugin,
-            CameraPlugin,
-            bevy::transform::TransformPlugin,
-            bevy::input::InputPlugin,
-            WindowPlugin {
-                primary_window: Some(Window {
-                    // Direct 4K launch before the terminal ever opens.
-                    resolution: bevy::window::WindowResolution::new(3840, 2160),
-                    ..default()
-                }),
-                exit_condition: ExitCondition::DontExit,
-                ..default()
-            },
-        ))
-        .init_asset::<NifMaterial>()
-        .init_resource::<Assets<StandardMaterial>>()
-        .init_resource::<bevy::render::texture::ManualTextureViews>()
-        .init_resource::<nvf_play::bindings::Bindings>()
-        .configure_sets(Update, (nvf_play::PlaySet::Ui, nvf_play::PlaySet::Sync).chain())
-        .add_systems(PostStartup, bevy::render::camera::camera_system.in_set(CameraUpdateSystems))
-        .add_systems(
-            PostUpdate,
-            bevy::render::camera::camera_system
-                .in_set(CameraUpdateSystems)
-                .before(AssetEventSystems)
-                .before(bevy::camera::visibility::update_frusta),
-        )
-        .add_plugins(TerminalViewPlugin);
-        nvf_play::terminal::register_raster_target(&mut app);
-
         // Glass covering ~0.82 of view height so projected_glass_scale at 3840x2160 (2.5x)
-        // strictly exceeds window_target_scale (2.25x), mirroring the real TerminalInterface01.nif
-        // Frame 0 (window fallback) -> Frame 1 (projected glass) promotion.
-        let view_h = 2.0 * DISTANCE * (FOV * 0.5).tan();
-        let hz = 0.82 * view_h * 0.5;
-        let hx = hz * (0.767 * TEXTURE_UNITS.x) / (0.755 * TEXTURE_UNITS.y);
-        let z_mid = -DROP;
-        let nif_bytes = {
-            let push_shape = |name_idx: u32, data_idx: u32| -> Vec<u8> {
-                let mut s = Vec::new();
-                s.extend([name_idx, 0, u32::MAX, 14].into_iter().flat_map(u32::to_le_bytes));
-                s.extend([0.0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 1.].into_iter().flat_map(f32::to_le_bytes));
-                s.extend([0u32, u32::MAX, data_idx, u32::MAX, 0, u32::MAX].into_iter().flat_map(u32::to_le_bytes));
-                s.push(0);
-                s
-            };
-            let push_quad = |bounds: [f32; 4], y: f32, uv: [f32; 2]| -> Vec<u8> {
-                let [left, bottom, right, top] = bounds;
-                let mut d = Vec::new();
-                d.extend(0u32.to_le_bytes());
-                d.extend(4u16.to_le_bytes());
-                d.extend([0, 0, 1]);
-                d.extend([left, y, top, right, y, top, left, y, bottom, right, y, bottom].into_iter().flat_map(f32::to_le_bytes));
-                d.extend(1u16.to_le_bytes());
-                d.push(0);
-                d.extend([0.0f32, 0., 0., 8.].into_iter().flat_map(f32::to_le_bytes));
-                d.push(0);
-                d.extend([0.0f32, 0., uv[0], 0., 0., uv[1], uv[0], uv[1]].into_iter().flat_map(f32::to_le_bytes));
-                d.extend(0u16.to_le_bytes());
-                d.extend(u32::MAX.to_le_bytes());
-                for v in [2u16, 1, 4] { d.extend(v.to_le_bytes()); }
-                d.push(1);
-                for v in [0u16, 1, 2, 3] { d.extend(v.to_le_bytes()); }
-                d
-            };
-            let mut root_full = Vec::new();
-            root_full.extend([0u32, 0, u32::MAX, 14].into_iter().flat_map(u32::to_le_bytes));
-            root_full.extend([0.0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 1.].into_iter().flat_map(f32::to_le_bytes));
-            root_full.extend([0u32, u32::MAX, 1, 1, 0].into_iter().flat_map(u32::to_le_bytes));
-            let blocks: [(&str, Vec<u8>); 3] = [
-                ("NiNode", root_full),
-                ("NiTriStrips", push_shape(1, 2)),
-                ("NiTriStripsData", push_quad([-hx, z_mid - hz, hx, z_mid + hz], 0.0, [0.767, 0.755])),
-            ];
-            let block_types = ["NiNode", "NiTriStrips", "NiTriStripsData"];
-            let block_type_idx = [0u16, 1, 2];
-            let mut out = b"Gamebryo File Format, Version 20.2.0.7\n".to_vec();
-            out.extend(0x1402_0007u32.to_le_bytes());
-            out.push(1);
-            out.extend([11u32, blocks.len() as u32, 34].into_iter().flat_map(u32::to_le_bytes));
-            out.extend([1, 0, 1, 0, 1, 0]);
-            out.extend((block_types.len() as u16).to_le_bytes());
-            for kind in block_types {
-                out.extend((kind.len() as u32).to_le_bytes());
-                out.extend(kind.as_bytes());
-            }
-            for idx in block_type_idx { out.extend(idx.to_le_bytes()); }
-            for (_, b) in &blocks { out.extend((b.len() as u32).to_le_bytes()); }
-            let names = ["Root", "screen:0"];
-            out.extend([names.len() as u32, names.iter().map(|s| s.len() as u32).max().unwrap()].into_iter().flat_map(u32::to_le_bytes));
-            for n in names {
-                out.extend((n.len() as u32).to_le_bytes());
-                out.extend(n.as_bytes());
-            }
-            out.extend(0u32.to_le_bytes());
-            for (_, b) in blocks { out.extend(b); }
-            out.extend([1u32, 0].into_iter().flat_map(u32::to_le_bytes));
-            out
-        };
-        let nif_dir = _files.path().join("meshes/terminals");
-        std::fs::create_dir_all(&nif_dir).unwrap();
-        std::fs::write(nif_dir.join("terminalinterface01.nif"), nif_bytes).unwrap();
-        let schema = app.world().resource::<nvf_assets::GameData>().schema.clone();
-        app.insert_resource(nvf_assets::GameData::new(
-            std::sync::Arc::new(fnv_vfs::Vfs::open(_files.path(), &[]).unwrap()),
-            schema,
-        ));
+        // strictly exceeds window_target_scale (2.25x), mirroring Frame 0 -> Frame 1 promotion.
+        let (mut app, _files) = terminal_view_test_app(3840, 2160, 0.82, false, true);
 
         // Open directly at 4K: Frame 0 uses window fallback (2.25x) and mounts the monitor,
         // publishing projected_glass_scale (2.5x).
-        app.world_mut().resource_mut::<TerminalScreen>().0 = Some(nvf_play::terminal::Session {
-            reference: fnv_sim::FormId(1),
-            base: fnv_sim::FormId(2),
-            page: nvf_play::terminal::Page::LockedOut(["Direct".into(), "4K".into()]),
-        });
+        app.world_mut().resource_mut::<TerminalScreen>().0 = Some(test_terminal_session("Direct"));
         app.update();
         let id_frame0 = app.world().resource::<TerminalImage>().image.id();
         assert_eq!(app.world().resource::<TerminalImage>().scale, 2.25);
-        assert_eq!(app.world().resource::<ProjectedGlassScale>().0, Some(2.5));
+        assert_eq!(
+            app.world().resource::<ProjectedGlassScale>().scale_for_viewport(UVec2::new(3840, 2160)),
+            Some(2.5),
+        );
         let mon_cam_frame0 = app.world().resource::<Monitor>().camera;
-        let glass_mat_id = {
-            let mut mat_q = app.world_mut().query::<(&Name, &MeshMaterial3d<NifMaterial>)>();
-            mat_q.iter(app.world()).find(|(n, _)| n.as_str() == "Terminal monitor screen:0").unwrap().1.0.id()
-        };
+        let glass_mat_id = terminal_glass_material_id(&mut app);
         assert_eq!(
             app.world().resource::<Assets<NifMaterial>>().get(glass_mat_id).unwrap().base.base_color_texture.as_ref().map(Handle::id),
             Some(id_frame0),
@@ -1230,5 +1154,115 @@ mod tests {
         app.update();
         assert!(app.world_mut().resource_mut::<Messages<AssetEvent<NifMaterial>>>().drain().next().is_none());
         assert!(app.world().resource::<Assets<Image>>().get(id_frame0).is_none(), "superseded 2.25x fallback image freed");
+    }
+
+    #[test]
+    fn mounted_monitor_close_fade_reopen_reuses_projected_scale_and_updates_on_resize() {
+        // Glass covering 0.805 of view height produces 2.375x (3040x2280) at 3840x2160
+        // (differing from 2.25x window fallback) and 1.25x (1600x1200) at 1920x1080.
+        let (mut app, _files) = terminal_view_test_app(3840, 2160, 0.805, false, true);
+        let win_entity = {
+            let mut wq = app.world_mut().query_filtered::<Entity, With<PrimaryWindow>>();
+            wq.single(app.world()).unwrap()
+        };
+
+        // 1. First open at 3840x2160 promotes from 2.25x fallback to 2.375x (3040x2280).
+        app.world_mut().resource_mut::<TerminalScreen>().0 = Some(test_terminal_session("First"));
+        app.update();
+        assert_eq!(app.world().resource::<TerminalImage>().scale, 2.25);
+        assert_eq!(
+            app.world().resource::<ProjectedGlassScale>().scale_for_viewport(UVec2::new(3840, 2160)),
+            Some(2.375),
+        );
+        app.update();
+        let id_2375 = app.world().resource::<TerminalImage>().image.id();
+        assert_eq!(app.world().resource::<TerminalImage>().scale, 2.375);
+        assert_eq!(app.world().resource::<TerminalImage>().pixel_size(), UVec2::new(3040, 2280));
+        let img_2375 = app.world().resource::<Assets<Image>>().get(id_2375).unwrap();
+        assert_eq!((img_2375.width(), img_2375.height()), (3040, 2280));
+        app.update();
+
+        // 2. Close + fade updates preserve 2.375x, the exact AssetId<Image>, and cached ProjectedGlassScale.
+        app.world_mut().resource_mut::<TerminalScreen>().0 = None;
+        for _ in 0..2 {
+            app.update();
+            assert!(app.world().get_resource::<MonitorView>().is_none(), "MonitorView removed while closed");
+            assert!(app.world().get_resource::<Monitor>().is_none(), "Monitor despawned while closed");
+            assert_eq!(app.world().resource::<TerminalImage>().scale, 2.375);
+            assert_eq!(app.world().resource::<TerminalImage>().image.id(), id_2375);
+            assert_eq!(
+                app.world().resource::<ProjectedGlassScale>().scale_for_viewport(UVec2::new(3840, 2160)),
+                Some(2.375),
+            );
+        }
+
+        // 3. Reopen at unchanged 3840x2160: Frame 0 and Frame 1 cause ZERO image handle reallocations.
+        let ti_tick = app.world().resource_ref::<TerminalImage>().last_changed();
+        app.world_mut().resource_mut::<TerminalScreen>().0 = Some(test_terminal_session("Reopen"));
+        app.update();
+        assert_eq!(app.world().resource::<TerminalImage>().scale, 2.375);
+        assert_eq!(app.world().resource::<TerminalImage>().image.id(), id_2375);
+        assert_eq!(app.world().resource_ref::<TerminalImage>().last_changed(), ti_tick, "zero reallocation on reopen Frame 0");
+        let reopen_glass_mat_id = terminal_glass_material_id(&mut app);
+        assert_eq!(
+            app.world().resource::<Assets<NifMaterial>>().get(reopen_glass_mat_id).unwrap().base.base_color_texture.as_ref().map(Handle::id),
+            Some(id_2375),
+        );
+        app.world_mut().resource_mut::<Messages<AssetEvent<NifMaterial>>>().clear();
+        app.update();
+        assert_eq!(app.world().resource::<TerminalImage>().scale, 2.375);
+        assert_eq!(app.world().resource::<TerminalImage>().image.id(), id_2375);
+        assert_eq!(app.world().resource_ref::<TerminalImage>().last_changed(), ti_tick, "zero reallocation on reopen Frame 1");
+        assert!(
+            app.world_mut().resource_mut::<Messages<AssetEvent<NifMaterial>>>().drain().next().is_none(),
+            "no NifMaterial rebind needed on reopen Frame 1",
+        );
+
+        // 4. Close, resize window to 1920x1080 while closed, and reopen -> cleanly updates to 1.25x (1600x1200).
+        app.world_mut().resource_mut::<TerminalScreen>().0 = None;
+        app.update();
+        app.world_mut()
+            .get_mut::<Window>(win_entity)
+            .unwrap()
+            .resolution
+            .set_physical_resolution(1920, 1080);
+        app.world_mut().resource_mut::<TerminalScreen>().0 = Some(test_terminal_session("Resized"));
+        app.update();
+        let id_1080_f0 = app.world().resource::<TerminalImage>().image.id();
+        assert_ne!(id_1080_f0, id_2375);
+        assert_eq!(app.world().resource::<TerminalImage>().scale, 1.125);
+        assert_eq!(
+            app.world().resource::<ProjectedGlassScale>().scale_for_viewport(UVec2::new(1920, 1080)),
+            Some(1.25),
+        );
+        app.update();
+        let id_1080_f1 = app.world().resource::<TerminalImage>().image.id();
+        assert_ne!(id_1080_f1, id_1080_f0);
+        assert_eq!(app.world().resource::<TerminalImage>().scale, 1.25);
+        assert_eq!(app.world().resource::<TerminalImage>().pixel_size(), UVec2::new(1600, 1200));
+        let img_125 = app.world().resource::<Assets<Image>>().get(id_1080_f1).unwrap();
+        assert_eq!((img_125.width(), img_125.height()), (1600, 1200));
+        let glass_mat_1080 = terminal_glass_material_id(&mut app);
+        let mat_1080 = app.world().resource::<Assets<NifMaterial>>().get(glass_mat_1080).unwrap();
+        assert_eq!(mat_1080.base.base_color_texture.as_ref().map(Handle::id), Some(id_1080_f1));
+        app.update();
+        assert!(app.world().resource::<Assets<Image>>().get(id_1080_f0).is_none(), "superseded 1080p fallback freed");
+    }
+
+    #[test]
+    fn flat_fallback_clears_cached_projected_scale() {
+        let (mut app, _files) = terminal_view_test_app(3840, 2160, 0.805, false, false);
+        *app.world_mut().resource_mut::<ProjectedGlassScale>() =
+            ProjectedGlassScale::for_viewport(UVec2::new(3840, 2160), 2.375);
+        app.world_mut().resource_mut::<TerminalScreen>().0 = Some(test_terminal_session("Flat"));
+        // Frame 0: `show` discovers missing screen:0, sets drawn.failed, and clears the cache.
+        app.update();
+        assert_eq!(*app.world().resource::<ProjectedGlassScale>(), ProjectedGlassScale::default());
+        // Frame 1: `image_scale` reverts to window fallback (2.25x).
+        app.update();
+        assert_eq!(app.world().resource::<TerminalImage>().scale, 2.25);
+        app.world_mut().resource_mut::<TerminalScreen>().0 = None;
+        app.update();
+        assert_eq!(*app.world().resource::<ProjectedGlassScale>(), ProjectedGlassScale::default());
     }
 }

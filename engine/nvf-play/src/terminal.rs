@@ -206,9 +206,26 @@ pub fn window_target_scale(window: Option<&Window>) -> f32 {
 }
 
 /// Projected physical-to-logical pixel scale reported by the 3D monitor renderer
-/// (`nvforever/src/terminal_view.rs`) for the active terminal glass, if mounted.
+/// (`nvforever/src/terminal_view.rs`) for the active terminal glass at `viewport`
+/// physical pixels. Cached across terminal close/fade so reopening at an unchanged
+/// viewport reuses the retained raster without falling back to `window_target_scale`.
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq)]
-pub struct ProjectedGlassScale(pub Option<f32>);
+pub struct ProjectedGlassScale {
+    pub scale: Option<f32>,
+    pub viewport: Option<UVec2>,
+}
+
+impl ProjectedGlassScale {
+    /// Construct a cached projected scale entry for `viewport` physical pixels.
+    pub fn for_viewport(viewport: UVec2, scale: f32) -> Self {
+        Self { scale: Some(target_scale_for_pixels(scale)), viewport: Some(viewport) }
+    }
+
+    /// Cached projected scale when `viewport` matches `window_px`.
+    pub fn scale_for_viewport(&self, window_px: UVec2) -> Option<f32> {
+        self.viewport.filter(|&vp| vp == window_px).and(self.scale)
+    }
+}
 
 /// The monitor as the engine draws it (nvforever `terminal_view.rs`): a picture the size
 /// of the window, clear where the model is not.
@@ -642,12 +659,11 @@ fn setup_image(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 }
 
 /// Match the open terminal's raster to the projected physical glass pixels.
-/// Retain the last scale through fade-out and while closed so reopening at the
-/// same resolution reuses the backing texture.
-#[allow(clippy::too_many_arguments)]
+/// Retain the last scale and cached projected viewport scale through fade-out and
+/// while closed so reopening at the same resolution reuses the backing texture
+/// immediately on Frame 0 without an intermediate fallback allocation.
 fn image_scale(
     screen: Res<TerminalScreen>,
-    monitor: Option<Res<MonitorView>>,
     projected: Option<Res<ProjectedGlassScale>>,
     touch: Res<touch::Settings>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -659,13 +675,17 @@ fn image_scale(
     if screen.0.is_none() {
         return;
     }
-    let want = if monitor.is_some() && !touch.enabled {
-        projected.as_deref().and_then(|p| p.0).map_or_else(
-            || window_target_scale(windows.single().ok()),
-            target_scale_for_pixels,
-        )
+    let window = windows.single().ok();
+    let window_px = window.map_or(UVec2::new(1280, 720), |w| {
+        UVec2::new(w.physical_width().max(1), w.physical_height().max(1))
+    });
+    let want = if !touch.enabled {
+        projected
+            .as_deref()
+            .and_then(|p| p.scale_for_viewport(window_px))
+            .map_or_else(|| window_target_scale(window), target_scale_for_pixels)
     } else {
-        window_target_scale(windows.single().ok())
+        window_target_scale(window)
     };
     if want == image.scale {
         return;
@@ -2030,5 +2050,68 @@ mod tests {
             assert_eq!(img.texture_descriptor.size, Extent3d { width: 3840, height: 2880, depth_or_array_layers: 1 });
         }
         assert_eq!(app.world().resource::<Assets<Image>>().len(), 1, "single backing image retained across reopen");
+    }
+
+    #[test]
+    fn frame0_reopen_uses_cached_projected_scale_when_viewport_matches_and_falls_back_otherwise() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>();
+        register_raster_target(&mut app);
+
+        let win = app
+            .world_mut()
+            .spawn((
+                Window {
+                    resolution: bevy::window::WindowResolution::new(3840, 2160),
+                    ..default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        app.world_mut().resource_mut::<TerminalScreen>().0 = Some(Session {
+            reference: FormId(1),
+            base: FormId(2),
+            page: Page::LockedOut(["Cached".into(), "Scale".into()]),
+        });
+        // Cached projected scale from a previous 4K mount (`2.375x`), with MonitorView absent
+        // as on Frame 0 after close/fade.
+        *app.world_mut().resource_mut::<ProjectedGlassScale>() =
+            ProjectedGlassScale::for_viewport(UVec2::new(3840, 2160), 2.375);
+        app.update();
+
+        let id_cached = app.world().resource::<TerminalImage>().image.id();
+        assert_eq!(app.world().resource::<TerminalImage>().scale, 2.375);
+        assert_eq!(app.world().resource::<TerminalImage>().pixel_size(), UVec2::new(3040, 2280));
+
+        // Close, reopen with touch enabled -> bypasses cached projected scale for window fallback (2.25x).
+        app.world_mut().resource_mut::<TerminalScreen>().0 = None;
+        app.update();
+        app.world_mut().resource_mut::<touch::Settings>().enabled = true;
+        app.world_mut().resource_mut::<TerminalScreen>().0 = Some(Session {
+            reference: FormId(1),
+            base: FormId(2),
+            page: Page::LockedOut(["Touch".into(), "Fallback".into()]),
+        });
+        app.update();
+        let id_touch = app.world().resource::<TerminalImage>().image.id();
+        assert_ne!(id_touch, id_cached);
+        assert_eq!(app.world().resource::<TerminalImage>().scale, 2.25);
+
+        // Disable touch and resize window while closed to 1920x1080 -> viewport mismatch falls back to 1.125x.
+        app.world_mut().resource_mut::<TerminalScreen>().0 = None;
+        app.world_mut().resource_mut::<touch::Settings>().enabled = false;
+        app.world_mut()
+            .get_mut::<Window>(win)
+            .unwrap()
+            .resolution
+            .set_physical_resolution(1920, 1080);
+        app.world_mut().resource_mut::<TerminalScreen>().0 = Some(Session {
+            reference: FormId(1),
+            base: FormId(2),
+            page: Page::LockedOut(["Resized".into(), "Mismatch".into()]),
+        });
+        app.update();
+        assert_eq!(app.world().resource::<TerminalImage>().scale, 1.125);
     }
 }
