@@ -33,6 +33,26 @@ use nvf_play::script_events::{Objective, QuestNotice};
 /// The host makes its story's entries again this often (seconds).
 const SEND_EVERY: f32 = 0.2;
 
+/// Checking every open quest's target conditions can take a host frame over budget.
+/// Keep the full list in each story snapshot so the pager can still retry lost
+/// markers and clears. Conditions and moving targets can change without a stage change.
+#[derive(Default)]
+struct TargetCache {
+    checked_at: Option<f32>,
+    entries: Vec<StoryEntry>,
+}
+
+impl TargetCache {
+    fn snapshot(&mut self, now: f32, check: impl FnOnce() -> Vec<StoryEntry>) -> &[StoryEntry] {
+        const CHECK_EVERY: f32 = 1.0;
+        if self.checked_at.is_none_or(|t| now - t >= CHECK_EVERY) {
+            self.entries = check();
+            self.checked_at = Some(now);
+        }
+        &self.entries
+    }
+}
+
 /// The story's state on this side.
 #[derive(Default)]
 pub(super) struct Shared {
@@ -44,6 +64,7 @@ pub(super) struct Shared {
     logged: usize,
     /// The host's: every quest its story has sent ([`keep_stopped`]).
     sent_quests: std::collections::BTreeSet<FormId>,
+    targets: TargetCache,
     /// The most slots published per quest, for repeated clears.
     target_slots: std::collections::BTreeMap<FormId, u32>,
     /// A guest's: the story's first quest entry heard (and the first entry of any kind, for a
@@ -347,7 +368,12 @@ pub(super) fn share_story(time: Res<Time>, mut coop: ResMut<Coop>, mut script: O
             let mut all = entries(&view);
             all.extend(swap_entries(&g.texture_swaps));
             if let Some(sim) = sim.as_deref_mut() {
-                all.extend(nvf_play::script::with_world(rt, sim, |rt| target_entries(&mut rt.game, &mut coop.story.target_slots, phys.as_deref())));
+                let story = &mut coop.story;
+                all.extend_from_slice(story.targets.snapshot(now, || {
+                    nvf_play::script::with_world(rt, sim, |rt| {
+                        target_entries(&mut rt.game, &mut story.target_slots, phys.as_deref())
+                    })
+                }));
             }
             coop.progress.views.set_story(all);
         }
@@ -388,6 +414,18 @@ pub(super) fn share_story(time: Res<Time>, mut coop: ResMut<Coop>, mut script: O
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn target_snapshot_reuses_entries_until_the_next_check() {
+        let mut cache = TargetCache::default();
+        let clear = StoryEntry::Target { quest: 1, slot: 0, objective: 0, target: 0, ignores_locks: false, at: None };
+        assert_eq!(cache.snapshot(2.0, || vec![clear.clone()]), std::slice::from_ref(&clear));
+        for now in [2.2, 2.4, 2.6, 2.8] {
+            assert_eq!(cache.snapshot(now, || panic!("early check")), std::slice::from_ref(&clear));
+        }
+        assert!(cache.snapshot(3.0, Vec::new).is_empty());
+        assert!(cache.snapshot(3.2, || panic!("empty snapshot checked again")).is_empty());
+    }
 
     #[test]
     fn removed_target_slots_keep_clearing_on_later_pages() {
