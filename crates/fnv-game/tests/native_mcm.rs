@@ -442,3 +442,60 @@ fn native_mcm_json_requirements_resolve_supported_dlls_and_reject_unknown() {
         );
     }
 }
+
+#[test]
+fn native_mcm_json_invokes_post_change_udf_callback() {
+    let udf_id: u32 = 0x0100_0B50;
+    let udf_src = "scn NativeMcmCallbackUdf\nBegin Function {}\n  SetUIFloat \"StartMenu/MCM/_Value1\" 77\nEnd\n";
+    let bytes = script(&[(0, None, st(0x7FFF, &le16(0)))]);
+    let mut subs = unit(1, &bytes, &[], &[]);
+    subs.push(sub(b"SCTX", udf_src.as_bytes().to_vec()));
+    let scpt = record(
+        b"SCPT",
+        0,
+        udf_id & 0xFF_FFFF,
+        &[vec![sub(b"EDID", z("NativeMcmCallbackUdf"))], subs].concat(),
+    );
+    let plugin = [tes4(), top(b"SCPT", &scpt)].concat();
+    let plugins = vec![
+        Plugin::parse(&tes4(), "Base.esm".into()).unwrap(),
+        Plugin::parse(&plugin, "UdfMod.esp".into()).unwrap(),
+    ];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, FunctionTable::load(&p).unwrap(), &j, &refs);
+
+    let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+    g.new_game();
+    McmDriver::open(&mut g);
+    assert_eq!(g.ui_tree.get_float("StartMenu/MCM/_Value1"), Some(0.0));
+
+    let json = r#"{
+        "modName": "UdfMod",
+        "displayName": "UDF Mod",
+        "submenus": {
+            "1": {
+                "listTitle": "Main",
+                "options": {
+                    "1": {
+                        "title": "Toggle",
+                        "type": 5,
+                        "enable": 1,
+                        "vars": [{ "uiTrait": "StartMenu/MCM/_Value", "default": 0 }],
+                        "call": { "type": "udf", "value": "NativeMcmCallbackUdf" }
+                    }
+                }
+            }
+        }
+    }"#;
+    let m = parse_mcm_json(json, &BTreeMap::new()).unwrap();
+    let opt = &m.submenus[0].options[0];
+    fnv_game::mcm_json::write_option_value(&mut g, None, opt, 1.0, None);
+    assert_eq!(g.ui_tree.get_float("StartMenu/MCM/_Value"), Some(1.0));
+    assert_eq!(g.ui_tree.get_float("StartMenu/MCM/_Value1"), Some(77.0));
+}

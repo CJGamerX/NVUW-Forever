@@ -819,7 +819,37 @@ pub fn read_option_value_cached(
     var.default
 }
 
-/// Write a new value to every binding in `opt.vars` (INI, AuxVar, Global, uiTrait).
+/// Invoke an MCM Extender JSON option's post-change `call` callback (`udf` or `file`)
+/// so mods live-apply changes without reloading [design].
+/// Returns `true` if the callback resolved and executed without error.
+pub fn invoke_option_call(g: &mut Game<'_>, call: &McmJsonCall) -> bool {
+    let target_id = match call {
+        McmJsonCall::File(rel) => g.compile_file(rel, false),
+        McmJsonCall::Udf(spec) => resolve_form(g, spec)
+            .or_else(|| g.data.by_edid(spec.trim()))
+            .map(|f| f.0),
+    };
+    let Some(id) = target_id else {
+        tracing::warn!("native MCM JSON call unresolved: {call:?}");
+        return false;
+    };
+    match g.run_function(
+        &XVal::Ref(id),
+        None,
+        Vec::new(),
+        None,
+        crate::game::RunCtx::default(),
+    ) {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!("native MCM JSON call {call:?} failed: {e}");
+            false
+        }
+    }
+}
+
+/// Write a new value to every binding in `opt.vars` (INI, AuxVar, Global, uiTrait),
+/// then invoke `opt.call` if configured.
 pub fn write_option_value(
     g: &mut Game<'_>,
     save_file: Option<&str>,
@@ -871,6 +901,9 @@ pub fn write_option_value_cached(
         }
     }
     g.ui_tree.update_values();
+    if let Some(call) = &opt.call {
+        invoke_option_call(g, call);
+    }
 }
 
 #[cfg(test)]
