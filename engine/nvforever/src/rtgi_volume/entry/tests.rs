@@ -141,6 +141,31 @@ fn a_take_refused_in_play_takes_away_the_warm_texture_of_its_frame() {
     }
 }
 
+/// The opening's room given its first game token keeps its warm texture, carried over to the place
+/// with the token as the visit without one is forgotten; never for another room, another trip, a
+/// game that changed, or without the arrival; never over the window's request, nor added.
+#[test]
+fn the_openings_warm_texture_is_carried_over_to_its_game() {
+    let p = doc(0);
+    let pending = Place { game: None, ..p };
+    assert_eq!(super::carried(pending, Some(p), true), Some(p));
+    assert_eq!(super::carried(pending, Some(p), false), None, "not admitted as an arrival");
+    assert_eq!(super::carried(pending, Some(doc(1)), true), None, "another trip");
+    assert_eq!(super::carried(pending, Some(Place { cell: 0x0000_7E57, ..p }), true), None, "another room");
+    assert_eq!(super::carried(p, Some(Place { game: Some(8), ..p }), true), None, "a game that changed");
+    assert_eq!(super::carried(pending, None, true), None);
+    let out = Place { cell: 0x000D_A726, travels: 0, game: Some(7) };
+    let window = Some(RtgiRequest::window_empty(out, 1).key());
+    for (there, after) in [(Some(RtgiRequest::empty(pending, WARM)), Some(Key { place: p, revision: WARM, solved: false })), (Some(RtgiRequest::window_empty(out, 1)), window), (None, None)] {
+        let mut world = World::new();
+        if let Some(r) = there {
+            world.insert_resource(r);
+        }
+        world.run_system_once(move |mut commands: Commands| super::carry_over(&mut commands, pending, p)).expect("the system runs");
+        assert_eq!(request_key(&world), after);
+    }
+}
+
 #[test]
 fn an_unscreened_arrival_waits_for_the_room_then_fades_without_holding_play() {
     let (now, p) = (Instant::now(), doc(1));

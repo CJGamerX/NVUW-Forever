@@ -405,9 +405,13 @@ fn entry(
                 if let Some(v) = before.filter(|v| !v.done() && v.armed.is_some()) {
                     info!("rtgi entry: {:08X} visit {}: left before it was done (a travel, a load or the exit); its work dropped, nothing of it bound", v.place.cell, v.place.travels);
                 }
-                // Only the left visit's request: the exterior window's (another place) stays.
+                // Only the left visit's request: the exterior window's (another place) stays. The
+                // opening's room given its game token keeps its warm texture, carried over (#8339).
                 if let Some(v) = before {
-                    take_away(&mut commands, v.place);
+                    match carried(v.place, here, arriving) {
+                        Some(to) => carry_over(&mut commands, v.place, to),
+                        None => take_away(&mut commands, v.place),
+                    }
                 }
                 e.forgot();
             }
@@ -794,6 +798,24 @@ fn take_away(commands: &mut Commands, place: Place) {
 /// without one, #8339).
 fn same_room(a: Place, b: Place) -> bool {
     a.cell == b.cell && a.travels == b.travels
+}
+
+/// [#8339] Where a left visit's request goes on to: the place `here` when it is the opening's room,
+/// admitted as an arrival, given its first game token (the same room; no game before, one now).
+fn carried(left: Place, here: Option<Place>, arriving: bool) -> Option<Place> {
+    here.filter(|p| arriving && left.game.is_none() && p.game.is_some() && same_room(*p, left))
+}
+
+/// [design, #8339] The request of the place left, `from`, becomes the warm empty texture of `to`,
+/// the same room ([`carried`]), in the same frame: the render world replaces the texture with the
+/// views' bindings kept, where taking it away would unbind them until the next visit's warm
+/// texture. Another place's (the window's) is never replaced and none is added ([`take_away`]'s rule).
+fn carry_over(commands: &mut Commands, from: Place, to: Place) {
+    commands.queue(move |world: &mut World| {
+        if world.get_resource::<RtgiRequest>().is_some_and(|r| r.place() == from) {
+            world.insert_resource(RtgiRequest::empty(to, WARM));
+        }
+    });
 }
 
 /// [design] The stock light in play with a volume published (`Stocked::Emptied`): the empty texture
