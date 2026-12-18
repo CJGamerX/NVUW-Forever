@@ -388,6 +388,7 @@ fn entry(
         now,
         here,
         screen: screen || arriving,
+        arrival: arriving && !screen,
         scripts,
         loaded,
         device: capability.as_ref().map(|c| c.as_ref().map(|_| ()).map_err(String::as_str)),

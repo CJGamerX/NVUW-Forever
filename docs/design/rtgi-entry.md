@@ -27,8 +27,10 @@ same cell is another visit, and so is a load.
 (`entry::Arrival`). A room loaded behind the main menu waits until New Game. The
 intro's opening and a seamless swap (from the swap until the place entered is drawn) can
 admit just their destination without holding play for the solve. The opportunity follows
-the opening room's first script token and expires `GIVE_UP` (20 s) after the last frame
-that granted it. A new trip or game cannot reuse it.
+the opening room's first script token and expires `GIVE_UP` (20 s, or its test aid's) after
+the last frame that granted it. A new trip or game cannot reuse it. No screen waits for an
+arrival, so the hold does not end it while it waits for its room (a previous worker still
+busy); the give-up limit from arming and the arrival's window do.
 Interior geometry follows the current place slot. The exterior returns to slot A.
 The normal device, budget, late-fade and lost-device checks still apply. The scenarios
 `rtgi-new-game` and `rtgi-seamless-door` exercise the two routes.

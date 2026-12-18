@@ -24,7 +24,7 @@ fn doc(travels: u64) -> Place {
 
 /// A frame at `t` ms: under a screen, scripts made, the room loaded, the device admitted.
 fn at(t0: Instant, ms: u64, here: Option<Place>) -> Frame<'static> {
-    Frame { now: t0 + Duration::from_millis(ms), here, screen: true, scripts: true, loaded: true, device: Some(Ok(())), room: true, acked: None, ended: None }
+    Frame { now: t0 + Duration::from_millis(ms), here, screen: true, arrival: false, scripts: true, loaded: true, device: Some(Ok(())), room: true, acked: None, ended: None }
 }
 
 fn ms(t0: Instant, ms: u64) -> Instant {
@@ -101,6 +101,22 @@ fn an_arrival_closes_at_the_visits_give_up_limit() {
     assert!(arrival.admits(Some(p)));
     arrival.step(Some(p), false, false, ms(now, 3000));
     assert!(!arrival.admits(Some(p)), "closed at the shortened limit");
+}
+
+/// An admitted arrival has no screen to hold: past the hold it still waits for its room (the
+/// previous worker busy), taken with the give-up limit from arming; past that limit, the stock
+/// light. A screened visit keeps its hold (`the_stock_lights_request_turns_on_the_screen`).
+#[test]
+fn an_arrival_waits_for_its_room_past_the_hold() {
+    let (t0, p) = (Instant::now(), doc(1));
+    let arrival = |t, room| Frame { arrival: true, room, ..at(t0, t, Some(p)) };
+    let mut v = visits();
+    assert_eq!(v.frame(&arrival(0, false)), [Do::Warm(p)]);
+    assert!(v.frame(&arrival(1500, false)).is_empty(), "the hold does not end it");
+    assert_eq!(v.frame(&arrival(5000, true)), [Do::Take(p, t0 + GIVE_UP)]);
+    let mut v = visits();
+    v.frame(&arrival(0, false));
+    assert_eq!(stock(&v.frame(&arrival(20_000, false))), Some("the give-up limit of 20 s passed before the room could be taken"));
 }
 
 #[test]
