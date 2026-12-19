@@ -1185,13 +1185,19 @@ mod tests {
         assert_eq!(off.px, off.primary, "off the table's view: the primary's alone");
     }
 
+    /// The clip-from-view matrix Bevy's camera system computes for an orthographic camera
+    /// whose view area is `area`, from `near` to `far` (`CameraProjection::get_clip_from_view`).
+    fn ortho_matrix(area: Rect, near: f32, far: f32) -> Mat4 {
+        Projection::Orthographic(OrthographicProjection { area, near, far, ..OrthographicProjection::default_3d() }).get_clip_from_view()
+    }
+
     /// An orthographic view's height comes from the projection matrix it draws with; a matrix
     /// that gives no finite height above zero gives none.
     #[test]
     fn an_orthographic_views_height_is_read_from_its_matrix() {
-        let m = Mat4::orthographic_rh(-640.0, 640.0, -360.0, 600.0, 3000.0, 1.0);
+        let m = ortho_matrix(Rect::new(-640.0, -360.0, 640.0, 600.0), 1.0, 3000.0);
         assert!(ortho_view_height(m).is_some_and(|h| (h - 960.0).abs() < 1e-2), "{:?}", ortho_view_height(m));
-        let m = Mat4::orthographic_rh(-10.0, 10.0, -2.5, 2.5, 100.0, 0.0);
+        let m = ortho_matrix(Rect::new(-10.0, -2.5, 10.0, 2.5), 0.0, 100.0);
         assert!(ortho_view_height(m).is_some_and(|h| (h - 5.0).abs() < 1e-4));
         assert_eq!(ortho_view_height(Mat4::ZERO), None, "no height");
         assert_eq!(ortho_view_height(Mat4::from_scale(Vec3::new(1.0, -0.5, 1.0))), None, "below zero");
@@ -1229,7 +1235,7 @@ mod tests {
         let mirror = spawn(camera(-1, true, 720), 4.0, perspective());
         let cube = spawn(camera(-2, true, 128), 5.0, perspective());
         let mut table = camera(1, true, 720);
-        table.computed.clip_from_view = Mat4::orthographic_rh(-640.0, 640.0, -480.0, 480.0, 6000.0, 1.0);
+        table.computed.clip_from_view = ortho_matrix(Rect::new(-640.0, -480.0, 640.0, 480.0), 1.0, 6000.0);
         spawn(table, 6.0, Projection::Orthographic(OrthographicProjection::default_3d()));
         spawn(camera(2, true, 0), 7.0, perspective());
         world.entity_mut(player).insert(nvf_play::PlayerCamera);
