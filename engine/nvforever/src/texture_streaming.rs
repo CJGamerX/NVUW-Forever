@@ -46,7 +46,8 @@
 //! Reloads go through `TextureCache::reload_at` (read on the read pool, the image replaced
 //! under the same handle, materials pointed at it by nvf-assets `texture/view_swap.rs`).
 //! A debug line every [`DEBUG_EVERY_SECS`] and a summary at exit (`texture streaming: N
-//! promoted, M demoted, ...`) say what it did.
+//! promoted, M demoted, ...`) say what it did; both also say how many sweeps ended and what
+//! their ends cost ([`SweepEnds`], #9021).
 //!
 //! **The run's state is fixed at the start** ([`wanted`]), as the Texture size row's: the test
 //! aid `NVF_TEXTURE_STREAMING` (`1` on, `0` off) when set, else the row's saved value in
@@ -533,6 +534,41 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
     }
 }
 
+/// What the sweeps' ends cost (#9021): each end takes the targets, the cache's census and the
+/// next list of shapes, so it is the streamer's dearest step; measured to say how often it
+/// runs and how long it takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SweepEnds {
+    /// Sweeps ended.
+    pub count: u64,
+    /// Their ends' time added up, and the longest (seconds).
+    pub total_secs: f64,
+    pub max_secs: f64,
+}
+
+impl SweepEnds {
+    /// One end that took `secs`.
+    pub fn add(&mut self, secs: f64) {
+        self.count += 1;
+        self.total_secs += secs;
+        self.max_secs = self.max_secs.max(secs);
+    }
+
+    /// The mean end in microseconds (0 without any).
+    pub fn mean_us(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.total_secs * 1e6 / self.count as f64
+        }
+    }
+
+    /// The longest end in microseconds.
+    pub fn max_us(&self) -> f64 {
+        self.max_secs * 1e6
+    }
+}
+
 /// The streamer's state: the decisions, and where the sweep is.
 #[derive(Resource, Default)]
 pub struct Streaming {
@@ -544,6 +580,9 @@ pub struct Streaming {
     swept_at: f64,
     /// When the last debug line was written (real seconds).
     last_debug: f64,
+    /// The sweeps' ends over the run, and their count at the last debug line.
+    ends: SweepEnds,
+    ends_at_debug: u64,
 }
 
 /// The plugin; `read_ini`: a `--play` run, whose saved row counts; `benchmark`: a benchmark
@@ -680,6 +719,7 @@ fn stream(
     // than ending a sweep and taking the cache's census every frame.
     let empty_wait = state.list.is_empty() && now - state.swept_at < EMPTY_SWEEP_SECS;
     if state.cursor >= state.list.len() && !empty_wait {
+        let started = std::time::Instant::now();
         state.swept_at = now;
         state.tracker.end_sweep(now);
         let census = cache.stream_census(&images);
@@ -687,6 +727,7 @@ fn stream(
         state.tracker.refresh(pairs(&census.streamed), pairs(&census.restore), now);
         state.list = swept.iter().collect();
         state.cursor = 0;
+        state.ends.add(started.elapsed().as_secs_f64());
     }
     if let Some((eye, fov, height)) = play_camera(&cameras) {
         let end = (state.cursor + ENTITIES_PER_FRAME).min(state.list.len());
@@ -736,14 +777,20 @@ fn stream(
         state.last_debug = now;
         let (followed, flying, below) = state.tracker.tally();
         let c = state.tracker.counters;
+        let ends = state.ends;
         debug!(
-            "texture streaming: {followed} textures followed, {below} below target, {flying} reloads in flight; {} promoted, {} demoted, {} restored, {} failed; memory tight: {}",
+            "texture streaming: {followed} textures followed, {below} below target, {flying} reloads in flight; {} promoted, {} demoted, {} restored, {} failed; memory tight: {}; {} sweeps ended since the last line ({} in all, each end {:.0} µs on average, {:.0} µs at most)",
             c.promoted,
             c.demoted,
             c.restored,
             c.failed,
-            if gate.tight { "yes" } else { "no" }
+            if gate.tight { "yes" } else { "no" },
+            ends.count - state.ends_at_debug,
+            ends.count,
+            ends.mean_us(),
+            ends.max_us()
         );
+        state.ends_at_debug = ends.count;
     }
 }
 
@@ -761,6 +808,10 @@ fn report(mut exit: MessageReader<AppExit>, state: Res<Streaming>) {
         );
         if c.restored > 0 {
             info!("texture streaming: {} textures put back at their floor after something other than a world model asked for them", c.restored);
+        }
+        let ends = state.ends;
+        if ends.count > 0 {
+            info!("texture streaming: {} sweeps ended, each end {:.0} µs on average, {:.0} µs at most", ends.count, ends.mean_us(), ends.max_us());
         }
     }
 }
@@ -952,6 +1003,17 @@ mod tests {
         t.refresh(none(), none(), 2.0);
         assert!(t.key_of(1).is_some(), "in flight");
         assert!(t.key_of(2).is_none());
+    }
+
+    #[test]
+    fn the_sweeps_ends_are_counted_with_their_mean_and_longest() {
+        let mut ends = SweepEnds::default();
+        assert_eq!((ends.count, ends.mean_us(), ends.max_us()), (0, 0.0, 0.0), "none yet");
+        ends.add(0.000_1);
+        ends.add(0.000_3);
+        assert_eq!(ends.count, 2);
+        assert!((ends.mean_us() - 200.0).abs() < 1e-6, "100 and 300 µs");
+        assert!((ends.max_us() - 300.0).abs() < 1e-6);
     }
 
     #[test]
