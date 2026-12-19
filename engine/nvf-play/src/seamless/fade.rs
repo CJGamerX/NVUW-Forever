@@ -211,7 +211,7 @@ pub type LockSources<'w> = (Option<Res<'w, ControlLocks>>, Option<Res<'w, Held>>
 pub fn lock_holder(hold: Option<&Held>, idle: Option<&crate::control::IdleHold>, group: usize) -> LockHolder {
     match hold.and_then(|h| h.0) {
         Some(own) if !own.flags()[group] => LockHolder::Crossing,
-        _ if idle.and_then(|i| i.0).is_some_and(|added| added.flags()[group]) => LockHolder::Drink,
+        _ if idle.and_then(|i| i.added).is_some_and(|added| added.flags()[group]) => LockHolder::Drink,
         _ => LockHolder::Script,
     }
 }
@@ -701,16 +701,17 @@ mod tests {
     /// locks itself stays the script's, and the crossing comes first.
     #[test]
     fn what_the_drink_holds_is_turned_down_as_its_own() {
-        use crate::control::group::{LOOKING, MOVEMENT, PIPBOY};
+        use crate::control::group::{LOOKING, MOVEMENT, PIPBOY, ROLLOVER};
         use crate::control::IdleHold;
-        let drink = IdleHold(Some(ControlLocks { movement: true, looking: true, ..ControlLocks::default() }));
+        let drink = IdleHold { added: Some(ControlLocks { movement: true, pipboy: true, looking: true, ..ControlLocks::default() }), frozen: None };
         assert_eq!(lock_holder(None, Some(&drink), MOVEMENT), LockHolder::Drink);
+        assert_eq!(lock_holder(None, Some(&drink), PIPBOY), LockHolder::Drink);
         assert_eq!(lock_holder(None, Some(&drink), LOOKING), LockHolder::Drink);
-        assert_eq!(lock_holder(None, Some(&drink), PIPBOY), LockHolder::Script, "not one the drink holds");
-        // A script locked movement itself: the drink added only looking.
-        let only_look = IdleHold(Some(ControlLocks { looking: true, ..ControlLocks::default() }));
+        assert_eq!(lock_holder(None, Some(&drink), ROLLOVER), LockHolder::Script, "not one the drink holds");
+        // A script locked movement itself: the drink added only looking and Pip-Boy.
+        let only_look = IdleHold { added: Some(ControlLocks { looking: true, ..ControlLocks::default() }), frozen: None };
         assert_eq!(lock_holder(None, Some(&only_look), MOVEMENT), LockHolder::Script);
-        assert_eq!(lock_holder(None, Some(&IdleHold(None)), MOVEMENT), LockHolder::Script, "no drink");
+        assert_eq!(lock_holder(None, Some(&IdleHold::default()), MOVEMENT), LockHolder::Script, "no drink");
         let crossing = Held(Some(ControlLocks::default()));
         assert_eq!(lock_holder(Some(&crossing), Some(&drink), MOVEMENT), LockHolder::Crossing);
         assert_eq!(LockHolder::Drink.why(), "the player is drinking");
