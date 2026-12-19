@@ -18,6 +18,9 @@
 //!   the graphics card behind the picture. With ALC shadows on it also waits while their
 //!   maps are drawn behind it ([`Loading::lamp_shadows_busy`]), and with Volumetric clouds on,
 //!   for a second at most, until every part of their picture has been cast ([`Loading::clouds_busy`]).
+//!   With Texture streaming on it also waits, for a few seconds at most, while the textures
+//!   in view are reloaded sharper behind it ([`Loading::textures_busy`]), so the first view
+//!   is not soft.
 //! - A run that starts in the world ([`StartCover`]) is held under the screen from its
 //!   first frame until the same is in, the scripts are made (a save put back into
 //!   them) and the residents in view are drawn ([`Loading::start_actors`], for at most
@@ -202,6 +205,10 @@ pub struct Loading {
     pub render_busy: bool,
     /// Loading screens shown so far.
     pub shown: u32,
+    /// Travels gone out so far, behind a screen or black (each [`Travel`] sent): with
+    /// [`Loading::shown`] it tells one wait for a place from the next, a travel under the
+    /// start's screen or behind black included (nvforever `texture_streaming`'s hold).
+    pub travels_sent: u32,
     /// The next travel's screen is one for anywhere, not one of its destination: a
     /// script called EnableLoadingMenu before moving the player (`crate::script`)
     /// [documented: GECK wiki EnableLoadingMenu, "does not use any loading screens
@@ -230,6 +237,10 @@ pub struct Loading {
     /// it comes down. Set by nvforever every frame (`light_shadows`, its pre-draw, which gives
     /// up after a few seconds of its own); stays false without it.
     pub lamp_shadows_busy: bool,
+    /// The textures in view are still being reloaded sharper behind the screen, so the first
+    /// view is not soft. Set by nvforever every frame (`texture_streaming`, with Texture
+    /// streaming on, which gives up after a few seconds of its own); stays false without it.
+    pub textures_busy: bool,
     /// The bounce light of the destination is being made under the screen (nvforever
     /// `rtgi_volume::entry`, behind its developer aid; #3009), so the room is lit on its first
     /// frame. It gives up on its own within a limit of real time (stock light for the visit);
@@ -283,11 +294,12 @@ pub struct StartActors {
 
 /// Where a loading screen's time went (issue #2407): for each thing it waited for
 /// ([`missing`]: cells to draw, cells in physics, actors to draw, actors to place,
-/// pipelines, the scripts, the Pip-Boy warm-up), the real seconds from the screen coming up to the last frame it was
-/// still missing, and the longest frame under the screen. A wait that ends last is what held
-/// the screen; a long frame is work on the main thread (a cell built, a save read) where a
-/// long wait made of short frames is work elsewhere (reads from the disk, the model and
-/// texture pools, pipeline compiles) [engineering choice].
+/// pipelines, the scripts, the Pip-Boy warm-up, ALCS, textures to sharpen, the bounce
+/// light), the real seconds from the screen coming up to the last frame it was still missing,
+/// and the longest frame under the screen. A wait that ends last is what held the screen; a
+/// long frame is work on the main thread (a cell built, a save read) where a long wait made of
+/// short frames is work elsewhere (reads from the disk, the model and texture pools, pipeline
+/// compiles) [engineering choice].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LoadPhases {
     /// Seconds the screen was up.
@@ -375,6 +387,12 @@ impl Loading {
     /// Whether a loading screen is up for travel (not for a [`CoverRequest`]).
     pub fn travelling(&self) -> bool {
         self.trip.is_some()
+    }
+
+    /// Whether a travel is up whose [`Travel`] has not gone out yet: the place around the
+    /// player is still the one left, and the screen waits for nothing of the world yet.
+    pub fn travel_pending(&self) -> bool {
+        self.trip.is_some_and(|t| !t.sent)
     }
 
     /// Whether the travel up goes on behind black ([`Loading::black_next`]).
@@ -786,7 +804,9 @@ fn send(mut loading: ResMut<Loading>, mut travel: MessageWriter<Travel>, mut com
     }
     trip.sent = true;
     travel.write(trip.travel);
-    if trip.black {
+    let black = trip.black;
+    loading.travels_sent = loading.travels_sent.wrapping_add(1);
+    if black {
         return;
     }
     if let Some(path) = std::env::var_os("NVF_PLAY_TEST_LOADING_SHOT").map(std::path::PathBuf::from) {
@@ -833,6 +853,9 @@ fn missing(loading: &Loading, phys: Option<&PhysState>, scripts: Option<&crate::
     if loading.lamp_shadows_busy {
         out.push("ALCS");
     }
+    if loading.textures_busy {
+        out.push(TEXTURES);
+    }
     if loading.rtgi_busy {
         out.push(BOUNCE_LIGHT);
     }
@@ -844,6 +867,10 @@ fn missing(loading: &Loading, phys: Option<&PhysState>, scripts: Option<&crate::
 
 /// What [`missing`] names for the bounce light of the destination ([`Loading::rtgi_busy`]).
 pub const BOUNCE_LIGHT: &str = "the bounce light";
+
+/// What [`missing`] names for the textures in view still reloading sharper
+/// ([`Loading::textures_busy`]).
+pub const TEXTURES: &str = "textures to sharpen";
 
 /// What [`missing`] names for pipelines.
 const PIPELINES: &str = "pipelines";
@@ -1208,6 +1235,49 @@ mod tests {
         assert_eq!(missing(&loading, None, None, false), vec!["ALCS"]);
         loading.lamp_shadows_busy = false;
         assert!(missing(&loading, None, None, false).is_empty());
+    }
+
+    #[test]
+    fn a_screen_waits_for_its_textures_to_sharpen() {
+        for start in [false, true] {
+            let mut loading = Loading { textures_busy: true, ..default() };
+            assert_eq!(missing(&loading, None, None, start), vec![TEXTURES]);
+            loading.textures_busy = false;
+            assert!(missing(&loading, None, None, start).is_empty());
+        }
+        let both = Loading { lamp_shadows_busy: true, textures_busy: true, rtgi_busy: true, ..default() };
+        assert_eq!(missing(&both, None, None, false), vec!["ALCS", TEXTURES, BOUNCE_LIGHT]);
+    }
+
+    /// A travel's screen: the travel pending until it goes out, then counted; the textures
+    /// still sharpening hold the screen, which comes down once they are done, the phases
+    /// naming the wait.
+    #[test]
+    fn textures_to_sharpen_hold_a_travels_screen() {
+        let mut app = app();
+        app.update();
+        assert!(!app.world().resource::<Loading>().travel_pending());
+        let t = Travel { world: None, interior: Some(0x100), feet: [1.0, 2.0, 3.0], heading_deg: 90.0, pitch_deg: None };
+        app.world_mut().write_message(TravelRequest(t));
+        app.update();
+        let l = app.world().resource::<Loading>();
+        assert!(l.travel_pending() && l.travels_sent == 0, "up, the travel not gone out");
+        while sent(&mut app) == 0 {
+            app.update();
+        }
+        let l = app.world().resource::<Loading>();
+        assert!(!l.travel_pending() && l.travels_sent == 1, "gone out, and counted");
+        app.world_mut().resource_mut::<Loading>().textures_busy = true;
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs_f64() < SETTLE_SECS * 2.0 {
+            app.update();
+        }
+        assert!(app.world().resource::<Loading>().active(), "held while textures sharpen");
+        app.world_mut().resource_mut::<Loading>().textures_busy = false;
+        until_down(&mut app);
+        let l = app.world().resource::<Loading>();
+        assert!(l.last_phases.as_ref().is_some_and(|p| p.until.iter().any(|(w, _)| *w == TEXTURES)), "{:?}", l.last_phases);
+        assert_eq!(l.travels_sent, 1);
     }
 
     /// The volumetric clouds hold a settled screen while not every texel has been cast, and never
