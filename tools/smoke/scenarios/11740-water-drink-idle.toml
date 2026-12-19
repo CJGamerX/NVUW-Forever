@@ -1,10 +1,10 @@
 [[scenario]]
 name = "water-drink-idle"
 source = "#2349, #8582 (docs/spec-notes/idles.md section 16): drinking from placeable water plays the idle tree's ActivateIdles > ActWaterSource idle: 1stPersonActWater on the first-person rig in first person, 3rdPersonActWater on the body in third; while it plays it holds movement and look, as the original does, and lets go when it ends"
-note = "drink-sink's sink in Doc Mitchell's house (0x00103E58) drunk from at 6 s in first person, the view switched at 9 s, drunk from again at 12 s in third person with W held from 12.3 s for a second. The view is not driven by the camera node as a scripted idle's (section 4)"
+note = "drink-sink's sink in Doc Mitchell's house (0x00103E58) drunk from at 6 s in first person, the view switched at 9 s, drunk from again at 12 s in third person with W held from 12.3 s for a second and E pressed at 12.6 s. The view is not driven by the camera node as a scripted idle's (section 4)"
 areas = ["activation", "idles"]
 paths = ["crates/fnv-game/src/idles.rs", "crates/fnv-game/src/functions/furniture.rs", "engine/nvforever/src/idles.rs"]
-env = { NVF_PLAY_TEST_SCRIPT = "6:activate:0x00103E58,12:activate:0x00103E58", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONTROL = "9:view", NVF_PLAY_TEST_KEYS = "12.3:w:1" }
+env = { NVF_PLAY_TEST_SCRIPT = "6:activate:0x00103E58,12:activate:0x00103E58", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONTROL = "9:view", NVF_PLAY_TEST_KEYS = "12.3:w:1,12.6:e" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 18
 expect = [
@@ -14,7 +14,11 @@ expect = [
   { re = 'idle: the player plays 3rdPersonActWater .* on the third-person rig \(Activate\)', label = "it plays on the body" },
   { text = "idle: the player's drink holds movement and look until it ends (Activate)", count = 2, label = "each drink holds movement and look (#8582)" },
   { text = "idle: the player's drink lets go of movement and look", count = 2, label = "and lets go when it ends" },
+  { text = "activate: ignored, the player is drinking (movement)", label = "E during the drink is the drink's to turn down, not a script's (#8933)" },
   { re = 'player view: driven by an idle', count = 0, label = "the camera node does not drive the view as a scripted idle's does" },
+]
+forbid = [
+  { text = "activate: ignored, a script has disabled the player's controls", label = "no script holds the controls here" },
 ]
 order = [[
   { re = 'idle: the player plays 3rdPersonActWater .* on the third-person rig \(Activate\)', label = "the third-person drink starts" },

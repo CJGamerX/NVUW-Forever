@@ -400,6 +400,12 @@ pub struct ControlLocks {
     pub sneaking: bool,
 }
 
+/// The control groups the player's activation idle (a drink) holds this frame beside the
+/// scripts' own, those it added (`nvforever` `idles.rs`, #8582): what it turns down is the
+/// drink's, not a script's (`seamless::fade::lock_holder`, #8933).
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdleHold(pub Option<ControlLocks>);
+
 /// The groups' places in the functions' parameter lists (and in [`LockStats::held`]).
 pub mod group {
     pub const MOVEMENT: usize = 0;

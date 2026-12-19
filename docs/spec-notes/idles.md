@@ -1162,7 +1162,10 @@ the original plays one. The tree holds it under a root of its own that nothing a
   scripts' frame and taken off before the next, as a seamless door's crossing holds them;
   the Pip-Boy, fighting, POV and sneaking are not held [design: not observed]. The log
   says `idle: the player's drink holds movement and look until it ends (Activate)` and
-  `… lets go of movement and look`. Unlike a scripted idle that drives the camera node
+  `… lets go of movement and look`. What the drink turns down meanwhile (E, a campfire, the
+  Pip-Boy or Wait on a group it added) is the drink's, not a script's
+  (`control::IdleHold`, `seamless::fade::LockHolder::Drink`, #8933): logged as `… ignored,
+  the player is drinking (…)` and not counted in `control::LockStats` [design]. Unlike a scripted idle that drives the camera node
   (§4), it does not hold the position (`PlayerIdles::held` stays empty): the camera node
   moves the view from where the player looked when it began, and the HUD stays.
 - **The effect** [design, #2349; observer check 131]: the water's actor effect still

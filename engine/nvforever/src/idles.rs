@@ -1067,12 +1067,12 @@ const ACTIVATE_IDLE_HELD: nvf_play::control::ControlLocks = nvf_play::control::C
     sneaking: false,
 };
 
-/// The groups [`hold_activate_idle`] turned on this frame, which scripts had left on, for
-/// [`release_activate_idle`] to turn off again; and whether a drink holds the player, for
-/// the log.
+/// Whether a drink holds the player, for the log. The groups [`hold_activate_idle`] turned on
+/// this frame, which scripts had left off, are in `nvf_play::control::IdleHold`, for
+/// [`release_activate_idle`] to turn off again and for the refusals to name the drink as
+/// their holder (#8933).
 #[derive(Resource, Default)]
 pub(crate) struct ActivateIdleHold {
-    added: Option<nvf_play::control::ControlLocks>,
     holding: bool,
 }
 
@@ -1082,6 +1082,7 @@ pub(crate) struct ActivateIdleHold {
 /// scripts' locks and their log stay as without it.
 pub(crate) fn install_activate_idle_hold(app: &mut App) {
     app.init_resource::<ActivateIdleHold>()
+        .init_resource::<nvf_play::control::IdleHold>()
         .add_systems(Update, release_activate_idle.after(nvf_play::PlaySet::Activation).before(nvf_play::PlaySet::Scripts))
         .add_systems(Update, hold_activate_idle.after(nvf_play::PlaySet::Scripts).before(nvf_play::PlaySet::Ui));
 }
@@ -1091,7 +1092,7 @@ fn activate_idle_plays(pi: &PlayerIdles) -> bool {
     [pi.first.playing(), pi.third.playing()].into_iter().flatten().any(|p| p.source == IdleSource::Activate && !p.play.ended())
 }
 
-fn hold_activate_idle(pi: Option<Res<PlayerIdles>>, mut hold: ResMut<ActivateIdleHold>, locks: Option<ResMut<nvf_play::control::ControlLocks>>) {
+fn hold_activate_idle(pi: Option<Res<PlayerIdles>>, mut hold: ResMut<ActivateIdleHold>, mut idle_hold: ResMut<nvf_play::control::IdleHold>, locks: Option<ResMut<nvf_play::control::ControlLocks>>) {
     let plays = pi.as_deref().is_some_and(activate_idle_plays);
     if plays != hold.holding {
         hold.holding = plays;
@@ -1101,17 +1102,17 @@ fn hold_activate_idle(pi: Option<Res<PlayerIdles>>, mut hold: ResMut<ActivateIdl
             info!("idle: the player's drink lets go of movement and look");
         }
     }
-    let (Some(mut locks), true, None) = (locks, plays, hold.added) else { return };
+    let (Some(mut locks), true, None) = (locks, plays, idle_hold.0) else { return };
     let (own, held) = (locks.flags(), ACTIVATE_IDLE_HELD.flags());
-    hold.added = Some(nvf_play::control::ControlLocks::from_flags(std::array::from_fn(|i| held[i] && !own[i])));
+    idle_hold.0 = Some(nvf_play::control::ControlLocks::from_flags(std::array::from_fn(|i| held[i] && !own[i])));
     let both = nvf_play::control::ControlLocks::from_flags(std::array::from_fn(|i| own[i] || held[i]));
     if both != *locks {
         *locks = both;
     }
 }
 
-fn release_activate_idle(mut hold: ResMut<ActivateIdleHold>, locks: Option<ResMut<nvf_play::control::ControlLocks>>) {
-    let Some(added) = hold.added.take() else { return };
+fn release_activate_idle(mut idle_hold: ResMut<nvf_play::control::IdleHold>, locks: Option<ResMut<nvf_play::control::ControlLocks>>) {
+    let Some(added) = idle_hold.0.take() else { return };
     let Some(mut locks) = locks else { return };
     let (own, added) = (locks.flags(), added.flags());
     let back = nvf_play::control::ControlLocks::from_flags(std::array::from_fn(|i| own[i] && !added[i]));
@@ -3140,6 +3141,8 @@ mod tests {
         let held = *app.world().resource::<ControlLocks>();
         assert!(held.movement && held.looking && held.pipboy, "{held:?}");
         assert!(!held.fighting && !held.pov && !held.sneaking);
+        // What the drink added, for the refusals to name it (#8933): not the script's Pip-Boy.
+        assert_eq!(app.world().resource::<nvf_play::control::IdleHold>().0, Some(ControlLocks { movement: true, looking: true, ..ControlLocks::default() }));
         app.update();
         assert_eq!(*app.world().resource::<ControlLocks>(), held, "held again each frame");
         // The drink ends: next frame the scripts' locks alone.
