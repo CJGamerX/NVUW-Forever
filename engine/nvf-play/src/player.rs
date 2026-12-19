@@ -2142,7 +2142,7 @@ fn step(
     let c = p.player.as_mut().expect("placed");
     inertia.check_game_placed(player.placed);
     inertia.check_placed(c.feet);
-    // One-frame script velocity overrides (`SetActorVelocity`, `SetVelEx`): apply vertical
+    // One-frame script velocity overrides (`SetActorVelocity`): apply vertical
     // once before the substeps and pass horizontal overrides into each substep so they
     // replace rather than add to movement keys; leave untouched on 0-substep frames (#8370).
     let player_vel = if playing && n > 0 { p.player_script_vel } else { crate::phys::ScriptVelocity::default() };

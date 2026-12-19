@@ -366,11 +366,13 @@ type PlayerSpeeds<'w> = (Option<Res<'w, crate::player::MoveSpeeds>>, Option<Res<
 /// SetAutoMove, SetPlayerMovementFlags, SetVelEx), after the controls are read so this
 /// frame's moves carry them; and what those functions read back: the player's run speed,
 /// spread, grenade hold and view.
+#[allow(clippy::too_many_arguments)]
 fn script_moves(
     mut script: Option<ResMut<crate::script::ScriptState>>,
     mut control: Option<ResMut<crate::control::PlayerControl>>,
     mut intent: Option<ResMut<crate::player::MoveIntent>>,
     mut phys: Option<ResMut<crate::phys::PhysState>>,
+    mut knocks: Option<ResMut<Messages<crate::combat::Knockback>>>,
     combat: Option<Res<crate::combat::Combat>>,
     speeds: PlayerSpeeds,
 ) {
@@ -404,7 +406,7 @@ fn script_moves(
         i.jump |= f & 4096 != 0;
     }
     for (who, v) in std::mem::take(&mut st.velocities) {
-        let line = set_vel_ex(who, v, phys.as_deref_mut());
+        let line = set_vel_ex(who, v, phys.as_deref_mut(), knocks.as_deref_mut());
         info!("script moves: {line}");
     }
     let (moves, stat, perk) = speeds;
@@ -421,22 +423,70 @@ fn script_moves(
     st.third_person = control.as_deref().is_some_and(|c| c.pov != crate::control::Pov::First);
 }
 
-/// SetVelEx's velocity on `who`: a character takes a one-frame per-axis velocity override
-/// (`PhysState::apply_script_velocity`); a loose object's bodies take all three axes.
-fn set_vel_ex(who: FormId, v: [f32; 3], phys: Option<&mut crate::phys::PhysState>) -> String {
+/// SetVelEx's velocity on `who`: "Same as SetVel but accepts all three axes at once"
+/// [documented: GECK wiki SetVelEx], so a character goes up or down at z and is pushed
+/// along the ground at (x, y) as the console's SetVel pushes it (`crate::console::set_vel`,
+/// one push along the two axes together); a loose object's bodies take all three. It is
+/// not `SetActorVelocity`'s one-frame override (`PhysState::apply_script_velocity`): no
+/// documented source says SetVelEx holds for one frame only. Speeds are clamped to
+/// `fnv_phys::MAX_CHAR_SPEED` as SetVel's are [design]; non-finite ones never arrive
+/// (`fnv_game::nvse_jg9` drops them).
+fn set_vel_ex(who: FormId, v: [f32; 3], phys: Option<&mut crate::phys::PhysState>, knocks: Option<&mut Messages<crate::combat::Knockback>>) -> String {
     let Some(p) = phys else { return "SetVelEx: no physics in this run".into() };
     let id = who.0;
     let c = v.map(|x| fnv_phys::clamp_char_axis(x).unwrap_or(0.0));
-    if p.apply_script_velocity(id, v.map(Some)) {
-        let [hx, hy] = fnv_phys::clamp_char_horizontal([c[0], c[1]]);
-        let along = hx.hypot(hy);
-        return format!("SetVelEx: {who} {:.0} units/s up, {along:.0} units/s along the ground", c[2]);
+    let ch = if who == FormId::PLAYER_REF { p.player.as_mut() } else { p.npcs.get_mut(&id).map(|n| &mut n.ch) };
+    let Some(ch) = ch else {
+        let n: usize = (0..3).map(|axis| p.world.set_ref_velocity(id, axis, c[axis])).max().unwrap_or(0);
+        return format!("SetVelEx: {who} at ({:.0}, {:.0}, {:.0}) units/s ({n} bodies)", c[0], c[1], c[2]);
+    };
+    if c[2] != 0.0 {
+        ch.vertical_speed = c[2];
+        ch.grounded = false;
     }
-    let n: usize = (0..3)
-        .filter_map(|axis| fnv_phys::clamp_char_axis(v[axis]).map(|s| p.world.set_ref_velocity(id, axis, s)))
-        .max()
-        .unwrap_or(0);
-    format!("SetVelEx: {who} at ({:.0}, {:.0}, {:.0}) units/s ({n} bodies)", c[0], c[1], c[2])
+    let [hx, hy] = fnv_phys::clamp_char_horizontal([c[0], c[1]]);
+    let along = hx.hypot(hy);
+    if let (true, Some(k)) = (along > 0.0, knocks) {
+        let dir = [hx / along, hy / along];
+        k.write(crate::combat::Knockback { form_id: id, dir, speed: along, secs: crate::console::SET_VEL_SECS, attacker: 0, blow: 0, power: false });
+    }
+    format!("SetVelEx: {who} {:.0} units/s up, pushed {along:.0} units/s along the ground", c[2])
+}
+
+#[cfg(test)]
+mod set_vel_ex_tests {
+    use super::*;
+
+    /// SetVelEx pushes as SetVel does (a `SET_VEL_SECS` knockback along the ground, the
+    /// vertical speed set at once), not a one-frame override; made-up values.
+    #[test]
+    fn set_vel_ex_pushes_like_set_vel_and_sets_no_one_frame_override() {
+        let mut phys = crate::phys::PhysState::default();
+        let mut ch = phys.world.add_character(0x14, fnv_phys::CharacterParams::default(), [0.0; 3]);
+        ch.grounded = true;
+        phys.player = Some(ch);
+        let mut knocks = Messages::<crate::combat::Knockback>::default();
+
+        let line = set_vel_ex(FormId::PLAYER_REF, [30.0, 40.0, 120.0], Some(&mut phys), Some(&mut knocks));
+        assert!(line.contains("120 units/s up, pushed 50 units/s along the ground"), "{line}");
+        let pushed: Vec<_> = knocks.drain().collect();
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0].form_id, 0x14);
+        assert!((pushed[0].dir[0] - 0.6).abs() < 1e-6 && (pushed[0].dir[1] - 0.8).abs() < 1e-6);
+        assert_eq!(pushed[0].speed, 50.0);
+        assert_eq!(pushed[0].secs, crate::console::SET_VEL_SECS);
+        let ch = phys.player.as_ref().unwrap();
+        assert_eq!(ch.vertical_speed, 120.0);
+        assert!(!ch.grounded);
+        assert_eq!(phys.player_script_vel, crate::phys::ScriptVelocity::default(), "SetVelEx sets no one-frame override");
+
+        // Huge finite speeds are clamped as SetVel clamps them.
+        set_vel_ex(FormId::PLAYER_REF, [90_000.0, 0.0, 90_000.0], Some(&mut phys), Some(&mut knocks));
+        let pushed: Vec<_> = knocks.drain().collect();
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0].speed, fnv_phys::MAX_CHAR_SPEED);
+        assert_eq!(phys.player.as_ref().unwrap().vertical_speed, fnv_phys::MAX_CHAR_SPEED);
+    }
 }
 
 /// The pad's buttons as the extender's controller functions number them

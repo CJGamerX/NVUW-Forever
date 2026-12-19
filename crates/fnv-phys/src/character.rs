@@ -197,7 +197,7 @@ pub struct CharacterInput {
     pub velocity: [f32; 2],
     /// Per-axis horizontal velocity override (x, y), units/s (`None` uses normal movement
     /// rules). Replaces the computed horizontal velocity on that axis for this step rather
-    /// than adding to movement keys (e.g. script `SetActorVelocity` / `SetVelEx`) [design].
+    /// than adding to movement keys (e.g. script `SetActorVelocity`) [design].
     pub override_velocity: [Option<f32>; 2],
     pub jump: bool,
     /// Desired vertical velocity while swimming, units/s (positive up), e.g. the forward

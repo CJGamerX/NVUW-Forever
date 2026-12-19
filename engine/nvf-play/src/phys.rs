@@ -89,7 +89,7 @@ pub struct PhysState {
     /// The player's character, once placed.
     pub player: Option<Character>,
     /// One-frame per-axis velocity override queued for the player by scripts
-    /// (`SetActorVelocity`, `SetVelEx`) [design].
+    /// (`SetActorVelocity`) [design].
     pub player_script_vel: ScriptVelocity,
     /// Where the game's own placement last put the player in this space: the start's or
     /// the save's position once its cells are in (`crate::player`'s `place_initial`), a
@@ -423,8 +423,9 @@ pub struct DrawnBetween {
     pub frames: u64,
 }
 
-/// One-frame per-axis velocity override written by script calls (`SetActorVelocity`,
-/// `SetVelEx`) and consumed on the next physics tick with at least one substep [design].
+/// One-frame per-axis velocity override written by script calls (`SetActorVelocity`)
+/// and consumed on the next physics tick with at least one substep [design]. `SetVelEx`
+/// is not one: it pushes as the console's `SetVel` does (`crate::script_input`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ScriptVelocity {
     pub axes: [Option<f32>; 3],
@@ -493,8 +494,8 @@ pub struct NpcBody {
     pub prev_feet: [f32; 3],
     /// Wanted horizontal velocity (x, y), game units per second.
     pub velocity: [f32; 2],
-    /// One-frame per-axis velocity override queued by scripts (`SetActorVelocity`,
-    /// `SetVelEx`) [design].
+    /// One-frame per-axis velocity override queued by scripts (`SetActorVelocity`)
+    /// [design].
     pub script_vel: ScriptVelocity,
     /// Jump at the next physics step (taken only standing on the ground, as the
     /// player's; cleared once stepped): an actor jumping a ledge or an obstacle
