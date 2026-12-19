@@ -717,7 +717,7 @@ pub(super) fn replicate(
         if let Some(s) = sim.as_deref_mut().filter(|_| !coop.repl.held.is_empty()) {
             return_held(s, &mut coop.repl);
         }
-        if !coop.repl.shadows.is_empty() || !coop.repl.slow.is_empty() || !coop.repl.held.is_empty() || !coop.repl.perks_in.is_empty() || coop.repl.perks_sent.is_some() {
+        if !coop.repl.shadows.is_empty() || !coop.repl.slow.is_empty() || !coop.repl.held.is_empty() {
             coop.repl = Repl::default();
         }
         if let Some(p) = phys.as_deref_mut().filter(|p| !p.follow_only.is_empty()) {
