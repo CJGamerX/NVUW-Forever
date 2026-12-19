@@ -875,9 +875,19 @@ active one, such as a game table's or the 3D scope lens's, but not the water mir
 the scene cube's, which draw the main view's world for it; without the player's view,
 a minimised window for one, nothing is sized, #9019), and
 `TextureCache::reload_at` reloads it straight to that level once it has been wanted for
-0.5 s, at most 4 reloads in flight and 2 started a frame, none behind a loading screen. A
+0.5 s, at most 4 reloads in flight and 2 started a frame, none while the place settles. A
 texture goes one level blurrier only while the caches are pressed or the texture cache's
-bytes are over the texture byte bound, after 10 s of being wanted blurrier. First-person,
+bytes are over the texture byte bound, after 10 s of being wanted blurrier. Behind a
+loading screen (or a seamless door's black) the sharpening is done before the screen comes
+down (#9020): once the screen's world is in (the place settled, its cells and the actors in
+view drawn, the travel gone out), every shape shown counts as seen, whatever the view drew,
+a sweep takes one frame, a promotion does not wait its 0.5 s, up to 16 reloads run and 16
+start a frame (the read pool, 1 to 4 threads, bounds the reads), and nothing is demoted;
+the screen waits ("textures to sharpen" in its phases line) until a sweep made behind it
+leaves nothing below its target and nothing in flight, or for 3 s at most, once a screen
+and once a travel gone out under it, and logs `texture streaming: N textures sharpened
+behind the loading screen in M ms, B still below target` (a warning at the cap). A
+seamless door's staged place, which has no screen, still sharpens in play. First-person,
 Pip-Boy, landscape and interface textures, clamped copies, and anything asked for outside a
 world model's preparation load at the floor as before and are never reloaded. Measured
 before it was built, on a 16 GB card with a heavy mod list: reloading 8 or 32 of the

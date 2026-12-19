@@ -16,7 +16,8 @@
 //! pins the texture: if a world model had loaded it low before, it is put back at its floor
 //! once (a restore) and never streamed again (`TextureCache::stream_census`).
 //!
-//! **Targets.** Each frame [`stream`] looks at [`ENTITIES_PER_FRAME`] of the drawn shapes
+//! **Targets.** Each frame [`stream`] looks at [`ENTITIES_PER_FRAME`] (behind a loading screen:
+//! all, **Behind the loading screen**) of the drawn shapes
 //! with a NIF material (`MeshMaterial3d<NifMaterial>`, and the ground-blend variant through its
 //! source material, `BlendShape`), round-robin; a pass over all of them is a sweep, and a
 //! sweep starts no sooner than [`SWEEP_EVERY_SECS`] after the one before started. For a
@@ -50,10 +51,32 @@
 //!   and the target has been blurrier than the level loaded for [`DEMOTE_AFTER_SECS`].
 //!   Otherwise a texture stays as sharp as it got: unused memory is not a goal;
 //! - at most [`MAX_IN_FLIGHT`] reloads at once, [`MAX_STARTS_PER_FRAME`] started a frame, none
-//!   while the world streamer has not settled or a loading screen is up, and
-//!   [`MIN_GAP_SECS`] between two reloads of one texture; a failed one waits
+//!   while the world streamer has not settled or a loading screen still waits for the world,
+//!   and [`MIN_GAP_SECS`] between two reloads of one texture; a failed one waits
 //!   [`FAILED_BACKOFF_SECS`]. Restores go first, then promotions by levels missing, then by
 //!   size on screen, then demotions.
+//!
+//! **Behind the loading screen** (#9020) [design]: textures start low, so after a start, a
+//! door, a fast travel or a save load the first view was soft and sharpened over the next
+//! seconds. Now the sharpening happens behind the screen, and the screen waits for it. While a
+//! screen is up (`Loading::active`, behind a seamless door's black too) and its world's own
+//! waits are over (the place settled, its cells drawn: `Loading::render_busy` false; the
+//! actors in view drawn: `actors_busy` false; its travel gone out: `travel_pending` false),
+//! the streamer works without the limits that exist for smoothness, since no frame there is
+//! seen (`Loading::unseen_frames`): the gate is open ([`Gate::behind`]); a sweep looks at all
+//! its shapes in one frame and the next begins the frame after, with no quarter-second wait;
+//! every shape shown (`InheritedVisibility`) counts as seen, since nothing has been drawn yet
+//! and the player may turn at once (the primary view still sizes it by distance); a promotion
+//! does not wait [`PROMOTE_AFTER_SECS`]; up to [`BEHIND_MAX_IN_FLIGHT`] reloads run and
+//! [`BEHIND_STARTS_PER_FRAME`] start a frame; no demotion starts. [`MIN_GAP_SECS`] and the
+//! failed back-off stay. The screen waits (`Loading::textures_busy`, "textures to sharpen" in
+//! its phases line) from the first such frame until a sweep made wholly behind it ends with no
+//! reload in flight and nothing left below its target ([`Tracker::sharpened`]), or
+//! [`TEXTURES_HOLD_SECS`] after it began, then not again for that screen ([`Hold`]: one wait
+//! per screen and per travel gone out under it). It logs as the wait ends, `texture streaming:
+//! N textures sharpened behind the loading screen in M ms, B still below target`, or a warning
+//! at the cap. A seamless door's staged place has no screen: its textures sharpen in play, as
+//! before.
 //!
 //! Reloads go through `TextureCache::reload_at` (read on the read pool, the image replaced
 //! under the same handle, materials pointed at it by nvf-assets `texture/view_swap.rs`).
@@ -80,7 +103,7 @@
 
 use crate::memory_budget::MemoryBudget;
 use bevy::camera::primitives::{Aabb, Frustum, Sphere as BoundingSphere};
-use bevy::camera::visibility::{RenderLayers, ViewVisibility, DEFAULT_LAYERS};
+use bevy::camera::visibility::{InheritedVisibility, RenderLayers, ViewVisibility, DEFAULT_LAYERS};
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use nvf_assets::nif_surface_blend::{source_material, BlendShape};
@@ -146,6 +169,23 @@ pub fn sweep_due(cursor: usize, len: usize, now: f64, swept_at: f64) -> bool {
 /// Reloads started per frame at most. [design: spreads the read pool's work and the frame's
 /// cost of asking]
 pub const MAX_STARTS_PER_FRAME: usize = 2;
+
+/// Reloads in flight at most behind a loading screen ([`Gate::behind`]). [design: no frame is
+/// seen there, so the landings' cost does not matter; the reads queue on the read pool
+/// (`nvf_assets::read_pool`), which reads as many at once as it has threads, 1 to 4, so the
+/// pool bounds them anyway; the GPU uploads' limit is lifted behind a screen too (world.rs
+/// `take_cell_work`)]
+pub const BEHIND_MAX_IN_FLIGHT: usize = 16;
+
+/// Reloads started per frame at most behind a loading screen. [design: as many as may be in
+/// flight, the read pool bounds them (see [`BEHIND_MAX_IN_FLIGHT`])]
+pub const BEHIND_STARTS_PER_FRAME: usize = 16;
+
+/// Seconds a loading screen waits at most for its textures to sharpen ([`Hold`]), from when
+/// the world's own waits are over. [design: a screen must never hang on textures; a reload
+/// reads for 150-850 ms, so a few rounds of [`BEHIND_MAX_IN_FLIGHT`] fit, and those left
+/// sharpen after the screen, as in play]
+pub const TEXTURES_HOLD_SECS: f64 = 3.0;
 
 /// Seconds between two reloads of the same texture at least. [design: no texture flickers
 /// between levels]
@@ -501,10 +541,14 @@ struct InFlight {
 /// What may be started this frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Gate {
-    /// The place settled and no loading screen up.
+    /// The place settled, and no loading screen up or one whose world's own waits are over.
     pub open: bool,
     /// Memory tight (module notes): demotions allowed.
     pub tight: bool,
+    /// Behind a loading screen whose world's own waits are over (module notes, **Behind the
+    /// loading screen**): a promotion does not wait, the larger limits
+    /// ([`BEHIND_MAX_IN_FLIGHT`], [`BEHIND_STARTS_PER_FRAME`]), no demotion.
+    pub behind: bool,
 }
 
 /// What streaming did over the run.
@@ -591,9 +635,12 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
     }
 
     /// The reloads to start now (module notes, "Promotion and demotion"), at most
-    /// [`MAX_STARTS_PER_FRAME`] and no more than leave [`MAX_IN_FLIGHT`] in flight.
+    /// [`MAX_STARTS_PER_FRAME`] and no more than leave [`MAX_IN_FLIGHT`] in flight; behind a
+    /// loading screen ([`Gate::behind`]) [`BEHIND_STARTS_PER_FRAME`] and
+    /// [`BEHIND_MAX_IN_FLIGHT`], promotions at once and no demotion.
     pub fn choose(&self, now: f64, gate: Gate) -> Vec<Pick<K>> {
-        let slots = MAX_IN_FLIGHT.saturating_sub(self.in_flight.len()).min(MAX_STARTS_PER_FRAME);
+        let (most, per_frame) = if gate.behind { (BEHIND_MAX_IN_FLIGHT, BEHIND_STARTS_PER_FRAME) } else { (MAX_IN_FLIGHT, MAX_STARTS_PER_FRAME) };
+        let slots = most.saturating_sub(self.in_flight.len()).min(per_frame);
         if !gate.open || slots == 0 {
             return Vec::new();
         }
@@ -612,9 +659,9 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
                     return (t.loaded > t.info.floor).then_some((0, 0, 0.0, Pick { key, level: t.info.floor, kind: Kind::Restore }));
                 }
                 let target = t.target?;
-                if target < t.loaded && since(t.sharper_since, PROMOTE_AFTER_SECS) {
+                if target < t.loaded && (gate.behind || since(t.sharper_since, PROMOTE_AFTER_SECS)) {
                     Some((1, t.loaded - target, t.px, Pick { key, level: target, kind: Kind::Promote }))
-                } else if gate.tight && target > t.loaded && since(t.blurrier_since, DEMOTE_AFTER_SECS) {
+                } else if gate.tight && !gate.behind && target > t.loaded && since(t.blurrier_since, DEMOTE_AFTER_SECS) {
                     Some((2, 0, -t.px, Pick { key, level: t.loaded + 1, kind: Kind::Demote }))
                 } else {
                     None
@@ -689,6 +736,19 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
         (self.tracked.len(), self.in_flight.len(), below)
     }
 
+    /// Whether nothing is left for a loading screen to wait for ([`Hold`]): no reload in
+    /// flight, and no texture whose target is sharper than its level loaded, or that is to be
+    /// put back at its floor, but those waiting out a failed reload's back-off
+    /// ([`FAILED_BACKOFF_SECS`]). [design: such a texture cannot change within
+    /// [`TEXTURES_HOLD_SECS`]; counted, it would hold every screen near it for the whole cap]
+    pub fn sharpened(&self, now: f64) -> bool {
+        self.in_flight.is_empty()
+            && !self.tracked.values().any(|t| {
+                let left = t.target.is_some_and(|x| x < t.loaded) || (t.restore && t.loaded > t.info.floor);
+                left && t.failed_at.is_none_or(|f| now - f >= FAILED_BACKOFF_SECS)
+            })
+    }
+
     /// The mean wait from wanted to drawn of the promotions, in milliseconds (0 without any).
     pub fn mean_wait_ms(&self) -> f64 {
         if self.counters.waits == 0 {
@@ -734,6 +794,91 @@ impl SweepEnds {
     }
 }
 
+/// Where a loading screen's wait for its textures is ([`Hold`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum HoldPhase {
+    /// Not begun for this screen: the world's own waits are not over.
+    #[default]
+    Waiting,
+    /// Held since `since` (real seconds); `pure`: the sweep under way began while held.
+    Holding { since: f64, pure: bool },
+    /// Over for this screen.
+    Over,
+}
+
+/// What a frame did to the [`Hold`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HoldStep {
+    /// Not held this frame.
+    Idle,
+    /// The hold began this frame.
+    Began,
+    /// Held.
+    Holding,
+    /// Ended this frame after `secs`: by a clean sweep, or at [`TEXTURES_HOLD_SECS`].
+    Clean { secs: f64 },
+    Capped,
+}
+
+/// The loading screen's wait for the textures in view to sharpen (module notes, **Behind the
+/// loading screen**), as a pure state machine of the frames. It begins on the first frame a
+/// screen's world's own waits are over (`ready`) and ends when a sweep that began while held
+/// ends with nothing left ([`Tracker::sharpened`]) or [`TEXTURES_HOLD_SECS`] after it
+/// began; then it is over until the next screen. A frame not ready before it ends (a screen
+/// that comes down, the place unsettled again) sets it back to wait, its time too
+/// [design: a travel's first frames still have the place left around the player, and its
+/// cap counts from the destination's arrival; each such frame holds the screen for the
+/// world's own waits anyway, so the textures add at most the cap after the last].
+#[derive(Debug, Default)]
+pub struct Hold {
+    /// The screen it is for: (screens shown, travels gone out), `None` with none up.
+    screen: Option<(u32, u32)>,
+    phase: HoldPhase,
+}
+
+impl Hold {
+    /// One frame at `now`: the screen up (`None`: none), whether its world's own waits are
+    /// over and the gate open behind it (`ready`), and whether a sweep ended this frame,
+    /// another beginning, with nothing left (`Some(true)`) or not.
+    pub fn frame(&mut self, screen: Option<(u32, u32)>, ready: bool, swept: Option<bool>, now: f64) -> HoldStep {
+        if screen != self.screen {
+            (self.screen, self.phase) = (screen, HoldPhase::Waiting);
+        }
+        if screen.is_none() || !ready {
+            if matches!(self.phase, HoldPhase::Holding { .. }) {
+                self.phase = HoldPhase::Waiting;
+            }
+            return HoldStep::Idle;
+        }
+        match self.phase {
+            HoldPhase::Over => HoldStep::Idle,
+            HoldPhase::Waiting => {
+                // A sweep ending now began before: only the one beginning now counts.
+                self.phase = HoldPhase::Holding { since: now, pure: swept.is_some() };
+                HoldStep::Began
+            }
+            HoldPhase::Holding { since, pure } => {
+                let secs = now - since;
+                if pure && swept == Some(true) {
+                    self.phase = HoldPhase::Over;
+                    HoldStep::Clean { secs }
+                } else if secs >= TEXTURES_HOLD_SECS {
+                    self.phase = HoldPhase::Over;
+                    HoldStep::Capped
+                } else {
+                    self.phase = HoldPhase::Holding { since, pure: pure || swept.is_some() };
+                    HoldStep::Holding
+                }
+            }
+        }
+    }
+
+    /// Whether the screen waits for the textures (`Loading::textures_busy`).
+    pub fn busy(&self) -> bool {
+        matches!(self.phase, HoldPhase::Holding { .. })
+    }
+}
+
 /// The streamer's state: the decisions, and where the sweep is.
 #[derive(Resource, Default)]
 pub struct Streaming {
@@ -750,6 +895,9 @@ pub struct Streaming {
     ends_at_debug: u64,
     /// This frame's views (kept to reuse the list's memory).
     views: Views,
+    /// The loading screen's wait for its textures, and the promotions counted when it began.
+    hold: Hold,
+    hold_promoted: u64,
 }
 
 /// The plugin; `read_ini`: a `--play` run, whose saved row counts; `benchmark`: a benchmark
@@ -812,7 +960,8 @@ impl Plugin for TextureStreamingPlugin {
                     nvf_assets::texture::STREAM_START_EXTRA_LEVELS
                 );
             })
-            .add_systems(Update, stream)
+            // After the world says what the loading screen still waits for, this frame's.
+            .add_systems(Update, stream.after(crate::world::loading_gate))
             .add_systems(Last, report);
     }
 }
@@ -822,7 +971,7 @@ type SweptShapes = Or<(With<MeshMaterial3d<NifMaterial>>, With<BlendShape>)>;
 
 /// What [`stream`] reads of a shape.
 type ShapeItem = (
-    &'static ViewVisibility,
+    (&'static ViewVisibility, &'static InheritedVisibility),
     &'static GlobalTransform,
     &'static Aabb,
     Option<&'static MeshMaterial3d<NifMaterial>>,
@@ -928,21 +1077,35 @@ fn stream(
     cache: Option<ResMut<TextureCache>>,
     (images, materials): (Res<Assets<Image>>, Res<Assets<NifMaterial>>),
     (data, formats): (Option<Res<nvf_assets::GameData>>, Option<Res<CompressedImageFormatSupport>>),
-    (streamer, loading): (Option<Res<crate::world::Streamer>>, Option<Res<nvf_play::loading::Loading>>),
+    (streamer, mut loading): (Option<Res<crate::world::Streamer>>, Option<ResMut<nvf_play::loading::Loading>>),
     (budget, ledger, bound): MemoryState,
     cameras: PlayCameras,
     swept: Query<Entity, SweptShapes>,
     shapes: Query<ShapeItem>,
 ) {
-    let (Some(mut cache), Some(data)) = (cache, data) else { return };
+    let (Some(mut cache), Some(data)) = (cache, data) else {
+        set_textures_busy(&mut loading, false);
+        return;
+    };
     let now = real.elapsed_secs_f64();
     let state = &mut *state;
 
-    // The sweep: its end, then this frame's shapes. A sweep that looked at all its shapes
-    // (none, on a loading screen or the main menu, or fewer than a frame's) waits until
+    // Behind a loading screen whose world's own waits are over (module notes, **Behind the
+    // loading screen**): the place settled, its cells drawn (`render_busy`, which also holds
+    // Android's drain), the actors in view drawn and the travel gone out.
+    let settled = streamer.as_deref().is_some_and(|s| s.settled);
+    let screen = loading.as_deref().filter(|l| l.active()).map(|l| (l.shown, l.travels_sent));
+    let world_in = loading.as_deref().is_some_and(|l| !l.render_busy && !l.actors_busy && !l.travel_pending());
+    let behind = screen.is_some() && settled && world_in;
+
+    // The sweep: its end, then this frame's shapes. In play a sweep that looked at all its
+    // shapes (none, on a loading screen or the main menu, or fewer than a frame's) waits until
     // [`SWEEP_EVERY_SECS`] after its start before the next begins, rather than ending a sweep
-    // and taking the cache's census every frame ([`sweep_due`]).
-    if sweep_due(state.cursor, state.list.len(), now, state.swept_at) {
+    // and taking the cache's census every frame ([`sweep_due`]); behind the screen one begins
+    // each frame its shapes are all looked at.
+    let due = if behind { state.cursor >= state.list.len() } else { sweep_due(state.cursor, state.list.len(), now, state.swept_at) };
+    let mut ended = None;
+    if due {
         let started = std::time::Instant::now();
         state.swept_at = now;
         state.tracker.end_sweep(now);
@@ -952,14 +1115,18 @@ fn stream(
         state.list = swept.iter().collect();
         state.cursor = 0;
         state.ends.add(started.elapsed().as_secs_f64());
+        ended = Some(state.tracker.sharpened(now));
     }
     // Without a primary view nothing is looked at and the sweep stands still ([`Views::size`]).
+    // Behind the screen all its shapes are looked at in one frame, and every shape shown
+    // counts as seen: nothing has been drawn yet, and the player may turn at once.
     collect_views(&cameras, &mut state.views);
     if state.views.primary.is_some() {
-        let end = (state.cursor + ENTITIES_PER_FRAME).min(state.list.len());
+        let end = if behind { state.list.len() } else { (state.cursor + ENTITIES_PER_FRAME).min(state.list.len()) };
         for &e in &state.list[state.cursor..end] {
-            let Ok((seen, at, aabb, ordinary, blend, layers)) = shapes.get(e) else { continue };
-            if !seen.get() {
+            let Ok(((viewed, shown), at, aabb, ordinary, blend, layers)) = shapes.get(e) else { continue };
+            let seen = if behind { shown.get() } else { viewed.get() };
+            if !seen {
                 continue;
             }
             let Some(material) = source_material(ordinary, blend).and_then(|h| materials.get(h)) else { continue };
@@ -984,10 +1151,26 @@ fn stream(
         }
     }
 
-    // The reloads to start.
+    // The loading screen's wait for the textures ([`Hold`]): one line as it ends.
+    match state.hold.frame(screen, behind, ended, now) {
+        HoldStep::Began => state.hold_promoted = state.tracker.counters.promoted,
+        HoldStep::Clean { secs } => {
+            let (_, _, below) = state.tracker.tally();
+            let n = state.tracker.counters.promoted - state.hold_promoted;
+            info!("texture streaming: {n} textures sharpened behind the loading screen in {:.0} ms, {below} still below target", secs * 1000.0);
+        }
+        HoldStep::Capped => {
+            let (_, _, below) = state.tracker.tally();
+            warn!("texture streaming: {below} textures still below target after {TEXTURES_HOLD_SECS:.0} s behind the loading screen; going on (they sharpen after it)");
+        }
+        HoldStep::Idle | HoldStep::Holding => {}
+    }
+    set_textures_busy(&mut loading, state.hold.busy());
+
+    // The reloads to start: none while the place settles, or behind a screen still waiting
+    // for the world.
     let pressed = budget.as_deref().is_some_and(|b| b.pressed);
-    let open = streamer.as_deref().is_some_and(|s| s.settled) && !loading.as_deref().is_some_and(nvf_play::loading::Loading::active);
-    let gate = Gate { open, tight: memory_tight(pressed, ledger.as_deref(), bound.as_deref()) };
+    let gate = Gate { open: settled && (screen.is_none() || behind), tight: memory_tight(pressed, ledger.as_deref(), bound.as_deref()), behind };
     for pick in state.tracker.choose(now, gate) {
         let Some((path, usage)) = state.tracker.key_of(pick.key).map(|(p, u)| (p.to_string(), u)) else { continue };
         match cache.reload_at(&path, usage, pick.level, &data, &images, formats.as_deref()) {
@@ -1017,6 +1200,13 @@ fn stream(
             ends.max_us()
         );
         state.ends_at_debug = ends.count;
+    }
+}
+
+/// Tell the loading screen whether it waits for the textures, written only when it changes.
+fn set_textures_busy(loading: &mut Option<ResMut<nvf_play::loading::Loading>>, busy: bool) {
+    if let Some(l) = loading.as_mut().filter(|l| l.textures_busy != busy) {
+        l.textures_busy = busy;
     }
 }
 
@@ -1089,8 +1279,11 @@ mod tests {
         t
     }
 
-    const OPEN: Gate = Gate { open: true, tight: false };
-    const TIGHT: Gate = Gate { open: true, tight: true };
+    const OPEN: Gate = Gate { open: true, tight: false, behind: false };
+    const TIGHT: Gate = Gate { open: true, tight: true, behind: false };
+    /// Behind a loading screen whose world's own waits are over, memory tight or not.
+    const BEHIND: Gate = Gate { open: true, tight: false, behind: true };
+    const BEHIND_TIGHT: Gate = Gate { open: true, tight: true, behind: true };
 
     #[test]
     fn the_start_level_is_two_past_the_floor_and_keeps_three_levels() {
@@ -1359,7 +1552,7 @@ mod tests {
         assert!(t.choose(10.0, OPEN).is_empty(), "just wanted");
         assert!(t.choose(10.4, OPEN).is_empty());
         assert_eq!(t.choose(10.5, OPEN), vec![Pick { key: 1, level: 0, kind: Kind::Promote }], "two levels at once");
-        assert!(t.choose(10.5, Gate { open: false, tight: false }).is_empty(), "nothing while the place settles or a loading screen is up");
+        assert!(t.choose(10.5, Gate::default()).is_empty(), "nothing while the place settles or a loading screen waits for the world");
     }
 
     #[test]
@@ -1471,6 +1664,156 @@ mod tests {
         assert!(sweep_due(0, 0, 0.25, 0.0));
         // A big place whose sweep took longer than the wait starts the next at once.
         assert!(sweep_due(50_000, 50_000, 5.6, 5.0));
+    }
+
+    #[test]
+    fn behind_a_screen_a_promotion_does_not_wait() {
+        let t = swept(&[(1, Some(1024.0))], 10.0);
+        assert!(t.choose(10.0, OPEN).is_empty(), "in play it waits half a second");
+        assert_eq!(t.choose(10.0, BEHIND), vec![Pick { key: 1, level: 0, kind: Kind::Promote }], "at once, straight to the target");
+    }
+
+    #[test]
+    fn behind_a_screen_more_reloads_run_and_start_at_once() {
+        // Twenty textures at level 2, each wanting level 0.
+        let keys: Vec<(u32, Option<f32>)> = (1..=20).map(|k| (k, Some(1000.0 + k as f32))).collect();
+        let mut t = swept(&keys, 0.0);
+        assert_eq!(t.choose(1.0, OPEN).len(), MAX_STARTS_PER_FRAME, "in play");
+        let first = t.choose(1.0, BEHIND);
+        assert_eq!(first.len(), BEHIND_STARTS_PER_FRAME);
+        assert_eq!(first[0].key, 20, "the biggest first");
+        first.iter().for_each(|p| t.started(p, 1.0));
+        assert!(t.choose(1.0, BEHIND).is_empty(), "{BEHIND_MAX_IN_FLIGHT} in flight");
+        assert_eq!(t.landed(20, Ok(0), 1.2), Some(Kind::Promote));
+        assert_eq!(t.choose(1.2, BEHIND).len(), 1, "one slot free");
+        assert!(t.choose(1.2, OPEN).is_empty(), "in play the smaller limit holds");
+    }
+
+    #[test]
+    fn behind_a_screen_no_demotion_starts() {
+        // Unseen at level 2: its target is the blurriest level, memory tight.
+        let mut t = Tracker::default();
+        t.refresh([(1, info(2))], none(), 0.0);
+        t.end_sweep(0.0);
+        assert!(t.choose(60.0, BEHIND_TIGHT).is_empty());
+        assert_eq!(t.choose(60.0, TIGHT).len(), 1, "in play it would go");
+    }
+
+    #[test]
+    fn behind_a_screen_the_gap_and_the_back_off_stay() {
+        let mut t = swept(&[(1, Some(1024.0))], 0.0);
+        t.refused(1, 1.0);
+        assert!(t.choose(2.9, BEHIND).is_empty());
+        let pick = t.choose(3.0, BEHIND).remove(0);
+        t.started(&pick, 3.0);
+        assert_eq!(t.landed(1, Err("read failed"), 3.5), Some(Kind::Promote));
+        assert!(t.choose(33.4, BEHIND).is_empty());
+        assert_eq!(t.choose(33.5, BEHIND).len(), 1);
+        // A pinned texture is still put back first.
+        t.refresh([(1, info(2))], [(2, info(2))], 34.0);
+        assert_eq!(t.choose(34.0, BEHIND)[0], Pick { key: 2, level: 0, kind: Kind::Restore });
+    }
+
+    /// Nothing is left for a screen when nothing is in flight and no texture is below its
+    /// target or to be put back, a failed one waiting out its back-off aside.
+    #[test]
+    fn sharpened_when_nothing_is_in_flight_or_left_below() {
+        let mut t = swept(&[(1, Some(1024.0)), (2, Some(0.5))], 0.0);
+        assert!(!t.sharpened(0.0), "1 below its target");
+        let pick = t.choose(0.0, BEHIND).remove(0);
+        t.started(&pick, 0.0);
+        assert!(!t.sharpened(0.1), "in flight");
+        t.landed(1, Ok(0), 0.4);
+        assert!(t.sharpened(0.4), "at its target; 2 is wanted no sharper than loaded");
+        // A texture to put back at its floor.
+        t.refresh([(1, info(0)), (2, info(2))], [(3, info(2))], 0.5);
+        assert!(!t.sharpened(0.5));
+        let pick = t.choose(0.5, BEHIND).remove(0);
+        t.started(&pick, 0.5);
+        t.landed(3, Ok(0), 0.7);
+        assert!(t.sharpened(0.7));
+        // A failed reload: nothing for a screen while it waits out its back-off.
+        t.see(2, Some(1024.0));
+        t.end_sweep(1.0);
+        let pick = t.choose(1.0, BEHIND).remove(0);
+        t.started(&pick, 1.0);
+        t.landed(2, Err("read failed"), 1.5);
+        assert!(t.sharpened(1.5));
+        assert!(!t.sharpened(1.5 + FAILED_BACKOFF_SECS), "tried again after it");
+    }
+
+    const SCREEN: Option<(u32, u32)> = Some((1, 0));
+
+    fn clean(step: HoldStep, secs: f64) -> bool {
+        matches!(step, HoldStep::Clean { secs: s } if (s - secs).abs() < 1e-9)
+    }
+
+    /// The hold begins on the first frame the world is in and ends on the end of a sweep that
+    /// began while held and left nothing; then it is over until the next screen.
+    #[test]
+    fn the_hold_begins_when_the_world_is_in_and_ends_on_a_clean_sweep() {
+        let mut h = Hold::default();
+        assert_eq!(h.frame(SCREEN, false, Some(true), 0.0), HoldStep::Idle, "the world not in");
+        assert!(!h.busy());
+        assert_eq!(h.frame(SCREEN, true, None, 1.0), HoldStep::Began);
+        assert!(h.busy());
+        assert_eq!(h.frame(SCREEN, true, Some(true), 1.1), HoldStep::Holding, "that sweep began before the hold");
+        assert_eq!(h.frame(SCREEN, true, Some(false), 1.2), HoldStep::Holding, "something left");
+        assert!(h.busy());
+        assert!(clean(h.frame(SCREEN, true, Some(true), 1.3), 0.3));
+        assert!(!h.busy());
+        assert_eq!(h.frame(SCREEN, true, Some(false), 1.4), HoldStep::Idle, "one hold a screen");
+        assert!(!h.busy());
+        assert_eq!(h.frame(None, false, None, 2.0), HoldStep::Idle);
+        // The next screen arms it again; a sweep beginning with the hold counts.
+        let next = Some((2, 1));
+        assert_eq!(h.frame(next, true, Some(false), 5.0), HoldStep::Began);
+        assert!(clean(h.frame(next, true, Some(true), 5.02), 0.02));
+    }
+
+    #[test]
+    fn the_hold_ends_at_its_cap() {
+        let mut h = Hold::default();
+        assert_eq!(h.frame(SCREEN, true, None, 10.0), HoldStep::Began);
+        assert_eq!(h.frame(SCREEN, true, Some(false), 10.0 + TEXTURES_HOLD_SECS - 0.01), HoldStep::Holding);
+        assert_eq!(h.frame(SCREEN, true, Some(false), 10.0 + TEXTURES_HOLD_SECS), HoldStep::Capped);
+        assert!(!h.busy());
+        assert_eq!(h.frame(SCREEN, true, Some(false), 20.0), HoldStep::Idle);
+    }
+
+    /// Never held with no screen up or before the world is in; a frame that is not ready sets
+    /// the hold back to wait, its time too, and the screen it ends for another reason leaves
+    /// it not busy.
+    #[test]
+    fn the_hold_is_never_busy_without_a_screen_or_the_world() {
+        let mut h = Hold::default();
+        assert_eq!(h.frame(None, true, Some(true), 0.0), HoldStep::Idle, "no screen");
+        assert!(!h.busy());
+        assert_eq!(h.frame(SCREEN, true, None, 1.0), HoldStep::Began);
+        assert_eq!(h.frame(SCREEN, false, None, 2.5), HoldStep::Idle, "the place unsettled again");
+        assert!(!h.busy());
+        assert_eq!(h.frame(SCREEN, true, None, 4.0), HoldStep::Began, "begun again");
+        assert_eq!(h.frame(SCREEN, true, Some(false), 4.0 + TEXTURES_HOLD_SECS - 0.1), HoldStep::Holding, "the cap counts from the new beginning");
+        assert_eq!(h.frame(SCREEN, true, Some(false), 4.0 + TEXTURES_HOLD_SECS), HoldStep::Capped);
+        // A screen that comes down while held.
+        let mut h = Hold::default();
+        h.frame(SCREEN, true, None, 1.0);
+        assert_eq!(h.frame(None, false, None, 1.1), HoldStep::Idle);
+        assert!(!h.busy());
+    }
+
+    /// A travel gone out under the screen that is up (the start's) is a new wait: the hold is
+    /// armed again, over or not.
+    #[test]
+    fn a_travel_under_the_same_screen_arms_the_hold_again() {
+        let mut h = Hold::default();
+        h.frame(SCREEN, true, Some(false), 1.0);
+        assert!(clean(h.frame(SCREEN, true, Some(true), 1.1), 0.1));
+        let travelled = Some((1, 1));
+        assert_eq!(h.frame(travelled, false, None, 1.2), HoldStep::Idle, "the destination still loading");
+        assert_eq!(h.frame(travelled, true, None, 3.0), HoldStep::Began);
+        assert!(h.busy());
+        assert_eq!(h.frame(Some((1, 2)), true, None, 3.1), HoldStep::Began, "armed again while held");
     }
 
     #[test]
