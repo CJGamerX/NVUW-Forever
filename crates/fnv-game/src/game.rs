@@ -2930,9 +2930,13 @@ pub struct Game<'a> {
     /// load), so the engine re-reads them only then ([`Game::actor_flags_generation`],
     /// #7419) [design]. Not saved.
     pub(crate) actor_flags_gen: u64,
-    /// Pinned leveled actor list picks per actor seed (in-memory only: neither saved in
-    /// `GameSnapshot` nor carried in `Session`), so already loaded or drawn actors keep
-    /// their resolved identity when a script later edits their leveled list (#8384).
+    /// Pinned leveled actor list picks per actor pick seed, so an actor the game has
+    /// loaded or the engine has drawn keeps the pick it was resolved with when a script
+    /// later edits its leveled list (#8384). A pin is made when the actor's cell loads, it
+    /// is created, it is drawn, or a load finds it loaded without one
+    /// ([`Game::put_session`]); it stays after the cell unloads and is forgotten only by a
+    /// cell reset, a respawn or ResurrectActor 0 [design]. Saved, by reference
+    /// (`GameSnapshot::actor_picks`); not carried in `Session`.
     pub(crate) pinned_actor_picks: std::collections::HashMap<FormId, crate::templates::ActorPicks>,
     /// Bumped whenever `pinned_actor_picks` changes, so the engine resyncs its copy only
     /// when picks change (zero work on quiet frames).
@@ -3579,6 +3583,15 @@ pub struct GameSnapshot {
     /// corpses are known by their `extra` entries.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub corpses_laid_out: BTreeSet<FormId>,
+    /// The leveled actor list picks pinned per reference ([`Game::pinned_actor_picks`],
+    /// keyed there by pick seed; the reference's saved `extra` rolls give the seed again):
+    /// list -> the entry picked (`None`: empty or Chance none). A load puts them back
+    /// before anything reads a template chain, so an actor keeps the pick its saved
+    /// carried items came from for its body, name and stats when a script has edited the
+    /// list since (#8384) [design]. Absent in older saves: their loaded actors are pinned
+    /// from the lists as they stand at the load ([`Game::put_session`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub actor_picks: BTreeMap<FormId, crate::templates::ActorPicks>,
 }
 
 /// The sections of `listed` that did not load: unknown, or `held` says empty or unreadable.
@@ -3664,9 +3677,10 @@ impl GameSnapshot {
     /// or cell is gone (created ones: a plugin's creature placed with PlaceAtMe, its item
     /// dropped), script instances whose key or script is gone, magic effects whose effect,
     /// source, target or script is gone (and their effect scripts; a co-op player's
-    /// likewise), NX form variables naming a gone form, and the radio station
-    /// or weather shown. Live plants lose missing victims, items and object effects;
-    /// their witness lists lose missing or dropped references. A dropped reference's
+    /// likewise), NX form variables naming a gone form, an actor's leveled pins naming a
+    /// gone entry (`actor_picks`), and the radio station or weather shown. Live plants
+    /// lose missing victims, items and object effects; their witness lists lose missing or
+    /// dropped references. A dropped reference's
     /// detection state and place among the fighters go with it: in Combat and not among them, it would start a fight on the next tick.
     /// Other fields keep the gone ID, which names no form: a lookup of it
     /// fails as one of any form that does not exist [hypothesis: the original's behaviour
@@ -3686,6 +3700,12 @@ impl GameSnapshot {
             p.seen_by.retain(|w| !gone(*w) && !dropped.contains(w));
         }
         self.awareness.retain(|id, _| !dropped.contains(id));
+        // A pin that names a gone entry is dropped whole: the actor is pinned again from
+        // the lists as they stand at the load, as in a save without pins [design]. (A gone
+        // list's key the remap already dropped.)
+        let before = self.actor_picks.len();
+        self.actor_picks.retain(|r, picks| !dropped.contains(r) && !picks.is_empty() && !picks.values().flatten().any(|&p| gone(p)));
+        n += before - self.actor_picks.len();
         if let Some(fighting) = &mut self.fighting {
             fighting.retain(|id| !dropped.contains(id));
         }
@@ -6776,12 +6796,12 @@ impl<'a> Game<'a> {
         self.jippp.lists_replaced();
         self.other.lev_actors = s.lev_actors;
         self.other.lev_flags = s.lev_flags;
+        // A load's one walk over the loaded actors, now that the session's list edits are
+        // back: an actor the save holds pins for keeps them (`Game::restore`); one it holds
+        // none for (an older save, an actor never pinned) is pinned from the lists as they
+        // stand now (#8384) [design].
+        self.pin_loaded_actors();
         if !self.other.lev_actors.is_empty() {
-            if !self.pinned_actor_picks.is_empty() {
-                self.pinned_actor_picks.clear();
-                self.actor_picks_gen += 1;
-            }
-            self.pin_loaded_actors();
             self.refresh_actor_inventory_sources(true);
         }
     }
@@ -11031,6 +11051,7 @@ impl<'a> Game<'a> {
             }
         }
         let omitted_misc = self.omit_temporary_scene_refs(&mut sim);
+        let actor_picks = self.saved_actor_picks(|r| !self.world.is_transient_reference(r) && (self.world.placed.get(r).is_some() || sim.refs.contains_key(&r)));
         let retired_scene_bases = self.retired_scene_snapshot(&sim);
         let clone_sequence_floor = (!retired_scene_bases.is_empty()).then_some(self.clone_seq);
         let mut queued = self.queued.clone();
@@ -11151,6 +11172,7 @@ impl<'a> Game<'a> {
             coop_party: self.coop_party.clone(),
             coop_checkpoint_gear: self.coop_checkpoint_gear.clone(),
             corpses_laid_out: self.corpses_laid_out.clone(),
+            actor_picks,
         };
         snap.mark_extender_saved();
         snap
@@ -11200,6 +11222,10 @@ impl<'a> Game<'a> {
             g.start_quest(q);
         }
         g.extra = ExtraState { refs: s.extra.clone(), ..ExtraState::default() };
+        // The saved leveled picks, under the seeds the restored rolls give, before anything
+        // below reads a template chain (the inventory sources) or pins again
+        // (`Game::put_session` pins the loaded actors the save has none for) (#8384).
+        g.restore_actor_picks(&s.actor_picks);
         // Placed corpses the save does not know (a plugin added since) are laid out now,
         // as a new game lays out its own (issue #7984).
         let known: BTreeSet<FormId> = s.extra.keys().copied().collect();
@@ -11324,7 +11350,6 @@ impl<'a> Game<'a> {
         }
         let pos: u128 = s.rng_word_pos.parse().map_err(|_| format!("bad rng_word_pos {:?}", s.rng_word_pos))?;
         g.rng.set_word_pos(pos);
-        g.pin_loaded_actors();
         Ok(g)
     }
 

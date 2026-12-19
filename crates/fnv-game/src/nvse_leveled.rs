@@ -1019,11 +1019,11 @@ mod pinned_picks_tests {
 
         let session = g.take_session();
 
-        // A freshly restored game with CellAlpha in loaded_cells initially pinned Alpha entries
-        // before put_session (mirroring Game::restore -> put_session).
+        // A freshly restored game from a save with no pins (an older save), CellAlpha in
+        // loaded_cells: before put_session its unpinned actors read the plugin's lists.
         let mut g2 = game(&f);
         g2.loaded_cells.insert(FormId(CELL_ALPHA));
-        g2.pin_loaded_actors();
+        assert!(g2.pinned_actor_picks().is_empty(), "no pins before put_session");
         assert_eq!(g2.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), FormId(ALPHA_CRITTER));
         let gen_before = g2.actor_picks_gen();
 
@@ -1034,11 +1034,117 @@ mod pinned_picks_tests {
         assert_eq!(g2.other.lev_flags.get(&FormId(LOOT_POOL)), Some(&7));
         assert_eq!(g2.lev_list(FormId(LOOT_POOL)).unwrap().flags, 7);
 
-        // Pre-session pins were cleared, inventory sources refreshed, and loaded actors repinned to Beta.
+        // put_session pinned the loaded actors from the session's edited lists (Beta) and
+        // refreshed their inventory sources.
         assert_eq!(g2.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), FormId(BETA_CRITTER));
         assert_eq!(g2.display_base(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN)), FormId(BETA_CITIZEN));
         assert_eq!(g2.world.item_count(FormId(LOADED_CRITTER), FormId(BETA_TOKEN)).unwrap(), 1);
         assert_eq!(g2.world.item_count(FormId(LOADED_CITIZEN), FormId(BETA_TOKEN)).unwrap(), 1);
         assert_eq!(g2.world.item_count(FormId(COLD_CRITTER), FormId(BETA_TOKEN)).unwrap(), 1);
+    }
+
+    /// The pins of `r`'s current seed for `list`.
+    fn pinned(g: &Game, r: u32, list: u32) -> Option<Option<FormId>> {
+        g.pinned_actor_picks().get(&g.pick_seed(FormId(r))).and_then(|m| m.get(&FormId(list))).copied()
+    }
+
+    /// #8384 on a reload: the save holds the loaded actors' pins, so lists a script edits
+    /// before the load (a start-menu block, carried in the session) leave each actor's
+    /// body, name, stats, voice and carried items on the one pick its saved items came
+    /// from. A save without the field (an older one) still loads, its loaded actors pinned
+    /// from the lists as they stand at the load.
+    #[test]
+    fn saved_pins_keep_items_and_body_on_one_pick_across_a_reload() {
+        let f = fixture();
+        let mut g = game(&f);
+        g.set_loaded(BTreeSet::from([FormId(CELL_ALPHA)]));
+        assert_eq!(g.world.item_count(FormId(LOADED_CRITTER), FormId(ALPHA_TOKEN)).unwrap(), 1);
+        assert_eq!(g.world.item_count(FormId(LOADED_CITIZEN), FormId(ALPHA_TOKEN)).unwrap(), 1);
+
+        // Saved, through JSON as a save file is, before any list edit.
+        let bytes = serde_json::to_vec(&g.checked_snapshot().unwrap()).unwrap();
+        let saved: crate::game::GameSnapshot = serde_json::from_slice(&bytes).unwrap();
+        let saved_pick = |r: u32, list: u32| saved.actor_picks.get(&FormId(r)).and_then(|m| m.get(&FormId(list))).copied();
+        assert_eq!(saved_pick(LOADED_CRITTER, CRITTER_POOL), Some(Some(FormId(ALPHA_CRITTER))));
+        assert_eq!(saved_pick(LOADED_CITIZEN, CITIZEN_POOL), Some(Some(FormId(ALPHA_CITIZEN))));
+        assert!(!saved.actor_picks.contains_key(&FormId(COLD_CRITTER)), "never loaded, never pinned");
+
+        // The lists are edited before the load; the session carries the edits into it.
+        run(
+            &mut g,
+            "LeveledListReplaceForm CritterPool AlphaCritter BetaCritter\n\
+             LeveledListReplaceForm CitizenPool AlphaCitizen BetaCitizen\n",
+        );
+        let session = g.take_session();
+        let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
+        let mut back = Game::restore(&f.data, world, g.cfg, &saved).unwrap();
+        back.put_session(session);
+        assert!(back.other.lev_actors.contains_key(&FormId(CRITTER_POOL)));
+        assert!(back.other.lev_actors.contains_key(&FormId(CITIZEN_POOL)));
+
+        for (pool, r, alpha) in [(CRITTER_POOL, LOADED_CRITTER, ALPHA_CRITTER), (CITIZEN_POOL, LOADED_CITIZEN, ALPHA_CITIZEN)] {
+            let (pool, r, alpha) = (FormId(pool), FormId(r), FormId(alpha));
+            assert_eq!(back.display_base(pool, r), alpha, "{r}: name");
+            assert_eq!(back.template_source_id(pool, r, |d| d.template_stats), Some(alpha), "{r}: stats");
+            assert_eq!(back.template_source_id(pool, r, |d| d.template_model), Some(alpha), "{r}: body");
+            assert_eq!(back.template_source_id(pool, r, |d| d.template_inventory), Some(alpha), "{r}: item source");
+            assert_eq!(back.world.item_count(r, FormId(ALPHA_TOKEN)).unwrap(), 1, "{r}: saved items");
+            assert_eq!(back.world.item_count(r, FormId(BETA_TOKEN)).unwrap(), 0, "{r}: saved items");
+            // Carried items rolled again come from the same pick.
+            assert!(back.world.reset_inventory(r).unwrap());
+            assert_eq!(back.world.item_count(r, FormId(ALPHA_TOKEN)).unwrap(), 1, "{r}: rerolled items");
+            assert_eq!(back.world.item_count(r, FormId(BETA_TOKEN)).unwrap(), 0, "{r}: rerolled items");
+        }
+        assert_eq!(back.voice_base(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN)), FormId(ALPHA_CITIZEN));
+        // An actor the save holds no pin for reads the edited lists.
+        assert_eq!(back.display_base(FormId(CRITTER_POOL), FormId(COLD_CRITTER)), FormId(BETA_CRITTER));
+        assert_eq!(back.display_base(FormId(CITIZEN_POOL), FormId(COLD_CITIZEN)), FormId(BETA_CITIZEN));
+
+        // The same save without the field: it loads, and its loaded actors are pinned from
+        // the edited lists at the load.
+        let mut older: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(older.as_object_mut().unwrap().remove("actor_picks").is_some());
+        let older: crate::game::GameSnapshot = serde_json::from_value(older).unwrap();
+        assert!(older.actor_picks.is_empty());
+        let session = back.take_session();
+        let world = World::restore(&f.forms, &f.refs, &older.sim).unwrap();
+        let mut old_load = Game::restore(&f.data, world, g.cfg, &older).unwrap();
+        old_load.put_session(session);
+        assert_eq!(pinned(&old_load, LOADED_CRITTER, CRITTER_POOL), Some(Some(FormId(BETA_CRITTER))));
+        assert_eq!(pinned(&old_load, LOADED_CITIZEN, CITIZEN_POOL), Some(Some(FormId(BETA_CITIZEN))));
+        assert_eq!(old_load.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), FormId(BETA_CRITTER));
+    }
+
+    /// A pin under a seed ResurrectActor 0 rolled again is saved under the reference and
+    /// comes back under the same seed (the saved rolls give it again).
+    #[test]
+    fn a_rerolled_actors_pin_is_saved_by_reference_and_restored_under_its_seed() {
+        let f = fixture();
+        let mut g = game(&f);
+        g.set_loaded(BTreeSet::from([FormId(CELL_ALPHA)]));
+        assert_eq!(g.display_base(FormId(CRITTER_POOL), FormId(RESPAWN_CRITTER)), FormId(ALPHA_CRITTER));
+        run(&mut g, "LeveledListReplaceForm CritterPool AlphaCritter BetaCritter\n");
+        g.extra.entry(FormId(RESPAWN_CRITTER)).or_default().dead = true;
+        g.resurrect_actor(FormId(RESPAWN_CRITTER), false);
+        let seed = g.pick_seed(FormId(RESPAWN_CRITTER));
+        assert_ne!(seed, FormId(RESPAWN_CRITTER), "rolled again");
+        assert_eq!(pinned(&g, RESPAWN_CRITTER, CRITTER_POOL), Some(Some(FormId(BETA_CRITTER))));
+
+        let saved = g.checked_snapshot().unwrap();
+        assert!(!saved.actor_picks.contains_key(&seed), "saved by reference, not by seed");
+        assert_eq!(
+            saved.actor_picks.get(&FormId(RESPAWN_CRITTER)).and_then(|m| m.get(&FormId(CRITTER_POOL))).copied(),
+            Some(Some(FormId(BETA_CRITTER))),
+        );
+
+        // The list goes back to Alpha before the load: the rerolled actor stays on Beta.
+        run(&mut g, "LeveledListReplaceForm CritterPool BetaCritter AlphaCritter\n");
+        let session = g.take_session();
+        let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
+        let mut back = Game::restore(&f.data, world, g.cfg, &saved).unwrap();
+        back.put_session(session);
+        assert_eq!(back.pick_seed(FormId(RESPAWN_CRITTER)), seed);
+        assert_eq!(pinned(&back, RESPAWN_CRITTER, CRITTER_POOL), Some(Some(FormId(BETA_CRITTER))));
+        assert_eq!(back.display_base(FormId(CRITTER_POOL), FormId(RESPAWN_CRITTER)), FormId(BETA_CRITTER));
     }
 }

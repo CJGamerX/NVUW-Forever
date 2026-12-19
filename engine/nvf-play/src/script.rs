@@ -1128,7 +1128,9 @@ impl Runtime {
         // make their session edits anew; kept for a restore within a run.
         world.put_session(sim.world.take_session());
         sim.world = world;
-        self.game.repin_loaded_actors_in(&sim.world);
+        // The leveled pins are in place: the save's (`Game::restore`), and the loaded
+        // actors' it had none for, pinned by `put_session` above on this same world with
+        // the session's list edits back (#8384).
         sim.world.set_inventory_sources(inventory_sources(data, sim, &self.game));
         self.opening_pending = false;
         self.new_game_files = false;

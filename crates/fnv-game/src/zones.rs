@@ -228,7 +228,8 @@ impl<'a> Game<'a> {
         out
     }
 
-    /// Pin leveled picks for every actor currently loaded in `self.world`.
+    /// Pin leveled picks for every actor currently loaded in `self.world` that has none
+    /// yet; lists an actor already has a pin for keep it (a saved pin among them).
     pub fn pin_loaded_actors(&mut self) {
         let targets = self.collect_loaded_actor_pins(&self.world);
         for (base, seed, at) in targets {
@@ -236,17 +237,40 @@ impl<'a> Game<'a> {
         }
     }
 
-    /// Clear existing pinned picks and pin every actor currently loaded in `world`
-    /// (for callers like `Runtime::restore_save` whose played world is distinct from
-    /// `self.world` between turns).
-    pub fn repin_loaded_actors_in(&mut self, world: &fnv_sim::World) {
-        if !self.pinned_actor_picks.is_empty() {
-            self.pinned_actor_picks.clear();
-            self.actor_picks_gen += 1;
+    /// The pins of [`Game::pinned_actor_picks`] by reference, for a save
+    /// (`GameSnapshot::actor_picks`): each pick seed goes back to the reference whose seed
+    /// it is now ([`Game::pick_seed`], from its `extra` rolls, which the save keeps too), so
+    /// the saved key is a FormID a load order remap can move. A seed no reference has now
+    /// (a roll ResurrectActor 0 replaced) is left out, and so is a reference `kept` refuses
+    /// (one the save does not hold) [design].
+    pub(crate) fn saved_actor_picks(&self, kept: impl Fn(FormId) -> bool) -> std::collections::BTreeMap<FormId, crate::templates::ActorPicks> {
+        if self.pinned_actor_picks.is_empty() {
+            return Default::default();
         }
-        let targets = self.collect_loaded_actor_pins(world);
-        for (base, seed, at) in targets {
-            self.pin_actor_picks_at(base, seed, at);
+        let rolled: std::collections::HashMap<FormId, FormId> =
+            self.extra.iter().filter(|(_, e)| e.rolls > 0).map(|(&r, e)| (fnv_sim::leveled::roll_seed(r, e.rolls), r)).collect();
+        self.pinned_actor_picks
+            .iter()
+            .filter(|(_, picks)| !picks.is_empty())
+            .filter_map(|(&seed, picks)| {
+                let r = rolled.get(&seed).copied().or_else(|| (self.pick_seed(seed) == seed).then_some(seed))?;
+                kept(r).then(|| (r, picks.clone()))
+            })
+            .collect()
+    }
+
+    /// Put a save's pins back (`GameSnapshot::actor_picks`), each under its reference's
+    /// pick seed: `Game::restore` calls this once the saved `extra` (the rolls) is in
+    /// place and before anything reads a template chain or pins again, so an actor whose
+    /// carried items were rolled from its pick before a list edit keeps that pick for its
+    /// body, name and stats too (#8384) [design].
+    pub(crate) fn restore_actor_picks(&mut self, saved: &std::collections::BTreeMap<FormId, crate::templates::ActorPicks>) {
+        for (&r, picks) in saved.iter().filter(|(_, picks)| !picks.is_empty()) {
+            let seed = self.pick_seed(r);
+            self.pinned_actor_picks.insert(seed, picks.clone());
+        }
+        if !saved.is_empty() {
+            self.actor_picks_gen += 1;
         }
     }
 
@@ -256,7 +280,9 @@ impl<'a> Game<'a> {
         self.merge_pinned_picks(seed, picks);
     }
 
-    /// Forget the pinned picks of `r`'s current pick seed (cell reset / respawn).
+    /// Forget the pinned picks of `r`'s current pick seed (cell reset / respawn). Nothing
+    /// else forgets a pin: an actor whose cell unloads keeps its pins, and they are saved,
+    /// until its cell resets, it respawns or ResurrectActor 0 rolls it again [design].
     pub fn unpin_actor_picks(&mut self, r: FormId) {
         self.unpin_seed(self.pick_seed(r));
     }
