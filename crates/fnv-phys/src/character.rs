@@ -2005,7 +2005,13 @@ impl PhysWorld {
             swimming: c.swimming,
             touched,
         };
-        let stuck_npc = c.hold_when_stuck && sweeps >= CONTROLLER_SWEEPS && c.feet == start_feet && c.grounded && !c.swimming && !jumping;
+        let stuck_npc = c.hold_when_stuck
+            && input.override_velocity == [None, None]
+            && sweeps >= CONTROLLER_SWEEPS
+            && c.feet == start_feet
+            && c.grounded
+            && !c.swimming
+            && !jumping;
         // `settle` computes `moved.translation.z -= d * k` in Rapier units and converts back via
         // `/ k`, which can jitter `c.feet[2]` by ~1e-6 on a stationary flat floor; allow a tiny
         // sub-millimetre tolerance when checking whether the step stood still [design].
@@ -2014,6 +2020,7 @@ impl PhysWorld {
             && (c.feet[2] - start_feet[2]).abs() <= 1e-3;
         let stuck_same_input = !stuck_npc
             && c.hold_when_stuck_same_input
+            && input.override_velocity == [None, None]
             && (sweeps >= CONTROLLER_SWEEPS || wedged_from.is_some())
             && stood_still
             && c.grounded

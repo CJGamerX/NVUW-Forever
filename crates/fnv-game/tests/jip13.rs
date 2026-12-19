@@ -382,25 +382,40 @@ fn airborne_velocity_echo_callback_emits_actor_velocity_requests_only_in_air() {
     let mut g = game(&f);
     q(
         &mut g,
-        r#"SetGameMainLoopCallback ({} => (player.IsInAir) && ((player.SetActorVelocity X (player.GetActorVelocity X)) == 0) && ((player.SetActorVelocity Y (player.GetActorVelocity Y)) == 0) && ((player.AuxVarSetFlt "*_nvf_mom_air" ((player.AuxVarGetFlt "*_nvf_mom_air") + 1)) >= 0)) 1 1 1"#,
+        r#"SetGameMainLoopCallback ({} => (player.IsInAir) && ((player.SetActorVelocity X (player.GetActorVelocity X)) == 0) && ((player.SetActorVelocity Y (player.GetActorVelocity Y)) == 0) && ((player.AuxVarSetFlt "*_nvf_mom_air" ((player.AuxVarGetFlt "*_nvf_mom_air") + 1)) >= 0) && ((((Sqrt ((player.GetActorVelocity X) * (player.GetActorVelocity X) + (player.GetActorVelocity Y) * (player.GetActorVelocity Y))) > (player.AuxVarGetFlt "*_nvf_mom_peak")) && ((player.AuxVarSetFlt "*_nvf_mom_peak" (Sqrt ((player.GetActorVelocity X) * (player.GetActorVelocity X) + (player.GetActorVelocity Y) * (player.GetActorVelocity Y)))) >= 0)) || 1)) 1 1 1"#,
     );
     let _ = g.take_phys_requests();
-    g.jip2.phys_velocity.insert(FormId::PLAYER_REF, [145.0, -85.0, 120.0]);
+    g.jip2.phys_velocity.insert(FormId::PLAYER_REF, [150.0, 200.0, 120.0]);
 
     // Grounded tick: callback short-circuits on IsInAir == 0 and emits no requests.
     g.tick();
     assert!(g.take_phys_requests().is_empty());
     assert_eq!(n(&mut g, r#"player.AuxVarGetFlt "*_nvf_mom_air""#), 0.0);
+    assert_eq!(n(&mut g, r#"player.AuxVarGetFlt "*_nvf_mom_peak""#), 0.0);
 
-    // Airborne tick: callback echoes X and Y from phys_velocity into ActorVelocity requests.
+    // Airborne tick 1: echoes X and Y and records horizontal speed hypot(150, 200) == 250.
     g.set_motion(FormId::PLAYER_REF, fnv_game::functions::senses::Motion { in_air: true, ..Default::default() });
     g.tick();
     assert_eq!(
         g.take_phys_requests(),
         vec![
-            PhysRequest::ActorVelocity { r: FormId::PLAYER_REF, velocity: [Some(145.0), None, None] },
-            PhysRequest::ActorVelocity { r: FormId::PLAYER_REF, velocity: [None, Some(-85.0), None] },
+            PhysRequest::ActorVelocity { r: FormId::PLAYER_REF, velocity: [Some(150.0), None, None] },
+            PhysRequest::ActorVelocity { r: FormId::PLAYER_REF, velocity: [None, Some(200.0), None] },
         ]
     );
     assert_eq!(n(&mut g, r#"player.AuxVarGetFlt "*_nvf_mom_air""#), 1.0);
+    assert!((n(&mut g, r#"player.AuxVarGetFlt "*_nvf_mom_peak""#) - 250.0).abs() < 1e-3);
+
+    // Airborne tick 2 with slower horizontal speed: peak stays at 250.
+    g.jip2.phys_velocity.insert(FormId::PLAYER_REF, [60.0, 80.0, -90.0]);
+    g.tick();
+    assert_eq!(
+        g.take_phys_requests(),
+        vec![
+            PhysRequest::ActorVelocity { r: FormId::PLAYER_REF, velocity: [Some(60.0), None, None] },
+            PhysRequest::ActorVelocity { r: FormId::PLAYER_REF, velocity: [None, Some(80.0), None] },
+        ]
+    );
+    assert_eq!(n(&mut g, r#"player.AuxVarGetFlt "*_nvf_mom_air""#), 2.0);
+    assert!((n(&mut g, r#"player.AuxVarGetFlt "*_nvf_mom_peak""#) - 250.0).abs() < 1e-3);
 }
