@@ -29,7 +29,10 @@
 //! water mirror's and the scene cube's cameras are left out: they draw the main view's world
 //! for it (as world.rs `note_other_cameras`). A perspective view's size is [`projected_px`],
 //! an orthographic one's [`ortho_px`]; a view whose eye is inside the sphere makes it the
-//! floor. Each texture of the shape's material then wants the level
+//! floor. Without a primary view (no active play camera, a viewport of no height such as a
+//! minimised window's, or not a perspective view) no shape is looked at and the sweep
+//! stands still, as before; the other views alone never size a shape. Each texture of the
+//! shape's material then wants the level
 //! whose largest side is about [`TEXELS_PER_PIXEL`] texels per pixel of that size
 //! ([`wanted_level`]), clamped to the texture's own range. [design: a deliberately crude first
 //! rule: a texture usually wraps its object about once, so the object's size on screen stands
@@ -315,8 +318,8 @@ impl View {
 pub struct ShapeSize {
     /// The largest size in pixels; `None`: some view's eye is inside its sphere (the floor).
     pub px: Option<f32>,
-    /// The primary view's size alone; `None` when there is no primary view.
-    pub primary: Option<Option<f32>>,
+    /// The primary view's size alone (`None`: its eye is inside the sphere).
+    pub primary: Option<f32>,
 }
 
 /// One frame's views: the primary (the play camera) and the others that draw shapes.
@@ -327,27 +330,32 @@ pub struct Views {
 }
 
 impl Views {
-    /// No view to measure in.
-    pub fn is_empty(&self) -> bool {
-        self.primary.is_none() && self.others.is_empty()
-    }
-
     /// The size of a shape on `layers` whose bounding sphere is at `centre` of `radius`: the
     /// largest over the primary view (always counted) and the other views that draw it, an
-    /// eye inside the sphere in any of them winning. `None` when no view counts it.
+    /// eye inside the sphere in any of them winning. `None` without a primary view, whatever
+    /// the others: then nothing is sized and the sweep stands still, as before #9019 [design:
+    /// with the window minimised, a camera drawing into an image (a game table's, the scope
+    /// lens's, a mod's) would otherwise leave the main view's shapes unsized, their targets
+    /// at the blurriest level and, memory being tight, demoted].
     pub fn size(&self, centre: Vec3, radius: f32, layers: &RenderLayers) -> Option<ShapeSize> {
-        let primary = self.primary.as_ref().map(|v| v.px(centre, radius));
+        let primary = self.primary.as_ref()?.px(centre, radius);
         let mut px = primary;
         for view in self.others.iter().filter(|v| v.draws(layers, centre, radius)) {
-            let p = view.px(centre, radius);
-            px = Some(match px {
-                None => p,
-                Some(None) => None,
-                Some(Some(a)) => p.map(|b| a.max(b)),
-            });
+            px = match (px, view.px(centre, radius)) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
         }
-        px.map(|px| ShapeSize { px, primary })
+        Some(ShapeSize { px, primary })
     }
+}
+
+/// The height in world units of an orthographic view whose clip-from-view matrix is
+/// `clip_from_view` (its `y_axis.y` is `2 / height`); `None` when that is not a finite height
+/// above zero.
+pub fn ortho_view_height(clip_from_view: Mat4) -> Option<f32> {
+    let h = 2.0 / clip_from_view.y_axis.y;
+    (h.is_finite() && h > 0.0).then_some(h)
 }
 
 /// The blurriest level a texture of `file_levels` levels with floor `floor` may be at.
@@ -407,7 +415,7 @@ struct Tracked {
     /// The last whole sweep's largest size on screen (orders promotions).
     px: f32,
     /// The last whole sweep's target came from a view other than the primary: sharper than
-    /// the primary alone wanted, or the primary did not count the texture's shapes.
+    /// the primary alone wanted.
     by_other: bool,
     /// Since when the target has been sharper, or blurrier, than the level loaded.
     sharper_since: Option<f64>,
@@ -546,7 +554,7 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
     /// followed are ignored. (The tests' shorthand for [`Self::see_sized`].)
     #[cfg(test)]
     pub fn see(&mut self, key: K, px: Option<f32>) {
-        self.see_sized(key, ShapeSize { px, primary: Some(px) });
+        self.see_sized(key, ShapeSize { px, primary: px });
     }
 
     /// A shape seen in the sweep under way uses texture `key` at `size` over the views that
@@ -556,11 +564,9 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
         let (side, floor, levels) = (t.info.file_side, t.info.floor, t.info.file_levels);
         let want = |px: Option<f32>| wanted_level(px, side, floor, levels);
         let level = want(size.px);
-        let primary = size.primary.map(want);
+        let primary = want(size.primary);
         t.sweep = Some(t.sweep.map_or(level, |l| l.min(level)));
-        if let Some(p) = primary {
-            t.sweep_primary = Some(t.sweep_primary.map_or(p, |l| l.min(p)));
-        }
+        t.sweep_primary = Some(t.sweep_primary.map_or(primary, |l| l.min(primary)));
         t.sweep_px = t.sweep_px.max(size.px.unwrap_or(f32::INFINITY));
     }
 
@@ -843,11 +849,16 @@ fn primary_camera(cameras: &PlayCameras) -> Option<Entity> {
     Some(e)
 }
 
-/// A camera's view: perspective or orthographic, drawing into a target of some height.
+/// A camera's view: perspective or orthographic, drawing into a target of some height. An
+/// orthographic view's height is read from the projection the camera computed and draws with
+/// ([`ortho_view_height`]), not from `OrthographicProjection::area`, which only Bevy's camera
+/// system refreshes: a projection written each frame after it (minimap_render.rs) would leave
+/// the default area there. [design] Before the camera system's first run the camera has no
+/// target size, so it gives no view.
 fn view_of(camera: &Camera, at: &GlobalTransform, projection: &Projection, layers: Option<&RenderLayers>, frustum: Option<&Frustum>) -> Option<View> {
     let lens = match projection {
         Projection::Perspective(p) => Lens::Perspective(p.fov),
-        Projection::Orthographic(o) => Lens::Orthographic(o.area.height()),
+        Projection::Orthographic(_) => Lens::Orthographic(ortho_view_height(camera.clip_from_view())?),
         _ => return None,
     };
     let viewport_h = camera.physical_viewport_size()?.y as f32;
@@ -855,8 +866,9 @@ fn view_of(camera: &Camera, at: &GlobalTransform, projection: &Projection, layer
 }
 
 /// This frame's views into `views` (module notes, **Targets**): the primary, the play camera
-/// ([`primary_camera`]) when it is a perspective view, as before #9019; and every other
-/// active 3D camera but the water mirror's and the scene cube's.
+/// ([`primary_camera`]) when it is a perspective view with a viewport, as before #9019 (else
+/// none, and nothing is sized: [`Views::size`]); and every other active 3D camera but the
+/// water mirror's and the scene cube's.
 fn collect_views(cameras: &PlayCameras, views: &mut Views) {
     let primary = primary_camera(cameras);
     views.primary = None;
@@ -928,8 +940,9 @@ fn stream(
         state.cursor = 0;
         state.ends.add(started.elapsed().as_secs_f64());
     }
+    // Without a primary view nothing is looked at and the sweep stands still ([`Views::size`]).
     collect_views(&cameras, &mut state.views);
-    if !state.views.is_empty() {
+    if state.views.primary.is_some() {
         let end = (state.cursor + ENTITIES_PER_FRAME).min(state.list.len());
         for &e in &state.list[state.cursor..end] {
             let Ok((seen, at, aabb, ordinary, blend, layers)) = shapes.get(e) else { continue };
@@ -1112,11 +1125,21 @@ mod tests {
         let views = Views { primary: Some(primary), others: Vec::new() };
         for (centre, layers) in [(Vec3::new(0.0, 0.0, -2000.0), RenderLayers::default()), (Vec3::new(0.0, 0.0, 2000.0), RenderLayers::layer(9))] {
             let today = projected_px(50.0, centre.length(), fov, 1000.0);
-            assert_eq!(views.size(centre, 50.0, &layers), Some(ShapeSize { px: today, primary: Some(today) }), "{centre}");
+            assert_eq!(views.size(centre, 50.0, &layers), Some(ShapeSize { px: today, primary: today }), "{centre}");
         }
         let inside = views.size(Vec3::new(0.0, 0.0, -10.0), 50.0, &RenderLayers::default());
-        assert_eq!(inside, Some(ShapeSize { px: None, primary: Some(None) }), "the eye inside: the floor");
+        assert_eq!(inside, Some(ShapeSize { px: None, primary: None }), "the eye inside: the floor");
         assert_eq!(Views::default().size(Vec3::ZERO, 50.0, &RenderLayers::default()), None, "no view");
+    }
+
+    /// Without a primary view nothing is sized, whatever the other views draw: the sweep
+    /// stands still, as before #9019.
+    #[test]
+    fn without_a_primary_view_the_others_size_nothing() {
+        let stage = RenderLayers::layer(7);
+        let views = Views { primary: None, others: vec![perspective_view(Vec3::new(0.0, 0.0, -5000.0), stage.clone())] };
+        assert_eq!(views.size(Vec3::new(0.0, 0.0, -6000.0), 50.0, &stage), None);
+        assert_eq!(views.size(Vec3::new(0.0, 0.0, -5000.0), 50.0, &stage), None, "not even the floor of an eye inside");
     }
 
     /// A shape far from the primary view but near another view that draws it takes that
@@ -1126,22 +1149,23 @@ mod tests {
         let stage = RenderLayers::layer(7);
         let primary = perspective_view(Vec3::ZERO, RenderLayers::default());
         let other = perspective_view(Vec3::new(0.0, 0.0, -5000.0), RenderLayers::from_layers(&[0, 7]));
-        let views = Views { primary: Some(primary), others: vec![other] };
+        let views = Views { primary: Some(primary.clone()), others: vec![other] };
         let fov = 60f32.to_radians();
         // 6,000 units from the primary's eye, 1,000 ahead of the other's.
         let centre = Vec3::new(0.0, 0.0, -6000.0);
         let size = views.size(centre, 50.0, &stage).expect("counted");
         assert!(near(size.px, projected_px(50.0, 1000.0, fov, 1000.0).unwrap()), "the other view's size, {size:?}");
-        assert!(near(size.primary.flatten(), projected_px(50.0, 6000.0, fov, 1000.0).unwrap()), "the primary's kept apart");
+        assert!(near(size.primary, projected_px(50.0, 6000.0, fov, 1000.0).unwrap()), "the primary's kept apart");
         // On a layer the other view does not draw: the primary's size alone.
         let apart = views.size(centre, 50.0, &RenderLayers::layer(3)).unwrap();
-        assert_eq!(apart.px, apart.primary.flatten());
+        assert_eq!(apart.px, apart.primary);
         // Behind the other view's eye (outside its frustum): the primary's alone.
         let behind = views.size(Vec3::new(0.0, 0.0, -4000.0), 50.0, &stage).unwrap();
-        assert_eq!(behind.px, behind.primary.flatten());
+        assert_eq!(behind.px, behind.primary);
         // A view with no frustum does not count.
-        let blind = Views { primary: None, others: vec![View { frustum: None, ..perspective_view(Vec3::new(0.0, 0.0, -5000.0), stage.clone()) }] };
-        assert_eq!(blind.size(centre, 50.0, &stage), None);
+        let blind = Views { primary: Some(primary), others: vec![View { frustum: None, ..perspective_view(Vec3::new(0.0, 0.0, -5000.0), stage.clone()) }] };
+        let unseen = blind.size(centre, 50.0, &stage).unwrap();
+        assert_eq!(unseen.px, unseen.primary);
     }
 
     /// An orthographic view's size depends on its view area, not on distance.
@@ -1153,11 +1177,25 @@ mod tests {
         let eye = Vec3::new(0.0, 0.0, 3000.0);
         let frustum = Projection::Orthographic(projection).compute_frustum(&GlobalTransform::from(Transform::from_translation(eye)));
         let table = View { eye, lens: Lens::Orthographic(960.0), viewport_h: 720.0, layers: RenderLayers::layer(7), frustum: Some(frustum) };
-        let views = Views { primary: None, others: vec![table] };
+        // The primary far off: 100,000 units from the table.
+        let views = Views { primary: Some(perspective_view(Vec3::new(0.0, 100_000.0, 0.0), RenderLayers::default())), others: vec![table] };
         let size = views.size(Vec3::new(100.0, 0.0, 0.0), 50.0, &RenderLayers::layer(7)).expect("on the table");
         assert!(near(size.px, 75.0));
-        assert_eq!(size.primary, None, "no primary view");
-        assert_eq!(views.size(Vec3::new(2000.0, 0.0, 0.0), 50.0, &RenderLayers::layer(7)), None, "off the table's view");
+        let off = views.size(Vec3::new(2000.0, 0.0, 0.0), 50.0, &RenderLayers::layer(7)).unwrap();
+        assert_eq!(off.px, off.primary, "off the table's view: the primary's alone");
+    }
+
+    /// An orthographic view's height comes from the projection matrix it draws with; a matrix
+    /// that gives no finite height above zero gives none.
+    #[test]
+    fn an_orthographic_views_height_is_read_from_its_matrix() {
+        let m = Mat4::orthographic_rh(-640.0, 640.0, -360.0, 600.0, 3000.0, 1.0);
+        assert!(ortho_view_height(m).is_some_and(|h| (h - 960.0).abs() < 1e-2), "{:?}", ortho_view_height(m));
+        let m = Mat4::orthographic_rh(-10.0, 10.0, -2.5, 2.5, 100.0, 0.0);
+        assert!(ortho_view_height(m).is_some_and(|h| (h - 5.0).abs() < 1e-4));
+        assert_eq!(ortho_view_height(Mat4::ZERO), None, "no height");
+        assert_eq!(ortho_view_height(Mat4::from_scale(Vec3::new(1.0, -0.5, 1.0))), None, "below zero");
+        assert_eq!(ortho_view_height(Mat4::from_scale(Vec3::splat(f32::NAN))), None);
     }
 
     /// An eye inside the shape's sphere in any view that draws it gives the floor.
@@ -1168,7 +1206,72 @@ mod tests {
         let views = Views { primary: Some(primary), others: vec![perspective_view(at, RenderLayers::default())] };
         let size = views.size(at, 50.0, &RenderLayers::default()).unwrap();
         assert_eq!(size.px, None);
-        assert!(size.primary.flatten().is_some(), "the primary sees it small");
+        assert!(size.primary.is_some(), "the primary sees it small");
+    }
+
+    /// The views a frame collects: inactive cameras and those with no viewport height are
+    /// skipped; the player's camera is the primary, else the active camera of the highest
+    /// order; the water mirror's and the scene cube's are left out of the others; a camera on
+    /// another layer is among the others with its layers and frustum; an orthographic one
+    /// takes its height from its matrix.
+    #[test]
+    fn the_views_are_the_active_cameras_the_primary_by_the_old_rule() {
+        use bevy::camera::Viewport;
+        use bevy::ecs::system::SystemState;
+        let mut world = World::new();
+        let camera = |order: isize, is_active: bool, h: u32| Camera { order, is_active, viewport: Some(Viewport { physical_size: UVec2::new(h * 2, h), ..default() }), ..default() };
+        let at = |x: f32| GlobalTransform::from(Transform::from_xyz(x, 0.0, 0.0));
+        let perspective = || Projection::Perspective(PerspectiveProjection::default());
+        let mut spawn = |c: Camera, x: f32, p: Projection| world.spawn((Camera3d::default(), c, p, at(x))).id();
+        spawn(camera(10, false, 720), 1.0, perspective());
+        let player = spawn(camera(0, true, 720), 2.0, perspective());
+        let other = spawn(camera(5, true, 512), 3.0, perspective());
+        let mirror = spawn(camera(-1, true, 720), 4.0, perspective());
+        let cube = spawn(camera(-2, true, 128), 5.0, perspective());
+        let mut table = camera(1, true, 720);
+        table.computed.clip_from_view = Mat4::orthographic_rh(-640.0, 640.0, -480.0, 480.0, 6000.0, 1.0);
+        spawn(table, 6.0, Projection::Orthographic(OrthographicProjection::default_3d()));
+        spawn(camera(2, true, 0), 7.0, perspective());
+        world.entity_mut(player).insert(nvf_play::PlayerCamera);
+        world.entity_mut(other).insert(RenderLayers::layer(7));
+        world.entity_mut(mirror).insert(crate::reflection::ReflectionCamera);
+        world.entity_mut(cube).insert(crate::scene_cube::SceneCubeCamera);
+
+        let mut state: SystemState<Query<CameraItem, With<Camera3d>>> = SystemState::new(&mut world);
+        let collect = |state: &mut SystemState<Query<CameraItem, With<Camera3d>>>, world: &World| {
+            let mut views = Views::default();
+            collect_views(&state.get(world).expect("cameras"), &mut views);
+            views
+        };
+        let eyes = |views: &Views| {
+            let mut x: Vec<f32> = views.others.iter().map(|v| v.eye.x).collect();
+            x.sort_by(f32::total_cmp);
+            x
+        };
+
+        let views = collect(&mut state, &world);
+        assert_eq!(views.primary.as_ref().map(|v| v.eye.x), Some(2.0), "the player's camera");
+        assert_eq!(eyes(&views), vec![3.0, 6.0], "the inactive, mirror, cube and zero-height cameras left out");
+        let staged = views.others.iter().find(|v| v.eye.x == 3.0).unwrap();
+        assert_eq!((&staged.layers, staged.frustum.is_some(), staged.viewport_h), (&RenderLayers::layer(7), true, 512.0));
+        let table = views.others.iter().find(|v| v.eye.x == 6.0).unwrap();
+        assert!(matches!(table.lens, Lens::Orthographic(h) if (h - 960.0).abs() < 1e-2), "{:?}", table.lens);
+        assert_eq!(table.layers, RenderLayers::default(), "no layers: the default one");
+
+        // No player's camera: the active camera of the highest order with a view (the
+        // zero-height one, order 2, is below the other's 5).
+        world.despawn(player);
+        let views = collect(&mut state, &world);
+        assert_eq!(views.primary.as_ref().map(|v| v.eye.x), Some(3.0));
+        assert_eq!(eyes(&views), vec![6.0]);
+
+        // The primary's viewport has no height (a minimised window): no primary view, and the
+        // camera is not among the others either.
+        world.get_mut::<Camera>(other).unwrap().viewport = Some(Viewport { physical_size: UVec2::new(16, 0), ..default() });
+        let views = collect(&mut state, &world);
+        assert!(views.primary.is_none());
+        assert_eq!(eyes(&views), vec![6.0]);
+        assert_eq!(views.size(Vec3::new(6.0, 0.0, -100.0), 50.0, &RenderLayers::default()), None, "nothing sized");
     }
 
     /// A promotion whose target only another view asked for is counted apart; one the
@@ -1178,11 +1281,11 @@ mod tests {
         let mut t = Tracker::default();
         t.refresh([(1, info(2)), (2, info(2)), (3, info(2)), (4, info(2))], none(), 0.0);
         // 1: small in the primary, big in another view. 2: the primary alone, big. 3: as
-        // sharp in both. 4: drawn by another view only (no primary view).
-        t.see_sized(1, ShapeSize { px: Some(1024.0), primary: Some(Some(1.0)) });
+        // sharp in both. 4: tiny in the primary, the floor in another view (its eye inside).
+        t.see_sized(1, ShapeSize { px: Some(1024.0), primary: Some(1.0) });
         t.see(2, Some(1024.0));
-        t.see_sized(3, ShapeSize { px: Some(1024.0), primary: Some(Some(1024.0)) });
-        t.see_sized(4, ShapeSize { px: Some(1024.0), primary: None });
+        t.see_sized(3, ShapeSize { px: Some(1024.0), primary: Some(1024.0) });
+        t.see_sized(4, ShapeSize { px: None, primary: Some(0.5) });
         t.end_sweep(0.0);
         for now in [1.0, 1.1] {
             for pick in t.choose(now, OPEN) {

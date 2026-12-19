@@ -2,7 +2,7 @@
 name = "texture-streaming-other-views"
 source = "[design] #9019 (engine/nvforever/src/texture_streaming.rs): a shape's size on screen is the largest over the 3D views that draw it, not the player's camera alone, so textures only another camera draws reload sharper too. As caravan-pot-drop (pot 108 against Ringo) with texture streaming on: the pot's caps and coins (world models, caravan_view.rs spawn_piece) are drawn only by the Caravan camera, on a stage far from the player, from about 23 s; some of their textures are promoted at that camera's size, and none fails"
 areas = ["graphics", "streaming", "caravan"]
-paths = ["engine/nvforever/src/texture_streaming.rs"]
+paths = ["engine/nvforever/src/texture_streaming.rs", "engine/nvforever/src/caravan_view.rs"]
 env = { NVF_TEXTURE_STREAMING = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CARAVAN = "1:seed:7,14:caps:200,14.5:open:104C7D:15D7A2:0.25,15:cards:15D7A2,16:open:104C7D:15D7A2:0.25,18:help,19:match,20:accept,21:help,22:randomize,23:play,24:auto" }
 args = ["--cell", "GSHouseInterior02", "--play", "--no-voice", "--no-messages"]
 run_seconds = 40
