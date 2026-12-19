@@ -1183,11 +1183,20 @@ mod tests {
         app.update();
 
         // 2. Close + fade updates preserve 2.375x, the exact AssetId<Image>, and cached ProjectedGlassScale.
+        let open_glass_mat_id = terminal_glass_material_id(&mut app);
         app.world_mut().resource_mut::<TerminalScreen>().0 = None;
-        for _ in 0..2 {
+        for frame in 0..2 {
             app.update();
             assert!(app.world().get_resource::<MonitorView>().is_none(), "MonitorView removed while closed");
             assert!(app.world().get_resource::<Monitor>().is_none(), "Monitor despawned while closed");
+            // `Assets::track_assets` runs in `PreUpdate`, so the handles dropped in `Update`
+            // during frame 0 are collected on frame 1.
+            if frame == 1 {
+                assert!(
+                    app.world().resource::<Assets<NifMaterial>>().get(open_glass_mat_id).is_none(),
+                    "glass NifMaterial handle must be released while closed",
+                );
+            }
             assert_eq!(app.world().resource::<TerminalImage>().scale, 2.375);
             assert_eq!(app.world().resource::<TerminalImage>().image.id(), id_2375);
             assert_eq!(
