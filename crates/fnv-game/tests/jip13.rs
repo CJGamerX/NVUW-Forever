@@ -330,3 +330,77 @@ fn moves_and_rotations() {
 fn s_of(g: &mut Game, body: &str) -> String {
     s(g, body)
 }
+
+#[test]
+fn set_actor_velocity_emits_phys_request_and_rejects_non_finite() {
+    let f = fixture();
+    let mut g = game(&f);
+    let _ = g.take_phys_requests();
+    g.console_requests.clear();
+
+    q(&mut g, "NpcRef.SetActorVelocity X 250\nNpcRef.SetActorVelocity Y -125\nplayer.SetActorVelocity Z 320");
+    assert!(g.console_requests.is_empty(), "SetActorVelocity must not go through ConsoleRequest::SetVel");
+    assert_eq!(
+        g.take_phys_requests(),
+        vec![
+            PhysRequest::ActorVelocity { r: FormId(NPC_REF), velocity: [Some(250.0), None, None] },
+            PhysRequest::ActorVelocity { r: FormId(NPC_REF), velocity: [None, Some(-125.0), None] },
+            PhysRequest::ActorVelocity { r: FormId::PLAYER_REF, velocity: [None, None, Some(320.0)] },
+        ]
+    );
+
+    // NaN, +Inf, and finite f64 overflowing f32 are all rejected.
+    q(
+        &mut g,
+        "NpcRef.SetActorVelocity X ((Pow 10 400) - (Pow 10 400))\n\
+         NpcRef.SetActorVelocity Y (Pow 10 400)\n\
+         NpcRef.SetActorVelocity Z (Pow 10 40)",
+    );
+    assert!(g.take_phys_requests().is_empty(), "non-finite or f32-overflowing speeds must be ignored");
+}
+
+#[test]
+fn get_object_velocity_prefers_phys_velocity_when_not_dynamic() {
+    let f = fixture();
+    let mut g = game(&f);
+    // Stale position-diff entry vs synced physics velocity on an actor without a dynamic body.
+    g.jip2.velocity.insert(FormId(NPC_REF), ([0.0; 3], [999.0, 0.0, 0.0]));
+    g.jip2.phys_velocity.insert(FormId(NPC_REF), [30.0, 40.0, 0.0]);
+    assert!(close(n(&mut g, "NpcRef.GetObjectVelocity X"), 30.0));
+    assert!(close(n(&mut g, "NpcRef.GetObjectVelocity Y"), 40.0));
+    assert!(close(n(&mut g, "NpcRef.GetObjectVelocity"), 50.0));
+
+    // Dynamic rigid body still takes priority over phys_velocity.
+    g.set_phys_view(FormId(BOX_REF), Some(box_view()));
+    g.jip2.phys_velocity.insert(FormId(BOX_REF), [12.0, 34.0, 56.0]);
+    assert!(close(n(&mut g, "BoxRef.GetObjectVelocity X"), 70.0));
+}
+
+#[test]
+fn airborne_velocity_echo_callback_emits_actor_velocity_requests_only_in_air() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(
+        &mut g,
+        r#"SetGameMainLoopCallback ({} => (player.IsInAir) && ((player.SetActorVelocity X (player.GetActorVelocity X)) == 0) && ((player.SetActorVelocity Y (player.GetActorVelocity Y)) == 0) && ((player.AuxVarSetFlt "*_nvf_mom_air" ((player.AuxVarGetFlt "*_nvf_mom_air") + 1)) >= 0)) 1 1 1"#,
+    );
+    let _ = g.take_phys_requests();
+    g.jip2.phys_velocity.insert(FormId::PLAYER_REF, [145.0, -85.0, 120.0]);
+
+    // Grounded tick: callback short-circuits on IsInAir == 0 and emits no requests.
+    g.tick();
+    assert!(g.take_phys_requests().is_empty());
+    assert_eq!(n(&mut g, r#"player.AuxVarGetFlt "*_nvf_mom_air""#), 0.0);
+
+    // Airborne tick: callback echoes X and Y from phys_velocity into ActorVelocity requests.
+    g.set_motion(FormId::PLAYER_REF, fnv_game::functions::senses::Motion { in_air: true, ..Default::default() });
+    g.tick();
+    assert_eq!(
+        g.take_phys_requests(),
+        vec![
+            PhysRequest::ActorVelocity { r: FormId::PLAYER_REF, velocity: [Some(145.0), None, None] },
+            PhysRequest::ActorVelocity { r: FormId::PLAYER_REF, velocity: [None, Some(-85.0), None] },
+        ]
+    );
+    assert_eq!(n(&mut g, r#"player.AuxVarGetFlt "*_nvf_mom_air""#), 1.0);
+}

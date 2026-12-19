@@ -195,6 +195,10 @@ impl CharacterParams {
 pub struct CharacterInput {
     /// Desired horizontal velocity (x, y), units/s.
     pub velocity: [f32; 2],
+    /// Per-axis horizontal velocity override (x, y), units/s (`None` uses normal movement
+    /// rules). Replaces the computed horizontal velocity on that axis for this step rather
+    /// than adding to movement keys (e.g. script `SetActorVelocity` / `SetVelEx`) [design].
+    pub override_velocity: [Option<f32>; 2],
     pub jump: bool,
     /// Desired vertical velocity while swimming, units/s (positive up), e.g. the forward
     /// speed times the sine of the view pitch: the game swims along the view [observed,
@@ -1400,6 +1404,16 @@ impl PhysWorld {
                 air::air_step(c.velocity, key, c.air_full, dt)
             }
         };
+        let mut overridden = false;
+        for (dst, src) in horizontal.iter_mut().zip(input.override_velocity) {
+            if let Some(v) = src.and_then(crate::movement_mod::clamp_char_axis) {
+                *dst = v;
+                overridden = true;
+            }
+        }
+        if overridden {
+            horizontal = crate::movement_mod::clamp_char_horizontal(horizontal);
+        }
         if impulse_xy != [0.0, 0.0] {
             let summed = [
                 (f64::from(horizontal[0]) + f64::from(impulse_xy[0])) as f32,
@@ -2009,6 +2023,7 @@ impl PhysWorld {
             && !stuck_same_input
             && c.hold_when_idle_static
             && input.velocity == [0.0, 0.0]
+            && input.override_velocity == [None, None]
             && c.velocity == [0.0, 0.0]
             && !jumping
             && c.grounded
@@ -2084,6 +2099,7 @@ impl PhysWorld {
             || !same_dir
             || !support_alive
             || input.jump
+            || input.override_velocity.iter().any(Option::is_some)
             || c.swimming
             || !c.grounded
             || c.feet != held.feet
