@@ -354,3 +354,25 @@ fn a_guests_use_of_a_crafting_station_runs_here_and_opens_the_menu_on_its_own_sc
     assert_eq!(host.party_activate(1, None, &none, FormId(R_BENCH)), MenuReply::refused(Refusal::NotAvailable));
     assert!(host.recipe_requests.is_empty() && host.menu.is_none());
 }
+
+/// #8569: the guest browses a box or a menu for as long as it likes; the station is not
+/// handed back to the host while it does.
+#[test]
+fn a_guests_own_station_run_waits_for_the_box_however_long_it_stays_up() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.coop_guest = true;
+    g.party.remote = true;
+    g.cfg.frame_seconds = 30.0;
+    g.activate(FormId::PLAYER_REF, FormId(R_BENCH), ActMode::Hand).unwrap();
+    assert_eq!(g.boxes, vec![FormId(MSG)]);
+    for _ in 0..8 {
+        g.tick();
+    }
+    assert!(g.guest_own_refs.contains_key(&FormId(R_BENCH)), "four minutes at the box: still the guest's own");
+    g.press_button(2).unwrap();
+    for _ in 0..3 {
+        g.tick();
+    }
+    assert_eq!(g.recipe_requests.len(), 1, "the button was read when the guest pressed it");
+}
