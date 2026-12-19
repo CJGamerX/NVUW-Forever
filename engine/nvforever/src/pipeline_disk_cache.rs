@@ -110,7 +110,7 @@
 //! [`QUIET_SECS`], at most every [`MIN_GAP_SECS`], when more were asked for since the last
 //! save (`pipeline_gate::PipelineGate`),
 //! so a loading screen's and a new place's compiles are kept soon after they finish and a
-//! quiet game writes nothing. On AppExit we join any worker and synchronously save dirty
+//! quiet game writes nothing. On AppExit we share SAVE_LIMIT across joining any worker and flushing dirty
 //! caches without waiting for quiet or a minimum interval. A dedicated worker normally serializes and writes each cache to a
 //! temporary file of this
 //! process's own (its PID and a count in the name, so two instances on one home never write
@@ -172,7 +172,7 @@ const STAMP_FILE: &str = "build.txt";
 const WARMING_FILE: &str = "warming";
 
 /// This build, as the cache folder's stamp says it: NVForever's build (the version, a
-/// nightly's id with it: docs/design/nightly-channel.md §3), and its commit when the build
+/// nightly's id with it: docs/design/nightly-channel.md Â§3), and its commit when the build
 /// carries one. The executable also embeds the Git ref resolved by build.rs.
 fn this_build() -> String {
     build_stamp(nvf_build::commit(), crate::BUILT_FROM.get().copied().flatten())
@@ -262,7 +262,7 @@ struct DiskCache {
     last_save: Option<Instant>,
     last_composed_save: Option<Instant>,
     quiet_since: Option<Instant>,
-    writer: Option<std::thread::JoinHandle<()>>,
+    writer: Arc<SaveSlot>,
     /// The hash of the driver cache's contents last written.
     driver_saved: Arc<AtomicU64>,
     /// The warm-up's mark ([`prepare_dir`]) until [`end_warming`] removes it.
@@ -698,13 +698,12 @@ fn save_when_quiet(mut exit: MessageReader<AppExit>, gate: Option<Res<PipelineGa
         }
     }
     // Finish the older snapshot before checking dirty flags or replacing its files.
-    if let Some(writer) = &disk.writer {
-        if !exiting && !writer.is_finished() {
-            return;
-        }
-        if disk.writer.take().unwrap().join().is_err() {
-            warn!("pipeline cache: save thread panicked");
-        }
+    if !exiting && disk.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|t| !t.is_finished()) {
+        return;
+    }
+    // Never start a second write over a timed-out snapshot.
+    if !wait_for(&disk.writer, SAVE_LIMIT) {
+        return;
     }
     if exiting && disk.unattended {
         return;
@@ -757,16 +756,18 @@ fn save_when_quiet(mut exit: MessageReader<AppExit>, gate: Option<Res<PipelineGa
             save_list(&list, &file, at_screen_end);
         }
     };
-    if exiting {
-        save();
-    } else {
-        match std::thread::Builder::new().name("nvf-pipeline-cache-save".into()).spawn(save) {
-            Ok(writer) => disk.writer = Some(writer),
-            Err(e) => {
-                warn!("pipeline cache: could not start save thread: {e}");
-                return;
-            }
+    let writer = match std::thread::Builder::new().name("nvf-pipeline-cache-save".into()).spawn(save) {
+        Ok(writer) => writer,
+        Err(e) => {
+            warn!("pipeline cache: could not start save thread: {e}");
+            return;
         }
+    };
+    *disk.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(writer);
+    *SAVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(disk.writer.clone());
+    if exiting {
+        // Share the exit budget with the preceding snapshot.
+        wait_for(&disk.writer, SAVE_LIMIT.saturating_sub(now.elapsed()));
     }
     disk.saved_asked = asked;
     disk.last_save = Some(now);
@@ -774,6 +775,35 @@ fn save_when_quiet(mut exit: MessageReader<AppExit>, gate: Option<Res<PipelineGa
         disk.last_composed_save = Some(now);
     }
 }
+
+type SaveSlot = Mutex<Option<std::thread::JoinHandle<()>>>;
+
+/// Keep the active writer reachable after the app drops its resources.
+static SAVE: Mutex<Option<Arc<SaveSlot>>> = Mutex::new(None);
+
+/// The longest the exit waits for a save under way [our choice: the driver cache's contents
+/// are capped at `MAX_DRIVER_BYTES`; a save that has not ended by then is lost, which costs
+/// only the next run's compiles, as every file is written through `write_replacing`].
+pub const SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Wait, at most [`SAVE_LIMIT`], for a save thread still running at exit (#8480): it makes
+/// a driver call (`get_data`) and writes the cache files, so it is waited for before the
+/// device-polling thread and Streamline stop and the process ends (`main` after `App::run`,
+/// handoff.rs `end_now`). Nothing when no save ran. Running out is logged
+/// (exit_wait.rs); the files are then left as they were (`write_replacing` renames a
+/// finished temporary file only, so no half-written cache is kept).
+pub fn wait_for_save() {
+    let slot = SAVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(slot) = slot {
+        wait_for(&slot, SAVE_LIMIT);
+    }
+}
+
+fn wait_for(save: &SaveSlot, limit: std::time::Duration) -> bool {
+    let mut slot = save.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.take().is_none_or(|t| crate::exit_wait::join_within(t, limit, "the pipeline cache save thread"))
+}
+
 
 /// `DiskCache::driver_saved` once the driver cache passed [`MAX_DRIVER_BYTES`] this run.
 const OVER_CAP: u64 = u64::MAX;
@@ -852,6 +882,28 @@ fn write_replacing(file: &Path, data: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// #8480: the exit waits for a save still running, and no longer than its limit.
+    #[test]
+    fn the_exit_waits_for_a_running_save_within_a_limit() {
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+        let none = Mutex::new(None);
+        assert!(super::wait_for(&none, Duration::ZERO), "no save ran: nothing to wait for");
+
+        let ending = Mutex::new(Some(std::thread::spawn(|| std::thread::sleep(Duration::from_millis(5)))));
+        assert!(super::wait_for(&ending, Duration::from_secs(10)));
+        assert!(ending.lock().unwrap().is_none(), "waited for once");
+
+        let (release, held) = mpsc::channel::<()>();
+        let stuck = Mutex::new(Some(std::thread::spawn(move || {
+            let _ = held.recv();
+        })));
+        let began = Instant::now();
+        assert!(!super::wait_for(&stuck, Duration::from_millis(30)));
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        drop(release);
+    }
+
     fn wait_for_startup_reads(app: &App) {
         let give_up = Instant::now() + std::time::Duration::from_secs(5);
         while !PipelineDiskCachePlugin.ready(app) {
@@ -1121,9 +1173,9 @@ mod tests {
             list: Some((list, dir.join(LIST_FILE))),
             last_save: Some(Instant::now()),
             last_composed_save: Some(Instant::now()),
-            writer: Some(std::thread::spawn(move || {
+            writer: Arc::new(Mutex::new(Some(std::thread::spawn(move || {
                 store.put("k".into(), "fn main() {}".into(), vec![("m".into(), Some(1))]);
-            })),
+            })))),
             ..default()
         }).add_systems(Last, save_when_quiet);
         app.update();
