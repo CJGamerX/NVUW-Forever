@@ -103,6 +103,10 @@ pub(crate) struct PhysicalAir {
     pub(crate) haze_rgb: Vec3,
     /// A visual preset's sky brightness and saturation (1, 1 unchanged).
     pub(crate) preset: Vec2,
+    /// The twilight gate's lower edge for the half of the day (sky.rs
+    /// `SkyState::twilight_gate_low`, #8403): the sun height below which the table's lean
+    /// toward the horizon colour is 0. Not a preset term; the uniform carries it in `preset.z`.
+    pub(crate) twilight_gate_low: f32,
     pub(crate) clouds: CloudAir,
 }
 
@@ -193,6 +197,8 @@ impl PhysicalAir {
         let overcast = mist.x.clamp(0.0, 1.0);
         let rain = mist.y.clamp(0.0, 1.0);
         let mie_scattering_km = mie_scattering_km(clearness);
+        // The twilight gate's lower edge, which the LUT shader takes as a value (#8403).
+        let gate_low = sky.twilight_gate_low();
         Self {
             sun_dir,
             law,
@@ -206,6 +212,7 @@ impl PhysicalAir {
             mist,
             haze_rgb: Vec3::from_array(sky.physical_horizon_color()),
             preset,
+            twilight_gate_low: gate_low,
             clouds: CloudAir::today(crate::cloud_archetypes::archetype_sky_horizon(sky)),
         }
     }
@@ -262,7 +269,7 @@ impl PhysicalAir {
             weather_fog: self.haze_rgb.extend(self.law.near),
             weather_range: Vec4::new(self.law.far, self.law.power, ATMO_H0, 1.0),
             mist: self.mist,
-            preset: self.preset.extend(0.0).extend(0.0),
+            preset: Vec4::new(self.preset.x, self.preset.y, self.twilight_gate_low, 0.0),
             air_haze: self.clouds.haze_rgb.extend(self.clouds.beam_g),
             air_mie: Vec4::new(self.mie_scattering_km, self.mie_extinction_km, self.g, self.direct_sun),
             air_beam: Vec4::new(
@@ -282,9 +289,10 @@ mod tests {
     use fnv_world::sky::{Climate, Weather, COLOR_TYPES};
 
     /// update_physical_aerial's body before slice 1a (physical_aerial.rs, lines 251-299 at
-    /// the slice's base), kept to prove the description packs the same uniform. The matrices are
-    /// left out (the caller computes them as before) and the preset is given.
-    fn old_uniform(sky: &SkyState, extinction: Vec3, alpha: f32, mean_cover: f32, preset: Vec4) -> PhysicalAerialUniform {
+    /// the slice's base, with main's #8403 change: the twilight gate's lower edge in
+    /// `preset.z`), kept to prove the description packs the same uniform. The matrices are left
+    /// out (the caller computes them as before) and the preset's sky terms are given.
+    fn old_uniform(sky: &SkyState, extinction: Vec3, alpha: f32, mean_cover: f32, preset_terms: Vec2) -> PhysicalAerialUniform {
         let clearness = sky.physical_sky_clearness();
         let phys_weight = smoothstep(0.10, 0.85, clearness);
         let sun_dir = sky.sun_dir().normalize_or(Vec3::Y);
@@ -300,6 +308,9 @@ mod tests {
         } else {
             mist_cur
         };
+        // z: the twilight gate's lower edge, which the LUT shader takes as a value (#8403).
+        let gate_low = sky.twilight_gate_low();
+        let preset = Vec4::new(preset_terms.x, preset_terms.y, gate_low, 0.0);
         PhysicalAerialUniform {
             world_from_clip: Mat4::IDENTITY,
             unjittered_clip_from_world: Mat4::IDENTITY,
@@ -400,10 +411,12 @@ mod tests {
             ("graded preset", sky(17.5, clear.clone()), Vec3::new(-10.0, 200_000.0, 0.6), 1.0, 0.29, Vec2::new(1.7, 1.32)),
             ("fog strength cleared", sky(12.0, overcast), Vec3::new(1_000.0, 900.0, 0.0), 0.0, 0.88, Vec2::ONE),
         ];
+        let mut gate_edges = Vec::new();
         for (name, sky, ext, alpha, cover, preset) in cases {
             let air = PhysicalAir::from_sky(&sky, ext, alpha, cover, preset);
             let new = air.uniform(Mat4::IDENTITY, Mat4::IDENTITY);
-            let old = old_uniform(&sky, ext, alpha, cover, preset.extend(0.0).extend(0.0));
+            let old = old_uniform(&sky, ext, alpha, cover, preset);
+            gate_edges.push(new.preset.z);
             assert_eq!(old_fields(&new), old_fields(&old), "{name}: {new:?} against {old:?}");
             assert_eq!(bits(air.clouds.haze_rgb), bits(old_archetype_horizon(&sky)), "{name}: the clouds' haze");
             assert_eq!(air.clouds, CloudAir::today(air.clouds.haze_rgb), "{name}");
@@ -412,6 +425,11 @@ mod tests {
             assert_eq!(new.air_mie, Vec4::new(air.mie_scattering_km, air.mie_extinction_km, air.g, air.direct_sun), "{name}");
             assert_eq!(new.air_beam, Vec4::new(BEAM_SIGMA_PER_UNIT, BEAM_SCALE_HEIGHT, BEAM_TAU_CAP, BEAM_PHASE_CAP), "{name}");
             assert_eq!(new.air_sun, Vec4::ZERO, "{name}: the clouds' own sun colour");
+        }
+        // The twilight gate's edge (#8403) is carried, not zeroed: the cases hold both halves of
+        // the day's.
+        for edge in [crate::atmo_luts::TWILIGHT_GATE[0], crate::atmo_luts::TWILIGHT_GATE_LOW_DAWN] {
+            assert!(gate_edges.contains(&edge), "the gate's edge {edge} in {gate_edges:?}");
         }
         let today = CloudAir::today(Vec3::ONE);
         assert_eq!(

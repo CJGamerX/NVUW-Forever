@@ -89,8 +89,10 @@ pub struct PhysicalAerialUniform {
     /// x: overcast [0, 1], y: rain/precip [0, 1], z: mist extinction (km^-1), w: mist scale height (km).
     pub mist: Vec4,
     /// A visual preset's sky terms (`tone_presets.rs`): x its lighting `sky` multiplier for the
-    /// time of day outdoors, y its atmosphere `sky_saturation` (both 1 unchanged); z and w unused.
-    /// The LUT shader grades the air's light by them as sky.rs grades the fog colour it replaces
+    /// time of day outdoors, y its atmosphere `sky_saturation` (both 1 unchanged); z the twilight
+    /// gate's lower edge for the half of the day (sky.rs `SkyState::twilight_gate_low`, #8403;
+    /// not a preset term, carried in a spare component); w unused. The LUT shader grades the
+    /// air's light by x and y as sky.rs grades the fog colour it replaces
     /// (`apply_sky_color_preset`); the transmittance is left as it is.
     pub preset: Vec4,
     // The air's description (physical_aerial/medium.rs `PhysicalAir`, #6469), appended so the
@@ -268,7 +270,8 @@ pub(crate) fn update_physical_aerial(
 
     // The air's one description (physical_aerial/medium.rs, #6469): the camera's fog, the
     // clouds' cover and the visual preset's sky terms, as sky.rs `update_sky` takes them outdoors
-    // for the fog colour; `(1, 1)` without a preset and in the creator's studio.
+    // for the fog colour; `(1, 1)` without a preset and in the creator's studio. The description
+    // also carries the twilight gate's lower edge into `preset.z` (#8403).
     let mean_cover = cover.as_deref().and_then(|p| p.0.as_ref()).map_or(0.0, |c| c.mean_cover.clamp(0.0, 1.0));
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let preset = medium::sky_preset(presets.as_deref(), in_studio, &sky);
