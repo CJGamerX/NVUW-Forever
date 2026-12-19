@@ -1,6 +1,6 @@
 [[scenario]]
 name = "texture-streaming-start-sharp"
-source = "[design] #9020 (engine/nvforever/src/texture_streaming.rs, nvf_play::loading Loading::textures_busy): with texture streaming on, the start's loading screen waits, once the world is in, while the textures in view are reloaded sharper behind it, so the first view is not soft; the wait ends on a sweep that leaves nothing below its target, before its 3 s cap"
+source = "[design] #9020 (engine/nvforever/src/texture_streaming.rs, nvf_play::loading Loading::textures_busy, textures_turn): with texture streaming on, the start's loading screen waits, as its last wait (once it waits for nothing else), while the textures in view are reloaded sharper behind it, so the first view is not soft; the wait ends on a sweep that leaves nothing below its target, before its 3 s cap"
 areas = ["graphics", "streaming", "loading"]
 paths = ["engine/nvforever/src/texture_streaming.rs", "engine/nvf-play/src/loading.rs"]
 env = { NVF_TEXTURE_STREAMING = "1" }
@@ -8,7 +8,8 @@ args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice
 run_seconds = 10
 expect = [
   { re = 'texture streaming: on \(test aid NVF_TEXTURE_STREAMING=1\)', count = 1, label = "the aid turns it on" },
-  { re = 'texture streaming: \d+ textures sharpened behind the loading screen in \d+ ms, 0 still below target', count = 1, label = "the start's screen waited for its textures, and none is left below its target" },
+  { re = 'texture streaming: [1-9]\d* textures sharpened behind the loading screen in \d+ ms, 0 still below target \([1-9]\d* shapes sized\)', count = 1, label = "the start's screen sharpened its textures, sizing shapes, and none is left below its target" },
+  { re = 'texture streaming: (?P<n>\d+) promotions landed behind loading screens, \d+ in play', above = 'texture streaming: \d+ promotions landed behind loading screens, (?P<n>\d+) in play', label = "more promotions behind the screen than in the 10 s of play after it (standing still)" },
   { re = 'loading screen phases: up .*textures to sharpen [\d.]+ s', label = "the phases name the wait" },
 ]
 forbid = [

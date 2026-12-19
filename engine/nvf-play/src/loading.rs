@@ -20,7 +20,9 @@
 //!   for a second at most, until every part of their picture has been cast ([`Loading::clouds_busy`]).
 //!   With Texture streaming on it also waits, for a few seconds at most, while the textures
 //!   in view are reloaded sharper behind it ([`Loading::textures_busy`]), so the first view
-//!   is not soft.
+//!   is not soft: its last wait, begun only once it waits for nothing else
+//!   ([`Loading::textures_turn`]), since the world's shapes are hidden behind a screen until
+//!   its other waits are over.
 //! - A run that starts in the world ([`StartCover`]) is held under the screen from its
 //!   first frame until the same is in, the scripts are made (a save put back into
 //!   them) and the residents in view are drawn ([`Loading::start_actors`], for at most
@@ -75,6 +77,9 @@ pub const SHOW_FRAMES: u32 = 2;
 /// cell is in [engineering choice].
 pub const SETTLE_SECS: f64 = 0.25;
 pub const SETTLE_FRAMES: u32 = 3;
+// The textures' turn ([`Loading::textures_turn`]) is read by nvforever's streamer one frame
+// after it is given; its wait must arrive before the screen can settle.
+const _: () = assert!(SETTLE_FRAMES >= 2);
 
 /// The most real seconds a settled screen stays up for the volumetric clouds
 /// ([`Loading::clouds_busy`]), counted with the settle time from when everything else was in
@@ -241,6 +246,16 @@ pub struct Loading {
     /// view is not soft. Set by nvforever every frame (`texture_streaming`, with Texture
     /// streaming on, which gives up after a few seconds of its own); stays false without it.
     pub textures_busy: bool,
+    /// It is the textures' turn: a travel's screen whose travel has gone out, or the start's,
+    /// waits for nothing but them ([`textures_turn`]; the clouds' hold, which only begins once
+    /// the screen has settled, does not count). Set every frame by the screen's own system,
+    /// which alone knows all it waits for, its caps applied (physics, the scripts); false with
+    /// no screen. nvforever's texture streamer begins its wait only then: the world's shapes
+    /// are hidden behind a screen until its other waits are over, so there is nothing to size
+    /// before. It reads this one frame later and raises [`Loading::textures_busy`] in time:
+    /// the frame the turn is given is the first of [`SETTLE_FRAMES`] the screen needs with
+    /// nothing waited for, and the wait arrives in the next.
+    pub textures_turn: bool,
     /// The bounce light of the destination is being made under the screen (nvforever
     /// `rtgi_volume::entry`, behind its developer aid; #3009), so the room is lit on its first
     /// frame. It gives up on its own within a limit of real time (stock light for the visit);
@@ -872,6 +887,12 @@ pub const BOUNCE_LIGHT: &str = "the bounce light";
 /// ([`Loading::textures_busy`]).
 pub const TEXTURES: &str = "textures to sharpen";
 
+/// Whether a screen whose wait is `wait` (its caps applied; `None`: the screen waits for the
+/// travel to go out, or none is up) gives the textures their turn: it waits for nothing else.
+fn textures_turn(wait: Option<&[&'static str]>) -> bool {
+    wait.is_some_and(|w| w.iter().all(|n| *n == TEXTURES))
+}
+
 /// What [`missing`] names for pipelines.
 const PIPELINES: &str = "pipelines";
 /// What [`missing`] names for the start's residents still to draw under its screen.
@@ -1021,6 +1042,7 @@ fn finish(
     (keys, mouse): (Option<Res<ButtonInput<KeyCode>>>, Option<Res<ButtonInput<MouseButton>>>),
 ) {
     // The player's tweak: the screen waits for a press once all is in [design: docs/design/tweaks.md].
+    loading.textures_turn = false;
     if loading.waiting_click {
         let pressed = keys.is_some_and(|k| k.get_just_pressed().next().is_some()) || mouse.is_some_and(|m| m.get_just_pressed().next().is_some());
         if !pressed {
@@ -1055,6 +1077,7 @@ fn finish(
         }
         loading.phases.note(&noted, now - origin, real.delta_secs_f64());
     }
+    loading.textures_turn = textures_turn(wait.as_deref());
     let wait = wait.unwrap_or_default();
     let clouds = loading.clouds_busy;
     // A seamless door's travel behind black logs as itself, not as a loading screen.
@@ -1247,6 +1270,51 @@ mod tests {
         }
         let both = Loading { lamp_shadows_busy: true, textures_busy: true, rtgi_busy: true, ..default() };
         assert_eq!(missing(&both, None, None, false), vec!["ALCS", TEXTURES, BOUNCE_LIGHT]);
+    }
+
+    #[test]
+    fn the_textures_turn_comes_when_nothing_else_is_waited_for() {
+        assert!(!textures_turn(None), "no screen, or the travel not gone out");
+        assert!(textures_turn(Some(&[])));
+        assert!(textures_turn(Some(&[TEXTURES])), "their own wait keeps it");
+        assert!(!textures_turn(Some(&[PIPELINES])));
+        assert!(!textures_turn(Some(&["cells to draw", TEXTURES])));
+    }
+
+    /// The turn is given the frame nothing else is waited for; a texture wait raised the
+    /// frame after (as nvforever's streamer does, reading the turn a frame late) holds the
+    /// screen, which comes down the settle time after the wait ends. No turn while another
+    /// wait is up, nor once the screen is down.
+    #[test]
+    fn a_texture_wait_raised_the_frame_after_the_turn_holds_the_screen() {
+        let mut app = app();
+        app.update();
+        let t = Travel { world: None, interior: Some(0x100), feet: [1.0, 2.0, 3.0], heading_deg: 90.0, pitch_deg: None };
+        app.world_mut().write_message(TravelRequest(t));
+        app.world_mut().resource_mut::<Loading>().render_busy = true;
+        app.update();
+        assert!(!app.world().resource::<Loading>().textures_turn, "the travel not gone out");
+        while sent(&mut app) == 0 {
+            app.update();
+        }
+        app.update();
+        assert!(!app.world().resource::<Loading>().textures_turn, "cells to draw");
+        app.world_mut().resource_mut::<Loading>().render_busy = false;
+        app.update();
+        assert!(app.world().resource::<Loading>().textures_turn, "nothing else waited for");
+        // The streamer's answer, a frame later.
+        app.world_mut().resource_mut::<Loading>().textures_busy = true;
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs_f64() < SETTLE_SECS * 2.0 {
+            app.update();
+        }
+        let l = app.world().resource::<Loading>();
+        assert!(l.active() && l.textures_turn, "held, and still their turn");
+        app.world_mut().resource_mut::<Loading>().textures_busy = false;
+        let t0 = std::time::Instant::now();
+        until_down(&mut app);
+        assert!(t0.elapsed().as_secs_f64() >= SETTLE_SECS * 0.9, "the settle time after the wait");
+        assert!(!app.world().resource::<Loading>().textures_turn, "no screen");
     }
 
     /// A travel's screen: the travel pending until it goes out, then counted; the textures

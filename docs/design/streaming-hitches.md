@@ -879,9 +879,12 @@ a minimised window for one, nothing is sized, #9019), and
 texture goes one level blurrier only while the caches are pressed or the texture cache's
 bytes are over the texture byte bound, after 10 s of being wanted blurrier. Behind a
 loading screen (or a seamless door's black) the sharpening is done before the screen comes
-down (#9020): once the screen's world is in (the place settled, its cells and the actors in
-view drawn, the travel gone out, the start's residents placed) and a primary view is there to
-size from, a hold begins; while it is held every shape shown counts as seen, whatever the
+down (#9020), as the screen's last wait: once it waits for nothing else
+(`Loading::textures_turn`, set by the screen itself: the travel gone out, the cells drawn and in
+physics, the actors in view drawn, the start's residents placed, the scripts made, the
+pipelines ready or capped), the place settled and a primary view there to size from, a hold
+begins (the world's shapes are hidden behind a screen until its other waits are over, so a
+hold begun earlier had nothing to size; a sweep that sizes no shape never ends it); while it is held every shape shown counts as seen, whatever the
 view drew (while memory is tight, only what a view drew, as in play), a sweep takes one
 frame, a promotion does not wait its 0.5 s, up to 16 reloads run and 16 start a frame (the
 read pool, 1 to 4 threads, bounds the reads), and nothing is demoted. The screen waits
@@ -890,7 +893,8 @@ its target and nothing in flight, or for 3 s at most from the hold's first frame
 not ready in between included; once a screen and once a travel gone out under it. No
 reload starts behind a screen before the hold begins; after it, while the screen stays for
 other waits, the streamer runs as in play. It logs `texture streaming: N textures sharpened
-behind the loading screen in M ms, B still below target` (a warning at the cap). A
+behind the loading screen in M ms, B still below target (S shapes sized)` (a warning at the
+cap), and the exit how many promotions landed behind loading screens and how many in play. A
 seamless door's staged place, which has no screen, still sharpens in play. First-person,
 Pip-Boy, landscape and interface textures, clamped copies, and anything asked for outside a
 world model's preparation load at the floor as before and are never reloaded. Measured
