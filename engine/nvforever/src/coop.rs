@@ -124,7 +124,8 @@
 //! revives them with a Stimpak of their own: the downed player, healed
 //! (`Game::resurrect`), gets up from where the body lies, the camera following the body
 //! (`player_knockdown.rs`); on the others' screens its puppet plays the get-up clip from
-//! its own ragdoll's pose ([`revive`]). After [`RESPAWN_AFTER`] a downed player (the host
+//! its own ragdoll's pose ([`revive`]). After the host's lobby row "Respawn wait" (60 seconds
+//! by default, [`RESPAWN_AFTER`]; 0 is no wait) a downed player (the host
 //! too, alone in the lobby or not) can press Activate to stand up again beside another
 //! player up, else where it lies.
 //!
@@ -218,7 +219,8 @@ const GUN_HEIGHT: f32 = 100.0;
 /// A guest takes the host's clock when they differ by more than this (game hours: three
 /// game minutes, six real seconds at TimeScale 30) [design].
 const CLOCK_SLACK: f32 = 0.05;
-/// A downed player can respawn after this long (seconds) [design].
+/// A downed player can respawn after this long (seconds) [design]: the default of the host's lobby
+/// row `respawn-wait` (0 to 120), which a game with no lobby settings falls back to.
 const RESPAWN_AFTER: f32 = 60.0;
 /// Env var (a test aid): `1` starts a session with Friendly Fire on.
 pub const FRIENDLY_FIRE_ENV: &str = "NVF_COOP_FRIENDLY_FIRE";
@@ -5062,6 +5064,7 @@ fn downed(
     mut cam: Option<ResMut<crate::death_cam::DeathCam>>,
     main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
     (target, mut screen, kit, mut downed_players): (Res<nvf_play::activate::Target>, ResMut<nvf_play::coop_downed::DownedScreen>, Option<Res<nvf_play::coop_mates::ReviveKit>>, Option<ResMut<nvf_play::coop_downed::DownedPlayers>>),
+    lobby: Option<Res<nvf_play::lobby_settings::LobbySettings>>,
 ) {
     let coop = &mut *coop;
     let in_coop = coop.link.is_some();
@@ -5098,7 +5101,9 @@ fn downed(
     }
     let now = time.elapsed_secs();
     let no_kit = nvf_play::coop_mates::ReviveKit(None);
-    downed_body(coop, &mut rt.game, sim, &player, &loc, &input, (&target, kit.as_deref().unwrap_or(&no_kit)), &mut corner, &mut travel, &mut hits, &mut shown, now);
+    // The host's lobby row counts for every player (a guest reads the host's value).
+    let wait = lobby.as_deref().map_or(RESPAWN_AFTER, |l| l.number("respawn-wait") as f32);
+    downed_body(coop, &mut rt.game, sim, &player, &loc, &input, (&target, kit.as_deref().unwrap_or(&no_kit)), &mut corner, &mut travel, &mut hits, &mut shown, (now, wait));
     if screen.0 != shown {
         screen.0 = shown;
     }
@@ -5130,7 +5135,7 @@ fn downed_body(
     travel: &mut MessageWriter<TravelRequest>,
     hits: &mut MessageWriter<ActorHit>,
     shown: &mut Option<nvf_play::coop_downed::Downed>,
-    now: f32,
+    (now, wait): (f32, f32),
 ) {
     let here = place_of(loc);
     let mut say = |n: String| {
@@ -5213,11 +5218,11 @@ fn downed_body(
             info!("co-op: down {}", if alone { "with no other player near enough to revive" } else { "with another player near enough to revive" });
         }
         let since = *coop.downed_at.get_or_insert_with(|| {
-            info!("co-op: you are down: another player can revive you with a Stimpak; in {RESPAWN_AFTER:.0} seconds you can respawn");
+            info!("co-op: you are down: another player can revive you with a Stimpak; in {wait:.0} seconds you can respawn");
             now
         });
-        if now - since < RESPAWN_AFTER {
-            *shown = Some(nvf_play::coop_downed::Downed::Waiting { seconds: (RESPAWN_AFTER - (now - since)).ceil().max(1.0) as u32 });
+        if now - since < wait {
+            *shown = Some(nvf_play::coop_downed::Downed::Waiting { seconds: (wait - (now - since)).ceil().max(1.0) as u32 });
             return;
         }
         // Beside the nearest player up, else anyone (the host first).
