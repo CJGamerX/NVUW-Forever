@@ -2108,8 +2108,12 @@ fn step(
     }
     // A frame with no player character or waiting for a cell is not a played frame for
     // `PhysLoad`: the meter is dropped without recording it.
+    // Nothing steps on these frames either: a pending `SetActorVelocity` override is
+    // dropped, not fired when the cell arrives, as in a menu (#8370) [design].
     let Some(feet) = phys.player.as_ref().map(|c| c.feet) else {
         meter.skip();
+        phys.player_script_vel.clear();
+        clear_npc_script_vel(&mut phys.npcs);
         return;
     };
     if !phys.ready_at(feet) {
@@ -2117,6 +2121,8 @@ fn step(
         // not reach the stepper; its remainder, and the drawn blend, stay as they were.
         meter.skip();
         status.waiting_frames += 1;
+        phys.player_script_vel.clear();
+        clear_npc_script_vel(&mut phys.npcs);
         return;
     }
     match fall_rule(feet, phys.terrain_z(feet[0], feet[1]), phys.placed_at) {
@@ -3221,6 +3227,89 @@ mod tests {
             assert!(p.npcs[&npc_id].script_vel.is_empty(), "{state:?}: the actor's override is dropped");
             assert_eq!(p.player.as_ref().unwrap().vertical_speed, 0.0, "{state:?}: nothing applied");
         }
+    }
+
+    /// A physics world with the player and one actor, each with a pending
+    /// `SetActorVelocity` override (made-up values); the actor's id.
+    fn phys_with_script_overrides() -> (PhysState, u32) {
+        let mut phys = PhysState::default();
+        let ch = phys.world.add_character(FormId::PLAYER_REF.0, fnv_phys::CharacterParams::default(), [0.0, 0.0, 10.0]);
+        phys.player = Some(ch);
+        let npc_id = 0x7701;
+        let npc_ch = phys.world.add_character(npc_id, fnv_phys::CharacterParams::default(), [100.0, 0.0, 10.0]);
+        let standing_height = npc_ch.params.height;
+        phys.npcs.insert(
+            npc_id,
+            crate::phys::NpcBody {
+                prev_feet: npc_ch.feet,
+                ch: npc_ch,
+                velocity: [0.0; 2],
+                script_vel: crate::phys::ScriptVelocity::default(),
+                jump: false,
+                sink: 0.0,
+                lift: Default::default(),
+                standing_height,
+                sneak_crouch: false,
+            },
+        );
+        assert!(phys.apply_script_velocity(FormId::PLAYER_REF.0, [Some(240.0), None, Some(130.0)]));
+        assert!(phys.apply_script_velocity(npc_id, [None, Some(-60.0), None]));
+        (phys, npc_id)
+    }
+
+    /// The step system alone in `state`, over `phys` (no frame time: nothing steps).
+    fn step_app(state: PlayState, phys: PhysState) -> App {
+        let mut app = App::new();
+        let player = Player { heading: 0.0, pitch: 0.0, eye_height: 120.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        app.insert_resource(State::new(state))
+            .insert_resource(crate::script_draw::tests::play_over(&[]))
+            .insert_resource(SPEEDS)
+            .insert_resource(player)
+            .insert_resource(phys)
+            .init_resource::<Time>()
+            .init_resource::<MoveIntent>()
+            .init_resource::<Status>()
+            .init_resource::<crate::furniture::PlayerSeat>()
+            .init_resource::<NoClip>()
+            .init_resource::<Lunge>()
+            .init_resource::<crate::inertia::MovementInertia>()
+            .add_message::<crate::rumble::Landed>()
+            .add_message::<crate::falls::Fell>()
+            .add_message::<jump_event::JumpStarted>()
+            .add_systems(Update, step);
+        app
+    }
+
+    /// #8370: while the player waits for the cell underfoot nothing steps, so a pending
+    /// override (the player's and an actor's) is dropped, not fired when the cell arrives.
+    #[test]
+    fn script_velocity_overrides_while_waiting_for_a_cell_do_not_carry_over() {
+        let (phys, npc_id) = phys_with_script_overrides();
+        // No cell loaded: the player's cell is not ready.
+        let mut app = step_app(PlayState::Playing, phys);
+        app.update();
+        assert_eq!(app.world().resource::<Status>().waiting_frames, 1, "the frame waited for its cell");
+        let p = app.world().resource::<PhysState>();
+        assert!(p.player_script_vel.is_empty());
+        assert!(p.npcs[&npc_id].script_vel.is_empty());
+        assert_eq!(p.player.as_ref().unwrap().vertical_speed, 0.0, "nothing applied");
+    }
+
+    /// #8370: in its own menu while another co-op player keeps the world going, the player
+    /// stands, so its override is dropped; the actors' are kept for their next step.
+    #[test]
+    fn a_coop_menu_drops_the_players_override_and_keeps_the_actors() {
+        let (mut phys, npc_id) = phys_with_script_overrides();
+        phys.space = crate::phys::cells::Space::Interior(7);
+        phys.cells.insert(crate::phys::cells::PhysCell::Interior(7), crate::phys::LoadedCell::default());
+        let mut app = step_app(PlayState::Menu, phys);
+        app.insert_resource(crate::coop_hold::CoopHold::of(&[false], true));
+        app.update();
+        assert_eq!(app.world().resource::<Status>().waiting_frames, 0, "the cell was ready: the frame went on");
+        let p = app.world().resource::<PhysState>();
+        assert!(p.player_script_vel.is_empty(), "the player's override is dropped");
+        assert_eq!(p.npcs[&npc_id].script_vel, crate::phys::ScriptVelocity { axes: [None, Some(-60.0), None] }, "the actor's is kept");
+        assert_eq!(p.player.as_ref().unwrap().vertical_speed, 0.0, "nothing applied to the player");
     }
 
     /// #2201: at the default Vertical Sensitivity (1) the mouse and the right stick turn the
