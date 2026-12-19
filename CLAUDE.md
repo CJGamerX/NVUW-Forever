@@ -268,9 +268,10 @@ animation and AI overrides, UI/HUD overlays, and audio.
 - **Keep vanilla unchanged and zero-cost when unused.** Every new hook must default to off:
   when no loaded mod requests the capability or activates the override, vanilla gameplay,
   rendering, GPU buffer uploads, and frame time stay unchanged.
-- **Follow API versioning and capability rules.** Keep frozen lines (e.g. `0.3` / `0.3.1`)
-  strictly additive; place new domains or breaking shapes in the current development API
-  line (`schemas/codemod/`, `crates/nvforever-codemod`, `crates/fnv-codemod`,
+- **Follow API versioning and capability rules.** Never change a frozen API line (today
+  only `0.1`), and keep changes to the released unstable lines (`0.2`–`0.3.1`) additive
+  where you can; put new domains or breaking shapes in the current development line
+  (`0.4`: `schemas/codemod/`, `crates/nvforever-codemod`, `crates/fnv-codemod`,
   `crates/fnv-codemod/assets/nvforever.d.luau`, and `docs/codemods/`). Gate write/override
   hooks behind least-privilege manifest permissions and clamp untrusted guest inputs.
 - **Sync tests, docs, and Wasm artifacts.** Update `docs/codemods/`, `nvforever.d.luau`,
@@ -280,8 +281,9 @@ animation and AI overrides, UI/HUD overlays, and audio.
 - **Keep PRs focused.** Small bug fixes and internal refactors do not need new Code Mod
   surface. If a major engine PR is already large, either leave a clean resource/bridge seam
   in `nvf-play`/`nvforever` and open a linked follow-up issue for the Code Mods hook, or
-  split the Code Mods exposure into a stacked PR. Ask the owner in `docs/owner-review.md`
-  before adding a new permission class or capability domain.
+  split the Code Mods exposure into a stacked PR. A missing hook is never a reason to hold
+  a bug fix. Ask the owner in `docs/owner-review.md` before adding a new permission class
+  or capability domain.
 
 ## Commits
 
