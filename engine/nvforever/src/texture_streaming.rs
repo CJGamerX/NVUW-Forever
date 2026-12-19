@@ -351,9 +351,16 @@ impl Views {
 }
 
 /// The height in world units of an orthographic view whose clip-from-view matrix is
-/// `clip_from_view` (its `y_axis.y` is `2 / height`); `None` when that is not a finite height
-/// above zero.
+/// `clip_from_view` (its `y_axis.y` is `2 / height`); `None` when it is not an orthographic
+/// matrix (`z_axis.w` is 0 there, -1 in a perspective one: a projection switched to
+/// orthographic this frame still holds its old perspective matrix) or that is not a finite
+/// height above zero. [design: the identity passes, being an orthographic matrix of height 2;
+/// the camera's target size, which the identity default comes without, guards the first
+/// frame ([`view_of`])]
 pub fn ortho_view_height(clip_from_view: Mat4) -> Option<f32> {
+    if clip_from_view.z_axis.w != 0.0 {
+        return None;
+    }
     let h = 2.0 / clip_from_view.y_axis.y;
     (h.is_finite() && h > 0.0).then_some(h)
 }
@@ -575,7 +582,8 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
     pub fn end_sweep(&mut self, now: f64) {
         for t in self.tracked.values_mut() {
             let primary = t.sweep_primary.take();
-            t.by_other = t.sweep.is_some_and(|s| primary.is_none_or(|p| s < p));
+            // Every shape seen has the primary's size too, so both are set or neither is.
+            t.by_other = matches!((t.sweep, primary), (Some(s), Some(p)) if s < p);
             t.target = Some(t.sweep.take().unwrap_or_else(|| blurriest(t.info.floor, t.info.file_levels)));
             t.px = std::mem::take(&mut t.sweep_px);
             t.observe(now);
@@ -853,12 +861,17 @@ fn primary_camera(cameras: &PlayCameras) -> Option<Entity> {
 /// orthographic view's height is read from the projection the camera computed and draws with
 /// ([`ortho_view_height`]), not from `OrthographicProjection::area`, which only Bevy's camera
 /// system refreshes: a projection written each frame after it (minimap_render.rs) would leave
-/// the default area there. [design] Before the camera system's first run the camera has no
-/// target size, so it gives no view.
+/// the default area there. [design] An orthographic camera gives a view only once the camera
+/// system has run for it (its target size is known, `physical_target_size`): until then its
+/// matrix is the identity, which reads as a height of 2, and an explicit `viewport` would
+/// still give it a viewport height.
 fn view_of(camera: &Camera, at: &GlobalTransform, projection: &Projection, layers: Option<&RenderLayers>, frustum: Option<&Frustum>) -> Option<View> {
     let lens = match projection {
         Projection::Perspective(p) => Lens::Perspective(p.fov),
-        Projection::Orthographic(_) => Lens::Orthographic(ortho_view_height(camera.clip_from_view())?),
+        Projection::Orthographic(_) => {
+            camera.physical_target_size()?;
+            Lens::Orthographic(ortho_view_height(camera.clip_from_view())?)
+        }
         _ => return None,
     };
     let viewport_h = camera.physical_viewport_size()?.y as f32;
@@ -1192,7 +1205,7 @@ mod tests {
     }
 
     /// An orthographic view's height comes from the projection matrix it draws with; a matrix
-    /// that gives no finite height above zero gives none.
+    /// that gives no finite height above zero, or a perspective one, gives none.
     #[test]
     fn an_orthographic_views_height_is_read_from_its_matrix() {
         let m = ortho_matrix(Rect::new(-640.0, -360.0, 640.0, 600.0), 1.0, 3000.0);
@@ -1202,6 +1215,9 @@ mod tests {
         assert_eq!(ortho_view_height(Mat4::ZERO), None, "no height");
         assert_eq!(ortho_view_height(Mat4::from_scale(Vec3::new(1.0, -0.5, 1.0))), None, "below zero");
         assert_eq!(ortho_view_height(Mat4::from_scale(Vec3::splat(f32::NAN))), None);
+        let perspective = Projection::Perspective(PerspectiveProjection { fov: 1.0, aspect_ratio: 1.5, near: 2.0, ..default() }).get_clip_from_view();
+        assert_eq!(ortho_view_height(perspective), None, "a perspective matrix");
+        assert_eq!(ortho_view_height(Mat4::IDENTITY), Some(2.0), "the identity is orthographic: the target size guards it");
     }
 
     /// An eye inside the shape's sphere in any view that draws it gives the floor.
@@ -1219,7 +1235,8 @@ mod tests {
     /// skipped; the player's camera is the primary, else the active camera of the highest
     /// order; the water mirror's and the scene cube's are left out of the others; a camera on
     /// another layer is among the others with its layers and frustum; an orthographic one
-    /// takes its height from its matrix.
+    /// takes its height from its matrix, and gives no view before its target size is known or
+    /// as the primary.
     #[test]
     fn the_views_are_the_active_cameras_the_primary_by_the_old_rule() {
         use bevy::camera::Viewport;
@@ -1234,10 +1251,19 @@ mod tests {
         let other = spawn(camera(5, true, 512), 3.0, perspective());
         let mirror = spawn(camera(-1, true, 720), 4.0, perspective());
         let cube = spawn(camera(-2, true, 128), 5.0, perspective());
-        let mut table = camera(1, true, 720);
-        table.computed.clip_from_view = ortho_matrix(Rect::new(-640.0, -480.0, 640.0, 480.0), 1.0, 6000.0);
-        spawn(table, 6.0, Projection::Orthographic(OrthographicProjection::default_3d()));
+        // An orthographic camera as the camera system leaves it: its matrix and target size.
+        let ortho = |order: isize| {
+            let mut c = camera(order, true, 720);
+            c.computed.clip_from_view = ortho_matrix(Rect::new(-640.0, -480.0, 640.0, 480.0), 1.0, 6000.0);
+            c.computed.target_info = Some(bevy::camera::RenderTargetInfo { physical_size: UVec2::new(1440, 720), scale_factor: 1.0 });
+            c
+        };
+        let orthographic = || Projection::Orthographic(OrthographicProjection::default_3d());
+        spawn(ortho(1), 6.0, orthographic());
         spawn(camera(2, true, 0), 7.0, perspective());
+        // Before the camera system's first run: an identity matrix, no target size, but an
+        // explicit viewport.
+        spawn(camera(-3, true, 720), 9.0, orthographic());
         world.entity_mut(player).insert(nvf_play::PlayerCamera);
         world.entity_mut(other).insert(RenderLayers::layer(7));
         world.entity_mut(mirror).insert(crate::reflection::ReflectionCamera);
@@ -1278,6 +1304,14 @@ mod tests {
         assert!(views.primary.is_none());
         assert_eq!(eyes(&views), vec![6.0]);
         assert_eq!(views.size(Vec3::new(6.0, 0.0, -100.0), 50.0, &RenderLayers::default()), None, "nothing sized");
+
+        // An orthographic camera of the highest order and no player's camera: no primary view
+        // (as before #9019), and it is not among the others either.
+        let mut spawn = |c: Camera, x: f32, p: Projection| world.spawn((Camera3d::default(), c, p, at(x))).id();
+        spawn(ortho(50), 8.0, orthographic());
+        let views = collect(&mut state, &world);
+        assert!(views.primary.is_none());
+        assert_eq!(eyes(&views), vec![6.0]);
     }
 
     /// A promotion whose target only another view asked for is counted apart; one the
