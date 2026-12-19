@@ -4115,16 +4115,24 @@ fn first_person_pace(first_person: bool, drawn: Option<&str>, stance: Stance, un
 /// first-person pistol pace out to the ground-speed match so the original's run multiplier
 /// does not stack on top of the sprint's speed (#8380) [design].
 fn movement_rate(speed: f32, expected_speed: f32, pace: Option<f32>, sprint_share: f32) -> f32 {
-    if expected_speed <= 1.0 {
+    if !expected_speed.is_finite() || expected_speed <= 1.0 {
         return 1.0;
     }
-    let matched = (speed / expected_speed).clamp(0.25, 2.5);
+    let matched = if speed.is_finite() {
+        (speed / expected_speed).clamp(0.25, 2.5)
+    } else {
+        1.0
+    };
     match pace {
-        Some(p) => {
-            let s = sprint_share.clamp(0.0, 1.0);
+        Some(p) if p.is_finite() => {
+            let s = if sprint_share.is_finite() {
+                sprint_share.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             p * (1.0 - s) + matched * s
         }
-        None => matched,
+        _ => matched,
     }
 }
 
@@ -7392,6 +7400,12 @@ mod tests {
         for s in [-0.5, 0.0, 0.5, 1.0, 1.5] {
             assert!((movement_rate(sprint_speed, run_clip_speed, None, s) - matched).abs() < 1e-6, "pace=None at s={s}");
         }
+
+        // Non-finite inputs never poison the rate with NaN.
+        assert!((movement_rate(sprint_speed, f32::NAN, sprint_pace, 0.5) - 1.0).abs() < 1e-6);
+        assert!((movement_rate(f32::NAN, run_clip_speed, None, 0.5) - 1.0).abs() < 1e-6);
+        assert!((movement_rate(sprint_speed, run_clip_speed, sprint_pace, f32::NAN) - sprint_pace.unwrap()).abs() < 1e-6);
+        assert!((movement_rate(sprint_speed, run_clip_speed, Some(f32::NAN), 0.5) - matched).abs() < 1e-6);
     }
 
     #[test]
