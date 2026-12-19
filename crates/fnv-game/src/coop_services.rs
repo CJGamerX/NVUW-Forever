@@ -82,9 +82,9 @@ pub const DOCTOR_RUN: f32 = 30.0;
 /// activation: the animation of its handle ends, then the panel activates its door
 /// [design: room for a panel's handle animation, a few seconds in the original game].
 pub const PANEL_RUN: f32 = 10.0;
-/// Seconds a guest's game runs the script of a campfire or a workbench it used: long enough
-/// to read the box's button, the menu then stays the guest's own [design].
-pub const MENU_RUN: f32 = 120.0;
+/// Seconds a guest's game runs the script of a campfire or a workbench it used, counted while
+/// no box or menu is open: the guest's pick comes after the box, the menu stays its own [design].
+pub const MENU_RUN: f32 = 60.0;
 
 /// The masters' (and any mod's) doctors, found once from the data.
 #[derive(Debug, Default)]
@@ -550,8 +550,13 @@ impl Game<'_> {
         for r in dead {
             self.guest_own_refs.remove(&r);
         }
+        // The time does not run while the guest has a box or a menu open: it reads the box's
+        // button, or browses a station's menu, for as long as it likes.
+        let waiting = self.message_box.is_some() || !self.boxes.is_empty() || self.menu.is_some();
         self.guest_own_refs.retain(|_, left| {
-            *left -= dt as f32;
+            if !waiting {
+                *left -= dt as f32;
+            }
             *left > 0.0
         });
         self.guest_own_refs.keys().copied().filter(|&r| self.present(r)).collect()
