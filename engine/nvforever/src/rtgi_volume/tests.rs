@@ -461,11 +461,8 @@ fn which_materials_read() {
     assert_eq!(unix_lines(include_str!("../../../nvf-assets/src/nif_surface_blend.rs")).matches("rtgi_volume_opt_out(descriptor);").count(), 1);
     let material = unix_lines(include_str!("../../../nvf-assets/src/nif_material.wesl"));
     let body = block_after(&material, "fn nif_fragment(");
-    // Of the camera-relative position (#8261's siblings; re-pinned on purpose): the absolute f32
-    // position's per-pixel differences at Mojave coordinates are a few f32 steps close up.
-    let face = body.find("@if(NVF_RTGI_VOLUME && !PREPASS_PIPELINE) nvf_rtgi_face(camera_p);").expect("the face");
+    let face = body.find("@if(NVF_RTGI_VOLUME && !PREPASS_PIPELINE) nvf_rtgi_face(in.world_position.xyz);").expect("the face");
     assert!(face < body.find("visibility_range_dither(").unwrap() && face < body.find("discard;").unwrap());
-    assert!(body.find("let camera_p = parallax_camera_relative_position(in.position);").expect("the rebuild") < face);
     assert_eq!(RTGI_VOLUME_DEF, "NVF_RTGI_VOLUME");
 }
 
@@ -616,8 +613,9 @@ const PBR_FUNCTIONS: &str = "embedded://bevy_pbr/render/pbr_functions.wesl";
 /// Every module the world's shaders import, `pbr_functions` as the display-value run has it
 /// (its `NVF_LIGHTS_*` defs resolved, #6219). Without `hook` the bounce light is taken out of
 /// everything it touches: the hook resolved out, no shader of its own, and not its two lines in
-/// nif_material.wesl (its import and its face; the gates of the shared position rebuild name the
-/// def too, and stay: without the def they are as if it were not there).
+/// nif_material.wesl (its import and its face; the gates that keep #8261's siblings' position
+/// rebuild out of a shader with the ray-traced lighting, #8437, name the def too, and stay:
+/// without the def they are as if it were not there).
 pub(super) fn modules(hook: bool) -> Vec<(String, String)> {
     let (without, with) = hooked();
     let functions = if hook { with } else { without };

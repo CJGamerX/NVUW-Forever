@@ -1540,7 +1540,8 @@ removed the effect or striped the road's lip. Rocks stay subtle with it; that wa
   from horizontal, 0 from 80 degrees. The geometric normal is the cross product of the
   position's screen derivatives (of the camera-relative position on world axes, the
   same change per pixel without the absolute f32 position's steps far from the origin:
-  nif_material.wesl `camera_p`, #8261's siblings), taken at the top of the fragment before
+  nif_material.wesl `camera_p`, #8261's siblings; of the absolute position in a shader with
+  the ray-traced lighting compiled in, #8437), taken at the top of the fragment before
   any discard, not the interpolated vertex normal, which smoothing tilts towards up on a lip;
   where the derivatives are parallel (a face seen edge-on) the vertex normal stands in.
   `S` multiplies every contact shape's weight, and the weight view shows it

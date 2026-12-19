@@ -10,7 +10,12 @@
 //! - a variant that does takes the rebuild among `nif_fragment`'s own top-level statements
 //!   (uniform control flow, before any discard), or twice in `soft_fade` for the soft
 //!   intersections' two facings; the anti-tiled landscape's coordinate change comes from the
-//!   rebuild's derivatives through terrain_pbr.wesl `terrain_footprint_from_derivatives`.
+//!   rebuild's derivatives through terrain_pbr.wesl `terrain_footprint_from_derivatives`;
+//! - a shader with the ray-traced lighting compiled in (`NVF_RT_SHADOWS`, `NVF_RTGI_VOLUME`)
+//!   calls no rebuild at all (#8437: a Radeon 780M lost the device with the rebuild beside the
+//!   ray queries; pbr_fragment.wesl's `parallax_p` keeps the absolute position there too): its
+//!   `camera_p` is `in.world_position.xyz`, and one without a site, or with only the soft fade,
+//!   composes exactly the text it did. The bounce volume's face is of the absolute position.
 //!
 //! The mesh-to-terrain blend variant (`MESH_TERRAIN_BLEND`) is composed by nvforever
 //! mesh_blend_shader_tests.rs, which has the blend's own bindings; the skin curvature's
@@ -21,6 +26,10 @@ use support::{Compiled, Compiler};
 
 const NIF: &str = "nvf_assets/nif_material.wesl";
 const REBUILD: &str = "parallax_camera_relative_position";
+/// The gate's tail that keeps a line out of a shader with the ray-traced lighting (#8437), and
+/// the one that keeps it to such a shader.
+const NOT_RAY_TRACED: &str = " && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME)";
+const RAY_TRACED: &str = " && (NVF_RT_SHADOWS || NVF_RTGI_VOLUME)";
 
 fn nif_source() -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("nvf-assets/src/nif_material.wesl");
@@ -35,38 +44,32 @@ fn before_the_rebuild(source: &str) -> String {
         assert_eq!(out.matches(from).count(), 1, "{from}");
         out = out.replacen(from, to, 1);
     };
-    swap("    render::view_transformations::depth_ndc_to_view_z,\n", "    render::view_transformations::{position_ndc_to_world, depth_ndc_to_view_z},\n");
-    swap(
-        "    return (fc - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;\n}\n",
-        "    return (fc - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;\n}\n@if(!PREPASS_PIPELINE) fn frag_coord_to_ndc(fc: vec4<f32>) -> vec3<f32> {\n    let uv = frag_coord_to_uv(fc.xy);\n    return vec3(uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0), fc.z);\n}\n",
-    );
-    swap(
-        "let scene = parallax_camera_relative_position(vec4(frag_coord.xy, max(depth, 1e-7), 1.0));",
-        "let scene = position_ndc_to_world(frag_coord_to_ndc(vec4(frag_coord.xy, max(depth, 1e-7), 1.0)));",
-    );
-    swap("    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) let own = parallax_camera_relative_position(frag_coord);\n", "");
-    swap("let own_n = cross(dpdx(own), dpdy(own));", "let own_n = cross(dpdx(world_pos), dpdy(world_pos));");
     swap("import nvf_assets::terrain_pbr::{terrain_footprint_from_derivatives, terrain_pbr_standard};", "import nvf_assets::terrain_pbr::{terrain_footprint, terrain_pbr_standard};");
     swap(
         "terrain_footprint_from_derivatives(in.world_position, dpdx(camera_p), dpdy(camera_p), nif_surface",
         "terrain_footprint(in.world_position, nif_surface",
     );
-    // The import and the rebuild: whole lines.
-    let mut kept: Vec<&str> = Vec::new();
-    let mut cut = 0;
+    // Whole lines: both `camera_p` statements, and every line kept out of a ray-traced shader
+    // (the import, the soft fade's two rebuilds and its camera-relative facing). The soft fade's
+    // absolute lines, which only a ray-traced shader has, take the gate they had.
+    let mut kept: Vec<String> = Vec::new();
+    let (mut cut, mut opened) = (0, 0);
     for line in out.split_inclusive('\n') {
         let code = line.trim_start();
         let gated = code.starts_with("@if(");
-        if gated && (code.contains("import bevy_pbr::render::pbr_fragment::parallax_camera_relative_position;") || code.contains("let camera_p = ")) {
+        if gated && (code.contains("let camera_p = ") || code.contains(NOT_RAY_TRACED)) {
             cut += 1;
+        } else if gated && code.contains(RAY_TRACED) {
+            opened += 1;
+            kept.push(line.replacen(RAY_TRACED, "", 1));
         } else {
-            kept.push(line);
+            kept.push(line.to_owned());
         }
     }
-    assert_eq!(cut, 2, "the import and the rebuild");
+    assert_eq!((cut, opened), (6, 2), "cut: the two camera_p, the import, the soft fade's two rebuilds and its facing; opened: its absolute two");
     let out = kept.concat().replace("camera_p)", "in.world_position.xyz)");
     for line in out.lines().filter(|l| !l.trim_start().starts_with("//")) {
-        assert!(!line.contains(REBUILD) && !line.contains("camera_p"), "left in: {line}");
+        assert!(!line.contains(REBUILD) && !line.contains("camera_p") && !line.contains("NVF_RT_SHADOWS"), "left in: {line}");
     }
     out
 }
@@ -123,8 +126,28 @@ fn compiler(kind: u8) -> Compiler {
     }
 }
 
-/// The variants that take none of these derivatives.
-const UNCHANGED: [(u8, &[&str]); 10] = [
+/// Whether any function of the module calls the rebuild, at any depth.
+fn calls_rebuild(compiled: &Compiled) -> bool {
+    fn block(b: &naga::Block, module: &naga::Module) -> bool {
+        b.iter().any(|statement| match statement {
+            naga::Statement::Call { function, .. } => module.functions[*function].name.as_ref().is_some_and(|n| n.contains(REBUILD)),
+            naga::Statement::Block(inner) => block(inner, module),
+            naga::Statement::If { accept, reject, .. } => block(accept, module) || block(reject, module),
+            naga::Statement::Switch { cases, .. } => cases.iter().any(|case| block(&case.body, module)),
+            naga::Statement::Loop { body, continuing, .. } => block(body, module) || block(continuing, module),
+            _ => false,
+        })
+    }
+    let module = &compiled.module;
+    module.functions.iter().any(|(_, f)| block(&f.body, module)) || module.entry_points.iter().any(|e| block(&e.function.body, module))
+}
+
+/// The soft fade's defs in a shader with the RT lamp shadows.
+const SOFT_RT: [&str; 6] = ["VIEW_TRANSMISSION_TEXTURE", "BLEND_ALPHA", "NVF_SOFT_FADE", "DEPTH_PREPASS", "DISTANCE_FOG", "NVF_RT_SHADOWS"];
+
+/// The variants that take none of these derivatives, and those with the ray-traced lighting
+/// compiled in that have no site but the soft fade (#8437: no rebuild there, the text as it was).
+const UNCHANGED: [(u8, &[&str]); 13] = [
     (0, &[]),
     (0, &["MAY_DISCARD"]),
     (0, &["FIRST_PERSON_DEPTH", "SHADE_LIGHT"]),
@@ -136,21 +159,34 @@ const UNCHANGED: [(u8, &[&str]); 10] = [
     (1, &["NVF_RT_SHADOWS"]),
     (2, &["NVF_PHYSICAL_PBR"]),
     (2, &["NVF_PHYSICAL_PBR", "FIRST_PERSON_DEPTH", "SHADE_LIGHT"]),
+    (1, &["NVF_RTGI_VOLUME"]),
+    (1, &["NVF_RTGI_VOLUME", "NVF_AMBIENT_OCCLUSION", "NVF_RT_SHADOWS"]),
+    (1, &SOFT_RT),
 ];
 
 /// The variants that take them: (compiler, defs, rebuilds at nif_fragment's top level, in
 /// soft_fade's).
-const CHANGED: [(u8, &[&str], usize, usize); 8] = [
+const CHANGED: [(u8, &[&str], usize, usize); 6] = [
     // The landscape's own NIF materials with anti-tiling (nvf-assets terrain_sampling.rs
     // `anti_tiling_defs`): the footprint from the rebuild's derivatives.
     (0, &["TERRAIN_ANTI_TILING"], 1, 0),
-    (1, &["NVF_RTGI_VOLUME"], 1, 0),
-    (1, &["NVF_RTGI_VOLUME", "NVF_AMBIENT_OCCLUSION", "NVF_RT_SHADOWS"], 1, 0),
     (0, &SOFT, 0, 2),
     (2, &["NVF_SKIN_SSS", "NVF_PHYSICAL_PBR"], 1, 0),
     (2, &["NVF_EYE", "STANDARD_MATERIAL_CLEARCOAT", "NVF_PHYSICAL_PBR"], 1, 0),
     (2, &["NVF_HAIR", "NVF_PHYSICAL_PBR", "VERTEX_UVS", "VERTEX_UVS_A", "STANDARD_MATERIAL_BASE_COLOR_TEXTURE"], 1, 0),
     (2, &["NVF_OUTFIT", "NVF_PHYSICAL_PBR", "VERTEX_UVS", "VERTEX_UVS_A", "STANDARD_MATERIAL_BASE_COLOR_TEXTURE", "FIRST_PERSON_DEPTH", "SHADE_LIGHT"], 1, 0),
+];
+
+/// A variant of each site kind with the ray-traced lighting compiled in (#8437): the site is
+/// there, of the absolute position, and nothing calls the rebuild. The soft fade's is in
+/// UNCHANGED (its text is as it was).
+const RAY_TRACED_SITES: [(u8, &[&str]); 6] = [
+    (1, &["TERRAIN_ANTI_TILING", "NVF_RT_SHADOWS"]),
+    (1, &["TERRAIN_ANTI_TILING", "NVF_RTGI_VOLUME"]),
+    (2, &["NVF_SKIN_SSS", "NVF_PHYSICAL_PBR", "NVF_RTGI_VOLUME"]),
+    (2, &["NVF_EYE", "STANDARD_MATERIAL_CLEARCOAT", "NVF_PHYSICAL_PBR", "NVF_RTGI_VOLUME"]),
+    (2, &["NVF_HAIR", "NVF_PHYSICAL_PBR", "VERTEX_UVS", "VERTEX_UVS_A", "STANDARD_MATERIAL_BASE_COLOR_TEXTURE", "NVF_RTGI_VOLUME"]),
+    (2, &["NVF_OUTFIT", "NVF_PHYSICAL_PBR", "VERTEX_UVS", "VERTEX_UVS_A", "STANDARD_MATERIAL_BASE_COLOR_TEXTURE", "FIRST_PERSON_DEPTH", "SHADE_LIGHT", "NVF_RTGI_VOLUME"]),
 ];
 
 fn now_and_then(kind: u8, extra: &[&'static str], before: &str) -> (std::sync::Arc<Compiled>, std::sync::Arc<Compiled>) {
@@ -185,4 +221,23 @@ fn a_variant_with_them_takes_the_rebuild_at_the_top_level() {
         assert_eq!(top_level_rebuilds(&now, "soft_fade"), in_soft_fade, "{extra:?}: soft_fade's rebuilds");
         assert_eq!(top_level_rebuilds(&then, "nif_fragment"), 0, "{extra:?}: none before");
     }
+}
+
+#[test]
+fn a_ray_traced_variant_calls_no_rebuild() {
+    let before = before_the_rebuild(&nif_source());
+    for (kind, extra) in UNCHANGED.into_iter().chain(RAY_TRACED_SITES) {
+        if !extra.iter().any(|d| *d == "NVF_RT_SHADOWS" || *d == "NVF_RTGI_VOLUME") {
+            continue;
+        }
+        let (now, then) = now_and_then(kind, extra, &before);
+        assert!(!calls_rebuild(&now), "{extra:?}: #8437: no rebuild beside the ray queries");
+        assert!(!calls_rebuild(&then), "{extra:?}: none before either");
+    }
+    // The sites are there (the variants are not empty of them): the soft fade's facings and the
+    // landscape footprint, by name.
+    let soft = compiler(1).compile(NIF, &SOFT_RT);
+    assert!(soft.module.functions.iter().any(|(_, f)| f.name.as_ref().is_some_and(|n| n.contains("soft_fade"))), "soft_fade");
+    let landscape = compiler(1).compile(NIF, &["TERRAIN_ANTI_TILING", "NVF_RT_SHADOWS"]);
+    assert!(landscape.module.functions.iter().any(|(_, f)| f.name.as_ref().is_some_and(|n| n.contains("terrain_footprint_from_derivatives"))), "the footprint");
 }

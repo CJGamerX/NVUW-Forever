@@ -93,12 +93,13 @@ import bevy_pbr::{
     render::pbr_lighting::{EnvBRDFApprox, F_AB},
     render::mesh_view_bindings::{lights, view, globals, view_transmission_texture, view_transmission_sampler, fog},
     render::mesh_view_types::FOG_MODE_ATMOSPHERIC,
-    render::view_transformations::depth_ndc_to_view_z,
+    render::view_transformations::{position_ndc_to_world, depth_ndc_to_view_z},
 };
 // The fragment's camera-relative position (bevy_pbr pbr_fragment.wesl, #8261), only in the
 // variants that take screen derivatives of the position (`camera_p` in nif_fragment, and
-// soft_fade's two surfaces). Landscape anti-tiling runs in the main pass only.
-@if(TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || NVF_RTGI_VOLUME || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A) || (NVF_SOFT_FADE && DEPTH_PREPASS)))) import bevy_pbr::render::pbr_fragment::parallax_camera_relative_position;
+// soft_fade's two surfaces). Landscape anti-tiling runs in the main pass only. Never in a
+// shader with the ray-traced lighting compiled in (#8437; nif_fragment's `camera_p`).
+@if((TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A) || (NVF_SOFT_FADE && DEPTH_PREPASS)))) && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME) import bevy_pbr::render::pbr_fragment::parallax_camera_relative_position;
 @if(!PREPASS_PIPELINE && BLEND_MULTIPLY && DISTANCE_FOG && NVF_PHYSICAL_PBR) import bevy_pbr::render::pbr_functions::apply_fog;
 // The thin surface buffer's writer (#6151; `nvf_surface_cube_weight` below).
 @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, nvf_surface_fog_share, MARK_VIEW_CUBE, MARK_PROBES};
@@ -289,6 +290,10 @@ import nvf_assets::nif_surface_bindings::{NifSurface, nif_surface, standard_mate
 // display attachment when FSR is enabled. Transmission remains a full-size texture.
 @if(!PREPASS_PIPELINE) fn frag_coord_to_uv(fc: vec2<f32>) -> vec2<f32> {
     return (fc - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;
+}
+@if(!PREPASS_PIPELINE) fn frag_coord_to_ndc(fc: vec4<f32>) -> vec3<f32> {
+    let uv = frag_coord_to_uv(fc.xy);
+    return vec3(uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0), fc.z);
 }
 @if(!PREPASS_PIPELINE) fn transmission_uv(uv: vec2<f32>) -> vec2<f32> {
     let pixel = view.main_pass_viewport.xy + uv * view.main_pass_viewport.zw;
@@ -561,11 +566,15 @@ const NEAR_FADE_FULL: f32 = 32.0;
     // The two facings are of camera-relative positions (#8261's siblings): the surface behind
     // rebuilt at the prepass depth and the shape's own at its frag coord, both through the
     // view's own inverse projection; an absolute f32 position steps 0.0078 units at x ~
-    // 70,000, so its per-pixel differences close up came out in blocks.
-    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) let scene = parallax_camera_relative_position(vec4(frag_coord.xy, max(depth, 1e-7), 1.0));
-    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) let own = parallax_camera_relative_position(frag_coord);
+    // 70,000, so its per-pixel differences close up came out in blocks. A shader with the
+    // ray-traced lighting compiled in keeps the absolute positions (no rebuild there, #8437;
+    // nif_fragment's `camera_p`).
+    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME) let scene = parallax_camera_relative_position(vec4(frag_coord.xy, max(depth, 1e-7), 1.0));
+    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME) let own = parallax_camera_relative_position(frag_coord);
+    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS && (NVF_RT_SHADOWS || NVF_RTGI_VOLUME)) let scene = position_ndc_to_world(frag_coord_to_ndc(vec4(frag_coord.xy, max(depth, 1e-7), 1.0)));
     @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) let scene_n = cross(dpdx(scene), dpdy(scene));
-    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) let own_n = cross(dpdx(own), dpdy(own));
+    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME) let own_n = cross(dpdx(own), dpdy(own));
+    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS && (NVF_RT_SHADOWS || NVF_RTGI_VOLUME)) let own_n = cross(dpdx(world_pos), dpdy(world_pos));
     @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) let lengths = length(scene_n) * length(own_n);
     @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) let along = select(0.0, abs(dot(scene_n, own_n)) / lengths, lengths > 1e-12);
     @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) let gap = depth_ndc_to_view_z(frag_coord.z) - depth_ndc_to_view_z(max(depth, 1e-7));
@@ -971,7 +980,13 @@ fn nif_fragment(
     // differences came out in blocks of a pixel or two; the camera's position cancels in a
     // difference, so the derivatives mean what they did. Taken first, before any discard,
     // and only in the variants that take such a derivative.
-    @if(TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || NVF_RTGI_VOLUME || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A)))) let camera_p = parallax_camera_relative_position(in.position);
+    // Not in a shader with the ray-traced lighting compiled in (NVF_RT_SHADOWS, NVF_RTGI_VOLUME;
+    // #8437, as pbr_fragment.wesl's `parallax_p`): [observed] a Radeon 780M under AMD's own
+    // Vulkan driver lost the device with the rebuild beside the ray queries, and the rebuild
+    // does not go into these shaders without a run on that driver. There `camera_p` is the
+    // absolute position, so with the ray-traced rows on these sites keep the old precision.
+    @if((TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A)))) && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME) let camera_p = parallax_camera_relative_position(in.position);
+    @if((TERRAIN_ANTI_TILING || (!PREPASS_PIPELINE && (MESH_TERRAIN_BLEND || (NVF_SKIN_SSS && !VERTEX_UVS_B) || ((NVF_SKIN_SSS || NVF_EYE || NVF_HAIR || NVF_OUTFIT) && VERTEX_UVS_A)))) && (NVF_RT_SHADOWS || NVF_RTGI_VOLUME)) let camera_p = in.world_position.xyz;
     // [design] Mesh terrain blend: the derivatives of the fragment's position (camera-relative,
     // above: the same world-axis change per pixel as the world position's), for
     // the face's geometric normal (the steepness fade, nif_surface_bindings.wesl
@@ -987,7 +1002,7 @@ fn nif_fragment(
     @if(MESH_TERRAIN_BLEND && !PREPASS_PIPELINE) let terrain_dy = vec2(terrain_wdy.x, -terrain_wdy.z);
     // The probe volume's reads are moved off the surface along its geometric normal, taken
     // here for the same reason.
-    @if(NVF_RTGI_VOLUME && !PREPASS_PIPELINE) nvf_rtgi_face(camera_p);
+    @if(NVF_RTGI_VOLUME && !PREPASS_PIPELINE) nvf_rtgi_face(in.world_position.xyz);
     // Landscape anti-tiling's footprint, while every fragment of the quad still runs: its
     // coordinate's change across a pixel from the camera-relative position's (terrain_pbr.wesl
     // `terrain_footprint_from_derivatives`), not from a coordinate made of the absolute one.

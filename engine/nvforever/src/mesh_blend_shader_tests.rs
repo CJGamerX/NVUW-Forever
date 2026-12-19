@@ -200,7 +200,8 @@ fn composed_production_blend_module_validates_with_key_on_and_off() {
     // purpose): the position they are taken of is the camera-relative rebuild `camera_p`
     // (nif_material.wesl), not the absolute f32 `in.world_position`, whose steps at Mojave
     // coordinates are a large share of a close-up pixel's footprint; the derivatives mean
-    // what they did (the camera's position cancels in a difference).
+    // what they did (the camera's position cancels in a difference). In a shader with the
+    // ray-traced lighting compiled in `camera_p` is the absolute position (#8437).
     let fragment = material.find("fn nif_fragment(").expect("nif_fragment");
     // The function's body, after its own opening brace.
     let body = &material[fragment + material[fragment..].find('{').unwrap() + 1..];
@@ -234,6 +235,7 @@ fn composed_production_blend_module_validates_with_key_on_and_off() {
     assert_eq!(shared("dpdy(camera_p)"), 1, "the position's derivatives are taken once");
     assert!(!material.contains("dpdx(in.world_position") && !material.contains("dpdy(in.world_position"), "#8261: no derivative of the absolute position");
     assert!(at("let camera_p = parallax_camera_relative_position(in.position);") < at("let terrain_wdx = dpdx(camera_p);"), "the rebuild before the blend's capture");
+    assert!(at("let camera_p = in.world_position.xyz;") < at("let terrain_wdx = dpdx(camera_p);"), "#8437: the ray-traced shaders' absolute position before the blend's capture");
     assert!(at("mesh_terrain_face_up(terrain_wdx, terrain_wdy, pbr_input.world_normal)") > at("let terrain_inputs = MeshTerrainInputs("), "the face's steepness is one of the lookup's inputs");
     let inputs = at("let terrain_inputs = MeshTerrainInputs(distance(view.world_position, in.world_position.xyz), terrain_dx, terrain_dy, view.mip_bias,");
     assert!(inputs < at("let terrain = mesh_terrain_lookup("));

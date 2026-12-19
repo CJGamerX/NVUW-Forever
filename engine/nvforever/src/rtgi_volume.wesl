@@ -55,10 +55,8 @@ var<private> nvf_rtgi_support: f32 = 0.0;
 var<private> nvf_rtgi_taken: vec4<f32>;
 var<private> nvf_rtgi_lit: bool = false;
 
-// Keeps the triangle's normal from the position's derivatives: called by the fragment
-// shader before anything is discarded, with the camera-relative position on world axes
-// (nif_material.wesl `camera_p`, #8261's siblings), whose differences, unlike an absolute
-// f32 position's far from the origin, hold a close-up pixel's step.
+// Keeps the triangle's normal from the world position's derivatives: called by the fragment
+// shader before anything is discarded.
 fn nvf_rtgi_face(p: vec3<f32>) {
     nvf_rtgi_face_normal = cross(dpdx(p), dpdy(p));
 }
