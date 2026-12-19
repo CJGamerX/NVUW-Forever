@@ -280,9 +280,10 @@ impl<'a> Game<'a> {
         self.merge_pinned_picks(seed, picks);
     }
 
-    /// Forget the pinned picks of `r`'s current pick seed (cell reset / respawn). Nothing
-    /// else forgets a pin: an actor whose cell unloads keeps its pins, and they are saved,
-    /// until its cell resets, it respawns or ResurrectActor 0 rolls it again [design].
+    /// Forget the pinned picks of `r`'s current pick seed (a cell reset respawning a dead
+    /// actor with the Respawn flag, `crate::respawn`). Only that and ResurrectActor 0
+    /// forget a pin: an actor whose cell unloads keeps its pins, and they are saved; a
+    /// living actor keeps them for the rest of the game [design].
     pub fn unpin_actor_picks(&mut self, r: FormId) {
         self.unpin_seed(self.pick_seed(r));
     }

@@ -2934,8 +2934,10 @@ pub struct Game<'a> {
     /// loaded or the engine has drawn keeps the pick it was resolved with when a script
     /// later edits its leveled list (#8384). A pin is made when the actor's cell loads, it
     /// is created, it is drawn, or a load finds it loaded without one
-    /// ([`Game::put_session`]); it stays after the cell unloads and is forgotten only by a
-    /// cell reset, a respawn or ResurrectActor 0 [design]. Saved, by reference
+    /// ([`Game::put_session`]); it stays after the cell unloads and is forgotten only when
+    /// a cell reset respawns the actor (dead, with the Respawn flag:
+    /// `crate::respawn`) or ResurrectActor 0 rolls it again, so a living actor keeps its
+    /// pin for the rest of the game [design]. Saved, by reference
     /// (`GameSnapshot::actor_picks`); not carried in `Session`.
     pub(crate) pinned_actor_picks: std::collections::HashMap<FormId, crate::templates::ActorPicks>,
     /// Bumped whenever `pinned_actor_picks` changes, so the engine resyncs its copy only
