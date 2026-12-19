@@ -58,25 +58,30 @@
 //!
 //! **Behind the loading screen** (#9020) [design]: textures start low, so after a start, a
 //! door, a fast travel or a save load the first view was soft and sharpened over the next
-//! seconds. Now the sharpening happens behind the screen, and the screen waits for it. While a
-//! screen is up (`Loading::active`, behind a seamless door's black too) and its world's own
-//! waits are over (the place settled, its cells drawn: `Loading::render_busy` false; the
-//! actors in view drawn: `actors_busy` false; its travel gone out: `travel_pending` false),
+//! seconds. Now the sharpening happens behind the screen, and the screen waits for it
+//! ([`Hold`]). A screen (`Loading::active`, a seamless door's black too) is ready once the
+//! place has settled, its world's own waits are over ([`waits_over`]: its cells drawn,
+//! `Loading::render_busy` false; the actors in view drawn, `actors_busy` false; its travel
+//! gone out, `travel_pending` false; the start's residents in view placed, or no longer
+//! waited for) and there is a primary view to size from. The hold begins on the first ready
+//! frame and ends when a sweep made wholly on ready frames ends with no reload in flight and
+//! nothing left below its target ([`Tracker::sharpened`]), or [`TEXTURES_HOLD_SECS`] after
+//! it began, however many frames in between were not ready; then not again for that screen
+//! (one hold per screen and per travel gone out under it). On the ready frames of the hold
+//! the screen waits (`Loading::textures_busy`, "textures to sharpen" in its phases line) and
 //! the streamer works without the limits that exist for smoothness, since no frame there is
-//! seen (`Loading::unseen_frames`): the gate is open ([`Gate::behind`]); a sweep looks at all
-//! its shapes in one frame and the next begins the frame after, with no quarter-second wait;
-//! every shape shown (`InheritedVisibility`) counts as seen, since nothing has been drawn yet
-//! and the player may turn at once (the primary view still sizes it by distance); a promotion
-//! does not wait [`PROMOTE_AFTER_SECS`]; up to [`BEHIND_MAX_IN_FLIGHT`] reloads run and
+//! seen (`Loading::unseen_frames`; [`Gate::behind`]): a sweep looks at all its shapes in one
+//! frame and the next begins the frame after, with no quarter-second wait; every shape shown
+//! (`InheritedVisibility`) counts as seen, since nothing has been drawn yet and the player may
+//! turn at once (the primary view still sizes it by distance), but while memory is tight
+//! only what some view drew, as in play ([`counts_as_seen`]); a promotion does not wait
+//! [`PROMOTE_AFTER_SECS`]; up to [`BEHIND_MAX_IN_FLIGHT`] reloads run and
 //! [`BEHIND_STARTS_PER_FRAME`] start a frame; no demotion starts. [`MIN_GAP_SECS`] and the
-//! failed back-off stay. The screen waits (`Loading::textures_busy`, "textures to sharpen" in
-//! its phases line) from the first such frame until a sweep made wholly behind it ends with no
-//! reload in flight and nothing left below its target ([`Tracker::sharpened`]), or
-//! [`TEXTURES_HOLD_SECS`] after it began, then not again for that screen ([`Hold`]: one wait
-//! per screen and per travel gone out under it). It logs as the wait ends, `texture streaming:
-//! N textures sharpened behind the loading screen in M ms, B still below target`, or a warning
-//! at the cap. A seamless door's staged place has no screen: its textures sharpen in play, as
-//! before.
+//! failed back-off stay. Behind a screen no reload starts before the hold begins; after it is
+//! over, while the screen stays for other waits, the streamer runs as in play. The hold logs
+//! as it ends, `texture streaming: N textures sharpened behind the loading screen in M ms, B
+//! still below target`, or a warning at the cap. A seamless door's staged place has no
+//! screen: its textures sharpen in play, as before.
 //!
 //! Reloads go through `TextureCache::reload_at` (read on the read pool, the image replaced
 //! under the same handle, materials pointed at it by nvf-assets `texture/view_swap.rs`).
@@ -761,7 +766,8 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
 
 /// What the sweeps' ends cost (#9021): each end takes the targets, the cache's census and the
 /// next list of shapes, so it is the streamer's dearest step; measured to say how often it
-/// runs and how long it takes.
+/// runs and how long it takes. The ends behind a loading screen while its [`Hold`] is held
+/// are not counted: they come every frame by design, unseen, and would swell play's figures.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SweepEnds {
     /// Sweeps ended.
@@ -797,10 +803,11 @@ impl SweepEnds {
 /// Where a loading screen's wait for its textures is ([`Hold`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum HoldPhase {
-    /// Not begun for this screen: the world's own waits are not over.
+    /// Not begun for this screen: the world's own waits have not been over yet.
     #[default]
     Waiting,
-    /// Held since `since` (real seconds); `pure`: the sweep under way began while held.
+    /// Begun at `since` (real seconds), not over; `pure`: the sweep under way began on a ready
+    /// frame, and every frame since has been ready.
     Holding { since: f64, pure: bool },
     /// Over for this screen.
     Over,
@@ -815,67 +822,96 @@ pub enum HoldStep {
     Began,
     /// Held.
     Holding,
-    /// Ended this frame after `secs`: by a clean sweep, or at [`TEXTURES_HOLD_SECS`].
+    /// Ended this frame, `secs` after it began, by a sweep that left nothing below its target.
     Clean { secs: f64 },
+    /// Ended this frame at [`TEXTURES_HOLD_SECS`] after it began, something still left.
     Capped,
 }
 
 /// The loading screen's wait for the textures in view to sharpen (module notes, **Behind the
-/// loading screen**), as a pure state machine of the frames. It begins on the first frame a
-/// screen's world's own waits are over (`ready`) and ends when a sweep that began while held
-/// ends with nothing left ([`Tracker::sharpened`]) or [`TEXTURES_HOLD_SECS`] after it
-/// began; then it is over until the next screen. A frame not ready before it ends (a screen
-/// that comes down, the place unsettled again) sets it back to wait, its time too
-/// [design: a travel's first frames still have the place left around the player, and its
-/// cap counts from the destination's arrival; each such frame holds the screen for the
-/// world's own waits anyway, so the textures add at most the cap after the last].
+/// loading screen**), as a pure state machine of the frames, each in two steps:
+/// [`Hold::begin_frame`] before the sweep, [`Hold::after_sweep`] after it. It begins on the
+/// first frame a screen is `ready` (its world's own waits over, a primary view to size from)
+/// and ends when a sweep made wholly on ready frames ends with nothing left
+/// ([`Tracker::sharpened`]), or [`TEXTURES_HOLD_SECS`] after it began; then it is over until
+/// the next screen or travel gone out under it. Frames not ready in between are not held (the
+/// screen's other waits hold it) and break the sweep under way, but the clock goes on
+/// [design: the cap bounds the whole hold, however often the other waits come back].
 #[derive(Debug, Default)]
 pub struct Hold {
     /// The screen it is for: (screens shown, travels gone out), `None` with none up.
     screen: Option<(u32, u32)>,
     phase: HoldPhase,
+    /// Held this frame: begun, not over, and ready.
+    live: bool,
 }
 
 impl Hold {
-    /// One frame at `now`: the screen up (`None`: none), whether its world's own waits are
-    /// over and the gate open behind it (`ready`), and whether a sweep ended this frame,
-    /// another beginning, with nothing left (`Some(true)`) or not.
-    pub fn frame(&mut self, screen: Option<(u32, u32)>, ready: bool, swept: Option<bool>, now: f64) -> HoldStep {
+    /// The frame's first step, at `now`, before the sweep: the screen up (`None`: none) and
+    /// whether it is ready. Begins the hold, ends it at its cap, and says whether it is held
+    /// this frame ([`Hold::busy`]), which the sweep and the reloads follow.
+    pub fn begin_frame(&mut self, screen: Option<(u32, u32)>, ready: bool, now: f64) -> HoldStep {
         if screen != self.screen {
             (self.screen, self.phase) = (screen, HoldPhase::Waiting);
         }
-        if screen.is_none() || !ready {
-            if matches!(self.phase, HoldPhase::Holding { .. }) {
-                self.phase = HoldPhase::Waiting;
-            }
+        self.live = false;
+        if screen.is_none() {
             return HoldStep::Idle;
         }
         match self.phase {
             HoldPhase::Over => HoldStep::Idle,
+            HoldPhase::Waiting if !ready => HoldStep::Idle,
             HoldPhase::Waiting => {
-                // A sweep ending now began before: only the one beginning now counts.
-                self.phase = HoldPhase::Holding { since: now, pure: swept.is_some() };
+                // A sweep ending this frame began before: only the one beginning now counts.
+                (self.phase, self.live) = (HoldPhase::Holding { since: now, pure: false }, true);
                 HoldStep::Began
             }
-            HoldPhase::Holding { since, pure } => {
-                let secs = now - since;
-                if pure && swept == Some(true) {
-                    self.phase = HoldPhase::Over;
-                    HoldStep::Clean { secs }
-                } else if secs >= TEXTURES_HOLD_SECS {
-                    self.phase = HoldPhase::Over;
-                    HoldStep::Capped
-                } else {
-                    self.phase = HoldPhase::Holding { since, pure: pure || swept.is_some() };
-                    HoldStep::Holding
-                }
+            HoldPhase::Holding { since, .. } if now - since >= TEXTURES_HOLD_SECS => {
+                self.phase = HoldPhase::Over;
+                HoldStep::Capped
+            }
+            HoldPhase::Holding { since, .. } if !ready => {
+                self.phase = HoldPhase::Holding { since, pure: false };
+                HoldStep::Idle
+            }
+            HoldPhase::Holding { .. } => {
+                self.live = true;
+                HoldStep::Holding
             }
         }
     }
 
-    /// Whether the screen waits for the textures (`Loading::textures_busy`).
+    /// The frame's second step, after the sweep: whether a sweep ended this frame, another
+    /// beginning, with nothing left (`Some(true)`) or not (`Some(false)`); `None` when none
+    /// ended. Ends the hold on a clean sweep made wholly on ready frames.
+    pub fn after_sweep(&mut self, swept: Option<bool>, now: f64) -> HoldStep {
+        let HoldPhase::Holding { since, pure } = self.phase else { return HoldStep::Idle };
+        if !self.live {
+            return HoldStep::Idle;
+        }
+        match swept {
+            Some(true) if pure => {
+                (self.phase, self.live) = (HoldPhase::Over, false);
+                HoldStep::Clean { secs: now - since }
+            }
+            Some(_) => {
+                self.phase = HoldPhase::Holding { since, pure: true };
+                HoldStep::Holding
+            }
+            None => HoldStep::Holding,
+        }
+    }
+
+    /// Whether the screen waits for the textures this frame (`Loading::textures_busy`), and
+    /// the streamer works as behind the screen.
     pub fn busy(&self) -> bool {
-        matches!(self.phase, HoldPhase::Holding { .. })
+        self.live
+    }
+
+    /// Whether the hold has begun for the screen up (held, or over): behind the screen the
+    /// gate opens from then on.
+    pub fn begun(&self) -> bool {
+        self.phase != HoldPhase::Waiting
     }
 }
 
@@ -960,7 +996,9 @@ impl Plugin for TextureStreamingPlugin {
                     nvf_assets::texture::STREAM_START_EXTRA_LEVELS
                 );
             })
-            // After the world says what the loading screen still waits for, this frame's.
+            // After the world says what the loading screen still waits for, this frame's (and
+            // so after `world::travel`, which unsettles the place the frame a travel goes out:
+            // the hold never begins on the place left).
             .add_systems(Update, stream.after(crate::world::loading_gate))
             .add_systems(Last, report);
     }
@@ -1090,20 +1128,34 @@ fn stream(
     let now = real.elapsed_secs_f64();
     let state = &mut *state;
 
-    // Behind a loading screen whose world's own waits are over (module notes, **Behind the
-    // loading screen**): the place settled, its cells drawn (`render_busy`, which also holds
-    // Android's drain), the actors in view drawn and the travel gone out.
+    // Behind a loading screen (module notes, **Behind the loading screen**): ready once the
+    // place has settled, the screen's world's own waits are over ([`waits_over`]) and there is
+    // a primary view to size from; the hold ([`Hold`]) decides whether this frame works as
+    // behind the screen.
     let settled = streamer.as_deref().is_some_and(|s| s.settled);
     let screen = loading.as_deref().filter(|l| l.active()).map(|l| (l.shown, l.travels_sent));
-    let world_in = loading.as_deref().is_some_and(|l| !l.render_busy && !l.actors_busy && !l.travel_pending());
-    let behind = screen.is_some() && settled && world_in;
+    let world_in = settled && loading.as_deref().is_some_and(waits_over);
+    collect_views(&cameras, &mut state.views);
+    let ready = screen.is_some() && world_in && state.views.primary.is_some();
+    match state.hold.begin_frame(screen, ready, now) {
+        HoldStep::Began => state.hold_promoted = state.tracker.counters.promoted,
+        HoldStep::Capped => {
+            let (_, _, below) = state.tracker.tally();
+            warn!("texture streaming: {below} textures still below target after {TEXTURES_HOLD_SECS:.0} s behind the loading screen; going on (they sharpen after it)");
+        }
+        _ => {}
+    }
+    let held = state.hold.busy();
+    let pressed = budget.as_deref().is_some_and(|b| b.pressed);
+    let tight = memory_tight(pressed, ledger.as_deref(), bound.as_deref());
 
     // The sweep: its end, then this frame's shapes. In play a sweep that looked at all its
     // shapes (none, on a loading screen or the main menu, or fewer than a frame's) waits until
     // [`SWEEP_EVERY_SECS`] after its start before the next begins, rather than ending a sweep
-    // and taking the cache's census every frame ([`sweep_due`]); behind the screen one begins
-    // each frame its shapes are all looked at.
-    let due = if behind { state.cursor >= state.list.len() } else { sweep_due(state.cursor, state.list.len(), now, state.swept_at) };
+    // and taking the cache's census every frame ([`sweep_due`]); while held behind the screen
+    // one begins each frame its shapes are all looked at, and its end is not counted in the
+    // sweeps' figures ([`SweepEnds`]).
+    let due = if held { state.cursor >= state.list.len() } else { sweep_due(state.cursor, state.list.len(), now, state.swept_at) };
     let mut ended = None;
     if due {
         let started = std::time::Instant::now();
@@ -1114,19 +1166,20 @@ fn stream(
         state.tracker.refresh(pairs(&census.streamed), pairs(&census.restore), now);
         state.list = swept.iter().collect();
         state.cursor = 0;
-        state.ends.add(started.elapsed().as_secs_f64());
-        ended = Some(state.tracker.sharpened(now));
+        if held {
+            ended = Some(state.tracker.sharpened(now));
+        } else {
+            state.ends.add(started.elapsed().as_secs_f64());
+        }
     }
     // Without a primary view nothing is looked at and the sweep stands still ([`Views::size`]).
-    // Behind the screen all its shapes are looked at in one frame, and every shape shown
-    // counts as seen: nothing has been drawn yet, and the player may turn at once.
-    collect_views(&cameras, &mut state.views);
+    // While held behind the screen all its shapes are looked at in one frame, and which count
+    // as seen is [`counts_as_seen`]'s.
     if state.views.primary.is_some() {
-        let end = if behind { state.list.len() } else { (state.cursor + ENTITIES_PER_FRAME).min(state.list.len()) };
+        let end = if held { state.list.len() } else { (state.cursor + ENTITIES_PER_FRAME).min(state.list.len()) };
         for &e in &state.list[state.cursor..end] {
             let Ok(((viewed, shown), at, aabb, ordinary, blend, layers)) = shapes.get(e) else { continue };
-            let seen = if behind { shown.get() } else { viewed.get() };
-            if !seen {
+            if !counts_as_seen(viewed.get(), shown.get(), held, tight) {
                 continue;
             }
             let Some(material) = source_material(ordinary, blend).and_then(|h| materials.get(h)) else { continue };
@@ -1151,26 +1204,19 @@ fn stream(
         }
     }
 
-    // The loading screen's wait for the textures ([`Hold`]): one line as it ends.
-    match state.hold.frame(screen, behind, ended, now) {
-        HoldStep::Began => state.hold_promoted = state.tracker.counters.promoted,
-        HoldStep::Clean { secs } => {
-            let (_, _, below) = state.tracker.tally();
-            let n = state.tracker.counters.promoted - state.hold_promoted;
-            info!("texture streaming: {n} textures sharpened behind the loading screen in {:.0} ms, {below} still below target", secs * 1000.0);
-        }
-        HoldStep::Capped => {
-            let (_, _, below) = state.tracker.tally();
-            warn!("texture streaming: {below} textures still below target after {TEXTURES_HOLD_SECS:.0} s behind the loading screen; going on (they sharpen after it)");
-        }
-        HoldStep::Idle | HoldStep::Holding => {}
+    // The hold's end on a clean sweep: one line.
+    if let HoldStep::Clean { secs } = state.hold.after_sweep(ended, now) {
+        let (_, _, below) = state.tracker.tally();
+        let n = state.tracker.counters.promoted - state.hold_promoted;
+        info!("texture streaming: {n} textures sharpened behind the loading screen in {:.0} ms, {below} still below target", secs * 1000.0);
     }
     set_textures_busy(&mut loading, state.hold.busy());
 
-    // The reloads to start: none while the place settles, or behind a screen still waiting
-    // for the world.
-    let pressed = budget.as_deref().is_some_and(|b| b.pressed);
-    let gate = Gate { open: settled && (screen.is_none() || behind), tight: memory_tight(pressed, ledger.as_deref(), bound.as_deref()), behind };
+    // The reloads to start: none while the place settles; behind a screen none before its
+    // hold begins [design: until then the world's own reads (cells, actors, the start's
+    // residents) go first on the read pool, and the place may still be the one left], the
+    // behind-the-screen rules while it is held, play's after it.
+    let gate = Gate { open: settled && (screen.is_none() || (world_in && state.hold.begun())), tight, behind: held };
     for pick in state.tracker.choose(now, gate) {
         let Some((path, usage)) = state.tracker.key_of(pick.key).map(|(p, u)| (p.to_string(), u)) else { continue };
         match cache.reload_at(&path, usage, pick.level, &data, &images, formats.as_deref()) {
@@ -1200,6 +1246,30 @@ fn stream(
             ends.max_us()
         );
         state.ends_at_debug = ends.count;
+    }
+}
+
+/// Whether a loading screen's world's own waits are over, the place having settled (module
+/// notes, **Behind the loading screen**): its cells drawn (`render_busy`, which also holds
+/// Android's drain), the actors in view drawn, its travel gone out, and the start's residents
+/// in view placed under it, or the screen no longer waiting for them (as `missing` names
+/// "actors to place") [design: the hold's reloads are near reads, which must not go ahead
+/// of the residents' model reads on a small read pool].
+fn waits_over(l: &nvf_play::loading::Loading) -> bool {
+    let placing = l.starting() && !l.travelling() && !l.placing_capped() && l.start_actors.is_some_and(|a| a.under_screen && a.left > 0);
+    !l.render_busy && !l.actors_busy && !l.travel_pending() && !placing
+}
+
+/// Whether a shape counts as seen in a sweep: in play, and while memory is tight, one some
+/// view drew last frame (`viewed`, `ViewVisibility`); while held behind a loading screen with
+/// memory to spare, every shape shown (`shown`, `InheritedVisibility`) [design: nothing has
+/// been drawn behind the screen and the player may turn at once; on a card already short no
+/// wider than play, so nothing is promoted there that play would not].
+fn counts_as_seen(viewed: bool, shown: bool, held: bool, tight: bool) -> bool {
+    if held && !tight {
+        shown
+    } else {
+        viewed
     }
 }
 
@@ -1748,72 +1818,155 @@ mod tests {
         matches!(step, HoldStep::Clean { secs: s } if (s - secs).abs() < 1e-9)
     }
 
-    /// The hold begins on the first frame the world is in and ends on the end of a sweep that
-    /// began while held and left nothing; then it is over until the next screen.
+    /// One frame of the hold, both steps: the screen, whether ready, the sweep's end; what
+    /// the frame did (the clean end, else the first step's word).
+    fn frame(h: &mut Hold, screen: Option<(u32, u32)>, ready: bool, swept: Option<bool>, now: f64) -> HoldStep {
+        let first = h.begin_frame(screen, ready, now);
+        match h.after_sweep(swept, now) {
+            end @ HoldStep::Clean { .. } => end,
+            _ => first,
+        }
+    }
+
+    /// The hold begins on the first ready frame and ends on the end of a sweep that began
+    /// while held and left nothing; then it is over until the next screen.
     #[test]
     fn the_hold_begins_when_the_world_is_in_and_ends_on_a_clean_sweep() {
         let mut h = Hold::default();
-        assert_eq!(h.frame(SCREEN, false, Some(true), 0.0), HoldStep::Idle, "the world not in");
-        assert!(!h.busy());
-        assert_eq!(h.frame(SCREEN, true, None, 1.0), HoldStep::Began);
+        assert_eq!(frame(&mut h, SCREEN, false, Some(true), 0.0), HoldStep::Idle, "the world not in");
+        assert!(!h.busy() && !h.begun());
+        assert_eq!(frame(&mut h, SCREEN, true, None, 1.0), HoldStep::Began);
+        assert!(h.busy() && h.begun());
+        assert_eq!(frame(&mut h, SCREEN, true, Some(true), 1.1), HoldStep::Holding, "that sweep began before the hold");
+        assert_eq!(frame(&mut h, SCREEN, true, Some(false), 1.2), HoldStep::Holding, "something left");
         assert!(h.busy());
-        assert_eq!(h.frame(SCREEN, true, Some(true), 1.1), HoldStep::Holding, "that sweep began before the hold");
-        assert_eq!(h.frame(SCREEN, true, Some(false), 1.2), HoldStep::Holding, "something left");
-        assert!(h.busy());
-        assert!(clean(h.frame(SCREEN, true, Some(true), 1.3), 0.3));
+        assert!(clean(frame(&mut h, SCREEN, true, Some(true), 1.3), 0.3));
+        assert!(!h.busy() && h.begun(), "over, the gate stays open");
+        assert_eq!(frame(&mut h, SCREEN, true, Some(false), 1.4), HoldStep::Idle, "one hold a screen");
         assert!(!h.busy());
-        assert_eq!(h.frame(SCREEN, true, Some(false), 1.4), HoldStep::Idle, "one hold a screen");
-        assert!(!h.busy());
-        assert_eq!(h.frame(None, false, None, 2.0), HoldStep::Idle);
-        // The next screen arms it again; a sweep beginning with the hold counts.
+        assert_eq!(frame(&mut h, None, false, None, 2.0), HoldStep::Idle);
+        assert!(!h.begun());
+        // The next screen arms it again; a sweep ending on the hold's first frame began
+        // before it, the one beginning then counts.
         let next = Some((2, 1));
-        assert_eq!(h.frame(next, true, Some(false), 5.0), HoldStep::Began);
-        assert!(clean(h.frame(next, true, Some(true), 5.02), 0.02));
+        assert_eq!(frame(&mut h, next, true, Some(true), 5.0), HoldStep::Began);
+        assert!(clean(frame(&mut h, next, true, Some(true), 5.02), 0.02));
     }
 
     #[test]
     fn the_hold_ends_at_its_cap() {
         let mut h = Hold::default();
-        assert_eq!(h.frame(SCREEN, true, None, 10.0), HoldStep::Began);
-        assert_eq!(h.frame(SCREEN, true, Some(false), 10.0 + TEXTURES_HOLD_SECS - 0.01), HoldStep::Holding);
-        assert_eq!(h.frame(SCREEN, true, Some(false), 10.0 + TEXTURES_HOLD_SECS), HoldStep::Capped);
+        assert_eq!(frame(&mut h, SCREEN, true, None, 10.0), HoldStep::Began);
+        assert_eq!(frame(&mut h, SCREEN, true, Some(false), 10.0 + TEXTURES_HOLD_SECS - 0.01), HoldStep::Holding);
+        assert_eq!(frame(&mut h, SCREEN, true, Some(true), 10.0 + TEXTURES_HOLD_SECS), HoldStep::Capped, "the cap, even on a clean end");
         assert!(!h.busy());
-        assert_eq!(h.frame(SCREEN, true, Some(false), 20.0), HoldStep::Idle);
+        assert_eq!(frame(&mut h, SCREEN, true, Some(false), 20.0), HoldStep::Idle);
     }
 
-    /// Never held with no screen up or before the world is in; a frame that is not ready sets
-    /// the hold back to wait, its time too, and the screen it ends for another reason leaves
-    /// it not busy.
+    /// Frames not ready in between are not held and break the sweep under way, but the cap
+    /// counts from the first ready frame: waits that come and go cannot hold a screen past it.
+    #[test]
+    fn a_flapping_wait_does_not_restart_the_cap() {
+        let mut h = Hold::default();
+        assert_eq!(frame(&mut h, SCREEN, true, Some(false), 1.0), HoldStep::Began);
+        for (i, now) in [1.5, 2.5, 3.5].into_iter().enumerate() {
+            assert_eq!(frame(&mut h, SCREEN, false, Some(false), now), HoldStep::Idle, "the place unsettled again ({i})");
+            assert!(!h.busy(), "not held while not ready");
+            assert_eq!(frame(&mut h, SCREEN, true, None, now + 0.2), HoldStep::Holding, "held again, not begun again");
+            assert!(h.busy());
+        }
+        assert_eq!(frame(&mut h, SCREEN, false, None, 3.9), HoldStep::Idle);
+        assert_eq!(frame(&mut h, SCREEN, false, None, 1.0 + TEXTURES_HOLD_SECS), HoldStep::Capped, "at the cap, ready or not");
+        assert!(!h.busy());
+        assert_eq!(frame(&mut h, SCREEN, true, Some(true), 5.0), HoldStep::Idle, "over for this screen");
+    }
+
+    /// A sweep counts only if it began on a ready frame and every frame since was ready.
+    #[test]
+    fn a_sweep_broken_by_a_frame_not_ready_does_not_end_the_hold() {
+        let mut h = Hold::default();
+        frame(&mut h, SCREEN, true, Some(false), 1.0);
+        assert_eq!(frame(&mut h, SCREEN, false, None, 1.1), HoldStep::Idle);
+        assert_eq!(frame(&mut h, SCREEN, true, Some(true), 1.2), HoldStep::Holding, "that sweep spanned a frame not ready");
+        assert!(clean(frame(&mut h, SCREEN, true, Some(true), 1.3), 0.3));
+    }
+
+    /// Never held with no screen up or before the world is in, and not after the screen
+    /// comes down.
     #[test]
     fn the_hold_is_never_busy_without_a_screen_or_the_world() {
         let mut h = Hold::default();
-        assert_eq!(h.frame(None, true, Some(true), 0.0), HoldStep::Idle, "no screen");
+        assert_eq!(frame(&mut h, None, true, Some(true), 0.0), HoldStep::Idle, "no screen");
         assert!(!h.busy());
-        assert_eq!(h.frame(SCREEN, true, None, 1.0), HoldStep::Began);
-        assert_eq!(h.frame(SCREEN, false, None, 2.5), HoldStep::Idle, "the place unsettled again");
+        assert_eq!(frame(&mut h, SCREEN, false, None, 0.5), HoldStep::Idle, "the world not in");
         assert!(!h.busy());
-        assert_eq!(h.frame(SCREEN, true, None, 4.0), HoldStep::Began, "begun again");
-        assert_eq!(h.frame(SCREEN, true, Some(false), 4.0 + TEXTURES_HOLD_SECS - 0.1), HoldStep::Holding, "the cap counts from the new beginning");
-        assert_eq!(h.frame(SCREEN, true, Some(false), 4.0 + TEXTURES_HOLD_SECS), HoldStep::Capped);
-        // A screen that comes down while held.
-        let mut h = Hold::default();
-        h.frame(SCREEN, true, None, 1.0);
-        assert_eq!(h.frame(None, false, None, 1.1), HoldStep::Idle);
-        assert!(!h.busy());
+        frame(&mut h, SCREEN, true, None, 1.0);
+        assert_eq!(frame(&mut h, None, false, None, 1.1), HoldStep::Idle, "the screen came down while held");
+        assert!(!h.busy() && !h.begun());
     }
 
-    /// A travel gone out under the screen that is up (the start's) is a new wait: the hold is
+    /// No primary view (a minimised window, the menu's cameras off): nothing can be sized, so
+    /// the frame is not ready and the screen gains nothing.
+    #[test]
+    fn no_primary_view_no_hold() {
+        let ready = |l: &nvf_play::loading::Loading, settled: bool, views: &Views| l.active() && settled && waits_over(l) && views.primary.is_some();
+        let screen = nvf_play::loading::Loading::starting_for_test(true);
+        let none = Views::default();
+        let one = Views { primary: Some(perspective_view(Vec3::ZERO, RenderLayers::default())), others: Vec::new() };
+        assert!(ready(&screen, true, &one));
+        assert!(!ready(&screen, true, &none));
+        let mut h = Hold::default();
+        for i in 0..5 {
+            assert_eq!(frame(&mut h, SCREEN, ready(&screen, true, &none), Some(true), f64::from(i)), HoldStep::Idle);
+            assert!(!h.busy());
+        }
+    }
+
+    /// The world's own waits behind a screen, the start's residents among them: over when
+    /// none is left to place, when they are drawn after the screen, or with none at all.
+    #[test]
+    fn the_hold_waits_for_the_starts_residents() {
+        use nvf_play::loading::{Loading, StartActors};
+        let with = |set: &dyn Fn(&mut Loading)| {
+            let mut l = Loading::starting_for_test(false);
+            set(&mut l);
+            l
+        };
+        let start = |left: usize, under_screen: bool| with(&|l| l.start_actors = Some(StartActors { placed: 3, left, under_screen, drawing: true }));
+        assert!(waits_over(&Loading::starting_for_test(false)), "no residents");
+        assert!(!waits_over(&start(2, true)), "two in view still to place");
+        assert!(waits_over(&start(0, true)), "all placed");
+        assert!(waits_over(&start(2, false)), "drawn after the screen (test aid)");
+        assert!(!waits_over(&with(&|l| l.render_busy = true)));
+        assert!(!waits_over(&with(&|l| l.actors_busy = true)));
+    }
+
+    /// Behind the screen every shape shown counts, with memory to spare; while memory is
+    /// tight, and in play, only those some view drew.
+    #[test]
+    fn what_counts_as_seen_behind_the_screen_and_in_play() {
+        // (viewed, shown) of a shape behind the player, shown but not drawn.
+        assert!(counts_as_seen(false, true, true, false), "held, memory to spare");
+        assert!(!counts_as_seen(false, true, true, true), "held, memory tight: as in play");
+        assert!(!counts_as_seen(false, true, false, false), "in play");
+        assert!(counts_as_seen(true, true, true, true) && counts_as_seen(true, true, false, true), "drawn: seen either way");
+        assert!(!counts_as_seen(false, false, true, false), "hidden");
+    }
+
+    /// A travel gone out under the same screen (the start's) is a new wait: the hold is
     /// armed again, over or not.
     #[test]
     fn a_travel_under_the_same_screen_arms_the_hold_again() {
         let mut h = Hold::default();
-        h.frame(SCREEN, true, Some(false), 1.0);
-        assert!(clean(h.frame(SCREEN, true, Some(true), 1.1), 0.1));
+        frame(&mut h, SCREEN, true, Some(false), 1.0);
+        frame(&mut h, SCREEN, true, Some(false), 1.05);
+        assert!(clean(frame(&mut h, SCREEN, true, Some(true), 1.1), 0.1));
         let travelled = Some((1, 1));
-        assert_eq!(h.frame(travelled, false, None, 1.2), HoldStep::Idle, "the destination still loading");
-        assert_eq!(h.frame(travelled, true, None, 3.0), HoldStep::Began);
+        assert_eq!(frame(&mut h, travelled, false, None, 1.2), HoldStep::Idle, "the destination still loading");
+        assert!(!h.begun(), "the gate shut again behind the screen");
+        assert_eq!(frame(&mut h, travelled, true, None, 3.0), HoldStep::Began);
         assert!(h.busy());
-        assert_eq!(h.frame(Some((1, 2)), true, None, 3.1), HoldStep::Began, "armed again while held");
+        assert_eq!(frame(&mut h, Some((1, 2)), true, None, 3.1), HoldStep::Began, "armed again while held");
     }
 
     #[test]
