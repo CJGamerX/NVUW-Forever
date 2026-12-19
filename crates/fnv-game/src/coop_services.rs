@@ -82,6 +82,9 @@ pub const DOCTOR_RUN: f32 = 30.0;
 /// activation: the animation of its handle ends, then the panel activates its door
 /// [design: room for a panel's handle animation, a few seconds in the original game].
 pub const PANEL_RUN: f32 = 10.0;
+/// Seconds a guest's game runs the script of a campfire or a workbench it used: long enough
+/// to read the box's button, the menu then stays the guest's own [design].
+pub const MENU_RUN: f32 = 120.0;
 
 /// The masters' (and any mod's) doctors, found once from the data.
 #[derive(Debug, Default)]
@@ -525,11 +528,13 @@ impl Game<'_> {
             return;
         }
         let Some(script) = self.ref_script(target) else { return };
-        if !self.data.script(script).is_some_and(|u| u.game_mode_activates_link_with_player()) {
+        let menu = self.party_own_menu_script(script);
+        if !menu && !self.data.script(script).is_some_and(|u| u.game_mode_activates_link_with_player()) {
             return;
         }
-        tracing::info!("co-op: this guest set {}'s panel script going: it runs here for {PANEL_RUN} s", self.data.name(target));
-        self.guest_own_refs.insert(target, PANEL_RUN);
+        let run = if menu { MENU_RUN } else { PANEL_RUN };
+        tracing::info!("co-op: this guest set {}'s script going: it runs here for {run} s", self.data.name(target));
+        self.guest_own_refs.insert(target, run);
     }
 
     /// A guest's: the references of [`Game::guest_own_refs`] whose scripts run this frame,
