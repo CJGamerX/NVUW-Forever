@@ -129,7 +129,11 @@ pub struct Jip2State {
     pub velocity_time: f64,
     /// Engine-synced physics velocities for characters (game units/s, world axes),
     /// preferred over frame-to-frame position diffs by actor velocity getters [design].
+    /// The engine fills it each frame for the actors in `velocity_asked` only.
     pub phys_velocity: HashMap<FormId, [f32; 3]>,
+    /// The actors a velocity getter has asked about (`Game::actor_velocity`): the ones the
+    /// engine syncs into `phys_velocity`, so a frame no script asks costs nothing [design].
+    pub velocity_asked: HashSet<FormId>,
     /// Monotonic frame counter advanced once per `Game::expire_aux_timers` tick for
     /// frame-counting aux timers (`flags & 4 == 0`) [design].
     pub aux_timer_frames: u64,
@@ -206,15 +210,25 @@ impl Game<'_> {
         direct.is_some_and(|s| s.contains(&k)) || inherited.is_some_and(|s| s.contains(&k))
     }
 
-    /// An actor's current world-space velocity (game units/s): the engine's synced
-    /// physics velocity (`jip2.phys_velocity`) when present, otherwise the frame-to-frame
+    /// An actor's current world-space velocity (game units/s): the physics velocity
+    /// ([`Game::phys_actor_velocity`]) when there is one, otherwise the frame-to-frame
     /// position difference fallback (`jip2.velocity`, tracked from the first query).
+    /// Marks `a` as asked about, so the engine syncs its velocity from then on.
     pub fn actor_velocity(&mut self, a: FormId) -> [f32; 3] {
-        if let Some(&v) = self.jip2.phys_velocity.get(&a) {
+        self.jip2.velocity_asked.insert(a);
+        if let Some(v) = self.phys_actor_velocity(a) {
             return v;
         }
         let here = self.ref_pos_rot(a).map(|p| p.0).unwrap_or([0.0; 3]);
         self.jip2.velocity.entry(a).or_insert((here, [0.0; 3])).1
+    }
+
+    /// An actor's physics velocity (game units/s, world axes): the one the engine synced
+    /// this frame (`jip2.phys_velocity`), else the lent physics answerer's
+    /// (`crate::phys_ask`, the first question about an actor in a script tick); `None`
+    /// headless or for an actor with no character.
+    pub fn phys_actor_velocity(&self, a: FormId) -> Option<[f32; 3]> {
+        self.jip2.phys_velocity.get(&a).copied().or_else(|| crate::phys_ask::velocity(a).flatten())
     }
 
     /// GetActorVelocity's followed actors move on (`Game::tick`).

@@ -427,3 +427,34 @@ fn actor_velocity_getters_prefer_phys_velocity_over_position_diff() {
     g.jip2.phys_velocity.remove(&FormId::PLAYER_REF);
     assert!((n(&mut g, "player.GetActorVelocity X") - 900.0).abs() < 1e-4);
 }
+
+/// The engine's physics, lent for a script tick: the player's character velocity only.
+struct PlayerMoving;
+impl fnv_game::phys_ask::PhysAsk for PlayerMoving {
+    fn view(&self, _r: FormId) -> Option<fnv_game::nvse_jip13::PhysView> {
+        None
+    }
+    fn velocity(&self, r: FormId) -> Option<[f32; 3]> {
+        (r == FormId::PLAYER_REF).then_some([120.0, -45.0, 60.0])
+    }
+}
+
+#[test]
+fn actor_velocity_first_question_is_answered_by_the_lent_physics_and_marks_the_actor_asked() {
+    // #8370: the engine syncs `phys_velocity` only for actors a getter asked about; the
+    // first question about one is answered by the lent physics at once. Made-up values.
+    let f = fixture();
+    let mut g = game(&f);
+    g.tick();
+    assert!(g.jip2.velocity_asked.is_empty());
+    assert!(g.jip2.phys_velocity.is_empty());
+    let x = fnv_game::phys_ask::with_phys(&PlayerMoving, || n(&mut g, "player.GetActorVelocity X"));
+    assert!((x - 120.0).abs() < 1e-4);
+    let z = fnv_game::phys_ask::with_phys(&PlayerMoving, || n(&mut g, "player.GetActorVelocity Z"));
+    assert!((z - 60.0).abs() < 1e-4);
+    assert!(g.jip2.velocity_asked.contains(&FormId::PLAYER_REF), "the engine syncs it from now on");
+    // A value the engine synced this frame wins over the lent answer.
+    g.jip2.phys_velocity.insert(FormId::PLAYER_REF, [10.0, 20.0, 30.0]);
+    let y = fnv_game::phys_ask::with_phys(&PlayerMoving, || n(&mut g, "player.GetActorVelocity Y"));
+    assert!((y - 20.0).abs() < 1e-4);
+}

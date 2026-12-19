@@ -39,6 +39,15 @@ impl fnv_game::phys_ask::PhysAsk for PhysAnswer<'_, '_> {
         p.world.update_queries_no_hitvol();
         view_of(&mut p, r)
     }
+
+    fn velocity(&self, r: FormId) -> Option<[f32; 3]> {
+        let p = self.0.try_borrow().ok()?;
+        if r == FormId::PLAYER_REF {
+            p.player_velocity()
+        } else {
+            p.npc_velocity(r.0)
+        }
+    }
 }
 
 pub struct JipPhysicsPlugin;

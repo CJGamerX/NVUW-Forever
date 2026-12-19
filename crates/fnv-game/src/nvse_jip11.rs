@@ -226,7 +226,7 @@ impl Game<'_> {
         };
         let mult = self.gaps.gravity.get(&actor).copied().unwrap_or(1.0);
         let g_eff = g_base * mult;
-        let vz = if let Some(&v) = self.jip2.phys_velocity.get(&actor) {
+        let vz = if let Some(v) = self.phys_actor_velocity(actor) {
             f64::from(v[2])
         } else if let Some(&(_, v)) = self.jip2.velocity.get(&actor) {
             f64::from(v[2])

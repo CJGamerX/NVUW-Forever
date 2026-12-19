@@ -3447,14 +3447,16 @@ pub(crate) fn run_scripts(
         }
         due.clear();
         // Sync live physics character velocities for GetActorVelocity / GetActorVelocityAlt
-        // / GetLinearVelocity / GetObjectVelocity before console calls, queries, and scripts (#8370).
-        rt.game.jip2.phys_velocity.clear();
-        if let Some(v) = phys.player_velocity() {
-            rt.game.jip2.phys_velocity.insert(FormId::PLAYER_REF, v);
-        }
-        for &r in phys.npcs.keys() {
-            if let Some(v) = phys.npc_velocity(r) {
-                rt.game.jip2.phys_velocity.insert(FormId(r), v);
+        // / GetLinearVelocity / GetObjectVelocity before console calls, queries, and scripts
+        // (#8370): only for the actors a getter has asked about, so a quiet frame costs
+        // nothing; the first question about another is answered by the lent physics
+        // (`fnv_game::phys_ask::velocity`).
+        let j = &mut rt.game.jip2;
+        j.phys_velocity.clear();
+        for &r in &j.velocity_asked {
+            let v = if r == FormId::PLAYER_REF { phys.player_velocity() } else { phys.npc_velocity(r.0) };
+            if let Some(v) = v {
+                j.phys_velocity.insert(r, v);
             }
         }
         with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || {
