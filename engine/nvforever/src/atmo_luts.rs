@@ -451,7 +451,7 @@ fn bake_multiscatter_row(y: usize, row: &mut [Vec3], trans: &[Vec3], dirs: &[Vec
         let mu_s = (x as f32 + 0.5) / ms_w as f32 * 2.0 - 1.0;
         let sun_dir = Vec3::new((1.0 - mu_s * mu_s).max(0.0).sqrt(), mu_s, 0.0);
         let mut l_2nd = Vec3::ZERO;
-        for (ray, ground) in march.chunks_exact(MS_STEPS).zip(&ground) {
+        for (ray, ground) in march.as_chunks::<MS_STEPS>().0.iter().zip(&ground) {
             let mut ray_l = Vec3::ZERO;
             for s in ray {
                 let mu_local_s = (s.p.dot(sun_dir) / s.r.max(1.0)).clamp(-1.0, 1.0);
