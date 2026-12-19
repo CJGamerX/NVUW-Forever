@@ -1966,6 +1966,11 @@ fn step(
         // nothing drawn between steps shifts when a menu opens or closes. (Zeroed, it drew
         // every actor, corpse and moved clutter at its pose before the last step under a
         // menu, and a frame later back where it was.)
+        // A one-frame script velocity override (`SetActorVelocity`) queued for the
+        // player or an actor is for a frame that does not step: dropped, so it does not
+        // fire on the first frame after the menu closes (#8370) [design].
+        phys.player_script_vel.clear();
+        clear_npc_script_vel(&mut phys.npcs);
         return;
     }
     // Measuring: the frame's time, always, for the physics rate's guard (`PhysRate`); with
@@ -2428,10 +2433,14 @@ fn step(
     let _after = info_span!("phys::after").entered();
     if n > 0 {
         intent.jump = false;
-        if playing {
-            p.player_script_vel.clear();
-        }
         clear_npc_script_vel(&mut p.npcs);
+    }
+    // The player's override, as the actors': gone after a stepped frame, and not kept
+    // through a frame the player does not move in (its own menu while the world goes on
+    // in a co-op game), so a `SetActorVelocity` from MenuMode never fires when the menu
+    // closes (#8370) [design].
+    if n > 0 || !playing {
+        p.player_script_vel.clear();
     }
     if let Some(from) = lunge.from.filter(|_| !lunge.carrying) {
         lunge.from = None;
@@ -3157,6 +3166,60 @@ mod tests {
             let p = app.world().resource::<PhysState>();
             assert_eq!(p.draw_alpha(), before, "{state:?}");
             assert!((before - 0.4).abs() < 1e-5);
+        }
+    }
+
+    /// #8370: a `SetActorVelocity` override queued while a menu is open (the player's and
+    /// an actor's) is dropped on that frame, not carried to the first frame after the menu
+    /// closes. Made-up values.
+    #[test]
+    fn script_velocity_overrides_from_a_menu_do_not_carry_over() {
+        for state in [PlayState::Menu, PlayState::Dialogue, PlayState::Loading] {
+            let mut app = App::new();
+            let player = Player { heading: 0.0, pitch: 0.0, eye_height: 120.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+            let mut phys = PhysState::default();
+            let ch = phys.world.add_character(FormId::PLAYER_REF.0, fnv_phys::CharacterParams::default(), [0.0, 0.0, 10.0]);
+            phys.player = Some(ch);
+            let npc_id = 0x7701;
+            let npc_ch = phys.world.add_character(npc_id, fnv_phys::CharacterParams::default(), [100.0, 0.0, 10.0]);
+            let standing_height = npc_ch.params.height;
+            phys.npcs.insert(
+                npc_id,
+                crate::phys::NpcBody {
+                    prev_feet: npc_ch.feet,
+                    ch: npc_ch,
+                    velocity: [0.0; 2],
+                    script_vel: crate::phys::ScriptVelocity::default(),
+                    jump: false,
+                    sink: 0.0,
+                    lift: Default::default(),
+                    standing_height,
+                    sneak_crouch: false,
+                },
+            );
+            assert!(phys.apply_script_velocity(FormId::PLAYER_REF.0, [Some(240.0), None, Some(130.0)]));
+            assert!(phys.apply_script_velocity(npc_id, [None, Some(-60.0), None]));
+            app.insert_resource(State::new(state))
+                .insert_resource(crate::script_draw::tests::play_over(&[]))
+                .insert_resource(SPEEDS)
+                .insert_resource(player)
+                .insert_resource(phys)
+                .init_resource::<Time>()
+                .init_resource::<MoveIntent>()
+                .init_resource::<Status>()
+                .init_resource::<crate::furniture::PlayerSeat>()
+                .init_resource::<NoClip>()
+                .init_resource::<Lunge>()
+                .init_resource::<crate::inertia::MovementInertia>()
+                .add_message::<crate::rumble::Landed>()
+                .add_message::<crate::falls::Fell>()
+                .add_message::<jump_event::JumpStarted>()
+                .add_systems(Update, step);
+            app.update();
+            let p = app.world().resource::<PhysState>();
+            assert!(p.player_script_vel.is_empty(), "{state:?}: the player's override is dropped");
+            assert!(p.npcs[&npc_id].script_vel.is_empty(), "{state:?}: the actor's override is dropped");
+            assert_eq!(p.player.as_ref().unwrap().vertical_speed, 0.0, "{state:?}: nothing applied");
         }
     }
 

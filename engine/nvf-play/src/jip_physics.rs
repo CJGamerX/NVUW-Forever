@@ -49,11 +49,29 @@ impl Plugin for JipPhysicsPlugin {
     }
 }
 
-fn apply(script: Option<ResMut<ScriptState>>, phys: Option<ResMut<PhysState>>, mut knocks: MessageWriter<Knockback>, mut gravity: Local<Option<[f32; 3]>>) {
+/// Whether a `SetActorVelocity` override for `r` asked for in this frame is dropped: the
+/// player's when the frame is not `Playing` (the player does not move in a menu), an
+/// actor's when the world does not step (`crate::coop_hold::world_goes_on`). The
+/// override is for the next stepped frame; one asked for in MenuMode would otherwise
+/// fire on the first frame after the menu closes (#8370) [design].
+fn drops_actor_velocity(r: FormId, state: crate::PlayState, hold: crate::coop_hold::CoopHold) -> bool {
+    if r == FormId::PLAYER_REF {
+        state != crate::PlayState::Playing
+    } else {
+        !crate::coop_hold::world_goes_on(state, hold)
+    }
+}
+
+/// The frame's state for [`drops_actor_velocity`] (an app without a `PlayState`: playing).
+type FrameState<'w> = (Option<Res<'w, State<crate::PlayState>>>, Option<Res<'w, crate::coop_hold::CoopHold>>);
+
+fn apply(script: Option<ResMut<ScriptState>>, phys: Option<ResMut<PhysState>>, mut knocks: MessageWriter<Knockback>, mut gravity: Local<Option<[f32; 3]>>, (state, hold): FrameState) {
     let (Some(mut script), Some(mut phys)) = (script, phys) else { return };
     let Some(rt) = script.rt.as_mut() else { return };
     let g = &mut rt.game;
     let p = &mut *phys;
+    let state = state.map_or(crate::PlayState::Playing, |s| *s.get());
+    let hold = hold.as_deref().copied().unwrap_or_default();
     for req in g.take_phys_requests() {
         match req {
             PhysRequest::Velocity { r, body, linvel, angvel } => {
@@ -84,6 +102,10 @@ fn apply(script: Option<ResMut<ScriptState>>, phys: Option<ResMut<PhysState>>, m
                 }
             }
             PhysRequest::ActorVelocity { r, velocity } => {
+                let is_character = r == FormId::PLAYER_REF || p.npcs.contains_key(&r.0);
+                if is_character && drops_actor_velocity(r, state, hold) {
+                    continue;
+                }
                 if !p.apply_script_velocity(r.0, velocity) {
                     for (axis, val) in velocity.into_iter().enumerate() {
                         if let Some(v) = val.and_then(fnv_phys::clamp_char_axis) {
@@ -163,4 +185,31 @@ pub(crate) fn view_of(p: &mut PhysState, r: FormId) -> Option<PhysView> {
     contacts.dedup();
     let grabbable = ch.is_none() && bodies.iter().any(|b| b.dynamic) && p.world.ref_mass(r.0).is_some_and(|m| m <= GRAB_MAX_MASS);
     Some(PhysView { bodies, contacts, grabbable, ground, phantom: false })
+}
+
+#[cfg(test)]
+mod actor_velocity_gate_tests {
+    use super::*;
+    use crate::coop_hold::CoopHold;
+    use crate::PlayState;
+
+    /// A `SetActorVelocity` asked for in a menu never reaches the next stepped frame: the
+    /// player's is dropped in any state but `Playing`, an actor's only while the world
+    /// stands (#8370).
+    #[test]
+    fn menu_time_actor_velocity_is_dropped_for_the_player_and_standing_actors() {
+        let npc = FormId(0x0001_2345);
+        let alone = CoopHold::default();
+        assert!(!drops_actor_velocity(FormId::PLAYER_REF, PlayState::Playing, alone));
+        assert!(!drops_actor_velocity(npc, PlayState::Playing, alone));
+        for state in [PlayState::Menu, PlayState::Dialogue, PlayState::Loading] {
+            assert!(drops_actor_velocity(FormId::PLAYER_REF, state, alone), "{state:?}");
+            assert!(drops_actor_velocity(npc, state, alone), "{state:?}");
+        }
+        // Co-op, another player in play: the world goes on behind this player's menu, so
+        // the actors' overrides stay; the player still stands.
+        let others_play = CoopHold::of(&[false], true);
+        assert!(drops_actor_velocity(FormId::PLAYER_REF, PlayState::Menu, others_play));
+        assert!(!drops_actor_velocity(npc, PlayState::Menu, others_play));
+    }
 }
