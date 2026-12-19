@@ -3451,14 +3451,7 @@ pub(crate) fn run_scripts(
         // (#8370): only for the actors a getter has asked about, so a quiet frame costs
         // nothing; the first question about another is answered by the lent physics
         // (`fnv_game::phys_ask::velocity`).
-        let j = &mut rt.game.jip2;
-        j.phys_velocity.clear();
-        for &r in &j.velocity_asked {
-            let v = if r == FormId::PLAYER_REF { phys.player_velocity() } else { phys.npc_velocity(r.0) };
-            if let Some(v) = v {
-                j.phys_velocity.insert(r, v);
-            }
-        }
+        crate::jip_physics::sync_asked_velocities(&mut rt.game.jip2, &phys);
         with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || {
             for c in &console {
                 console_out.push(crate::console::run_call(rt, c));
