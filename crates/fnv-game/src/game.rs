@@ -215,6 +215,8 @@ pub enum InstKey {
     Effect { id: u32 },
     /// A challenge's reward script, run once (`crate::challenges`).
     Challenge { challenge: FormId },
+    /// An ammunition record's impact script (`AMMO` `SCRI`), run once on a hit (`crate::combat`).
+    AmmoImpact { ammo: FormId, target: FormId },
 }
 
 impl InstKey {
@@ -225,6 +227,7 @@ impl InstKey {
             InstKey::Item { holder, item } => format!("item:{item}@{holder}"),
             InstKey::Effect { id } => format!("effect:{id}"),
             InstKey::Challenge { challenge } => format!("challenge:{challenge}"),
+            InstKey::AmmoImpact { ammo, target } => format!("ammo_impact:{ammo}@{target}"),
         }
     }
 }
@@ -3707,6 +3710,7 @@ impl GameSnapshot {
                 InstKey::Item { holder, item } => gone(*holder) || gone(*item),
                 InstKey::Effect { id } => !live.contains(id),
                 InstKey::Challenge { challenge } => gone(*challenge),
+                InstKey::AmmoImpact { ammo, target } => gone(*ammo) || gone(*target),
             };
             !key_gone && !inst.script.is_some_and(&gone)
         });
@@ -11550,6 +11554,7 @@ mod call_context_tests {
             InstKey::Item { holder: FormId(3), item: FormId(4) },
             InstKey::Effect { id: 5 },
             InstKey::Challenge { challenge: FormId(6) },
+            InstKey::AmmoImpact { ammo: FormId(7), target: FormId(8) },
         ] {
             let text = format!("{key:?}");
             assert!(text.len() < 128);
