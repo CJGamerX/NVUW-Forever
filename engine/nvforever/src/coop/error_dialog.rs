@@ -85,6 +85,7 @@ pub(super) struct JoinErrorDialog {
     faces: Option<Faces>,
     dirty: bool,
     closing: bool,
+    just_opened: bool,
 }
 
 impl JoinErrorDialog {
@@ -107,6 +108,7 @@ impl JoinErrorDialog {
         self.logical_lines = lines;
         self.scroll = 0;
         self.closing = false;
+        self.just_opened = true;
         self.dirty = true;
         self.rebuild_wrapped_lines();
     }
@@ -141,6 +143,7 @@ impl JoinErrorDialog {
         }
         self.open = false;
         self.closing = true;
+        self.just_opened = false;
         self.dirty = true;
     }
 }
@@ -225,6 +228,9 @@ fn keys(
 ) {
     let events: Vec<KeyboardInput> = typed.read().cloned().collect();
     if !d.open {
+        return;
+    }
+    if std::mem::take(&mut d.just_opened) {
         return;
     }
     let page = VIEW_LINES as isize - 1;
@@ -615,11 +621,13 @@ mod tests {
         app.update();
         assert!(!app.world().resource::<FormOver>().0, "PreUpdate clears FormOver on the next frame");
 
-        // Re-open and dismiss with Enter typed event.
+        // Re-open and dismiss with Enter typed event on a subsequent frame.
         app.world_mut()
             .resource_mut::<JoinErrorDialog>()
             .show(&JoinError::lobby_full());
         app.world_mut().resource_mut::<FormOver>().0 = true;
+        app.update();
+        assert!(app.world().resource::<JoinErrorDialog>().open);
         app.world_mut()
             .resource_mut::<Messages<KeyboardInput>>()
             .write(KeyboardInput {
@@ -640,6 +648,43 @@ mod tests {
         app.world_mut().spawn((PointerState::Pressed, Act::Ok));
         app.update();
         assert!(!app.world().resource::<JoinErrorDialog>().open);
+    }
+
+    #[test]
+    fn same_frame_enter_does_not_dismiss_on_opening_frame() {
+        let mut coop = Coop::new("Courier".into());
+        coop.start_joining("not-a-code");
+
+        let mut app = App::new();
+        app.insert_resource(coop);
+        app.insert_resource(FormOver(false));
+        app.init_resource::<Messages<KeyboardInput>>();
+        app.init_resource::<Messages<MouseWheel>>();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        add(&mut app);
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+        app.update();
+        assert!(
+            app.world().resource::<JoinErrorDialog>().open,
+            "Enter pressed on the opening frame must not dismiss before draw"
+        );
+        assert!(app.world().resource::<FormOver>().0);
+        assert!(!app.world().resource::<JoinErrorDialog>().just_opened);
+
+        {
+            let mut held = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            held.release(KeyCode::Enter);
+            held.clear_just_pressed(KeyCode::Enter);
+            held.press(KeyCode::Enter);
+        }
+        app.update();
+        assert!(
+            !app.world().resource::<JoinErrorDialog>().open,
+            "Enter on the next frame should dismiss cleanly"
+        );
     }
 
     #[test]
