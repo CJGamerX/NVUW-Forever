@@ -564,9 +564,11 @@ packages.md §2). Wander packages are treated as sandboxes with their own flags
    original's sandbox eats on a seat at all is observer check 113].
 3. Otherwise one of: a seat, an idle marker, a wander. Each kind has a weight that drops
    to zero when the kind was just chosen and grows back by half each time another is;
-   the object just used is not chosen again at once [documented]. Low energy (AIDT
-   energy level) leans towards sitting, high towards idle markers and wandering
-   [documented idea]. The energy is read when the sandbox starts as GetAV Energy reads
+   the object just used is not chosen again at once [documented]. Low energy (the
+   actor's Energy, read as below, plus `fAIEnergyLevelBase`) leans towards sitting, high towards idle
+   markers and wandering [documented idea]; how strongly, by the live
+   `fSandboxEnergyMult*` settings [hypothesis, #5552:
+   docs/spec-notes/sandbox-game-settings.md]. The energy is read when the sandbox starts as GetAV Energy reads
    it: "Use AI Data" templates followed, spawned actors' bases, SetAV/ModAV included;
    50 when neither the AI data nor a script gives one (`Game::energy_level`, #7378)
    [design]. Within a kind nearer objects are likelier [ours]. A seat lasts about
@@ -739,7 +741,7 @@ wait location, the trigger location, the topic, Say To or conversation) and
 |---|---|---|
 | `ToWait` | walks to location 1, if the package has one and the actor is not there | [documented] |
 | `Waiting` | stands, or sits when the wait location is furniture (`settle`, as at the end of a Travel package; since 2026-11-03). Seated it never sets off: it talks from its seat once the target is within the activate distance, and only its head turns while it speaks. Standing: without a trigger location it sets off at once (case 3). With one, it sets off when the target is in it (case 1). With one and a wait radius of 0 it talks as soon as the target is within the activate distance (case 2), and also sets off when the target is in the trigger location | [documented: cases 1 to 3; **hypothesis**: setting off in case 2]; the seated wait: [observed: Benny on his bar stool in the Tops' suite, owner's frame 2026-11-03, packages.md §3; **hypothesis** for other seated waiters] |
-| `Approaching` | walks (runs with Always Run) to where the target is, through doors if need be; the way is planned again when the target has moved 64 units, at most twice a second | [documented: "begin moving towards the target"; the numbers are ours] |
+| `Approaching` | walks (runs with Always Run) to where the target is, through doors if need be; the way is planned again when the target has moved 64 units, at most twice a second. With a trigger location (cases 1 and 2), a target that leaves the actor's space before it gets there (out by a load door) is not followed: the actor goes back to `ToWait` and waits for the trigger again (since 2026-12-15) | [documented: "begin moving towards the target"; the numbers are ours]; not following: [owner report 2026-12-15: with seamless doors Sunny Smiles followed a player who walked out of the Prospector Saloon into Goodsprings, which the original does not; observed: she stood on her spot while the player was elsewhere, spec-notes/packages.md §2; **hypothesis** for every other package with a trigger location] |
 | (start) | within the activate distance it stops: a conversation with the player starts (`Game::force_greet`, the package's topic or GREETING), or the Say To line is said (`Game::say`). A GREETING line with the Goodbye flag opens a conversation too: the force greet holds the player until the line is over (since 2026-10-11; before, it was said without one) | [documented]; the Goodbye greeting: [owner statement 2026-10-11, docs/spec-notes/dialogue.md §5] |
 | `Speaking` | for as long as the conversation lasts, the greeting said without one, or the Say To line (since #7416; before, a Say To package was done as its line started): turns to the target at the standing turn rate (120° a second), unless "No Headtracking" | [documented: they are "forced to look at each other"; observed: Sunny turned from 90° to 178° towards the player; the rate is ours; **hypothesis**: a greeting said without a conversation holds the package for the length of the line; observed: a Say To line holds it, issue #7416, spec-notes/packages.md §3] |
 | `Done` | the conversation is over, or the greeting or Say To line is said: the package's goal is met (`package_goal_met`), so a Must Complete package can be replaced and the end script runs. The actor does not start over while it keeps the package | [documented: Must Complete; ours: no starting over] |
