@@ -683,7 +683,7 @@ pub fn form_folders(top: &[String], load_order: &[String], mut list: impl FnMut(
 /// host's index ([`crate::mod_files::entries_in`], the places
 /// [`crate::mod_files::files_under`] looks in). A folder that is not gives no files, so it
 /// is not looked for: looking for a missing name lists all of `AnimGroupOverride` again to
-/// match it in any case, for each entry [observed: 2026-12-19, a 250-plugin load order
+/// match it in any case, for each entry [observed: 2026-12-19, about 250 plugins
 /// through Mod Organizer 2's virtual folder: 305 of the named folders were missing, 26 ms
 /// each, 7.9 of the 8.9 s the first `RefreshAnimData` took at every load].
 ///
@@ -779,10 +779,9 @@ fn load(g: &Game) -> Vec<FolderEntry> {
     // and priority then hold [design].
     let named: HashSet<String> = known_folders.clone();
     let top = crate::mod_files::entries_in(&root);
+    let list = |plugin: &str| crate::mod_files::entries_in(&format!("{root}\\{plugin}"));
     let mut by_plugin = Vec::new();
-    for (folder, form) in form_folders(&top, &g.data.load_order, |plugin| {
-        crate::mod_files::entries_in(&format!("{root}\\{plugin}"))
-    }) {
+    for (folder, form) in form_folders(&top, &g.data.load_order, list) {
         let key = norm_folder(&folder);
         if named.contains(&key) {
             continue;
