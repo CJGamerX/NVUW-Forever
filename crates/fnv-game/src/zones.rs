@@ -219,7 +219,7 @@ impl<'a> Game<'a> {
             }
         }
         for (r, s) in world.created() {
-            if s.deleted() || !matches!(self.data.sig(s.base), Some(b"NPC_" | b"CREA" | b"LVLN" | b"LVLC")) {
+            if s.deleted() || !matches!(self.data.sig(s.base).as_ref(), Some(b"NPC_" | b"CREA" | b"LVLN" | b"LVLC")) {
                 continue;
             }
             let at = world.level_at_with_zone_lock(r, player_level, lock);

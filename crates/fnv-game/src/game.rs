@@ -6781,8 +6781,8 @@ impl<'a> Game<'a> {
                 self.pinned_actor_picks.clear();
                 self.actor_picks_gen += 1;
             }
-            self.refresh_actor_inventory_sources(true);
             self.pin_loaded_actors();
+            self.refresh_actor_inventory_sources(true);
         }
     }
 
