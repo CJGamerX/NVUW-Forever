@@ -18,7 +18,8 @@
 //!
 //! **Targets.** Each frame [`stream`] looks at [`ENTITIES_PER_FRAME`] of the drawn shapes
 //! with a NIF material (`MeshMaterial3d<NifMaterial>`, and the ground-blend variant through its
-//! source material, `BlendShape`), round-robin; a pass over all of them is a sweep. For a
+//! source material, `BlendShape`), round-robin; a pass over all of them is a sweep, and a
+//! sweep starts no sooner than [`SWEEP_EVERY_SECS`] after the one before started. For a
 //! shape the play camera saw last frame (`ViewVisibility`), its bounding sphere's size on
 //! screen in pixels is [`projected_px`]; each texture of its material then wants the level
 //! whose largest side is about [`TEXELS_PER_PIXEL`] texels per pixel of that size
@@ -115,9 +116,20 @@ pub const DEMOTE_AFTER_SECS: f64 = 10.0;
 /// under that]
 pub const MAX_IN_FLIGHT: usize = 4;
 
-/// Seconds between two sweeps while a sweep finds no shapes. [design: nothing is drawn then,
-/// so nothing is wanted; a quarter second notices the world's first shapes soon enough]
-pub const EMPTY_SWEEP_SECS: f64 = 0.25;
+/// Seconds from one sweep's start to the next one's at least, whatever the number of shapes
+/// (#9021: a place of fewer than [`ENTITIES_PER_FRAME`] shapes ended a sweep, and took the
+/// cache's census, every frame). [design: a target a quarter second old changes nothing
+/// against the half second a promotion waits ([`PROMOTE_AFTER_SECS`]); with no shapes (a
+/// loading screen, the main menu) a quarter second still notices the world's first shapes
+/// soon enough]
+pub const SWEEP_EVERY_SECS: f64 = 0.25;
+
+/// Whether a new sweep starts this frame: the one under way has looked at all `len` of its
+/// shapes (`cursor` is the next) and began, at `swept_at`, at least [`SWEEP_EVERY_SECS`]
+/// before `now`.
+pub fn sweep_due(cursor: usize, len: usize, now: f64, swept_at: f64) -> bool {
+    cursor >= len && now - swept_at >= SWEEP_EVERY_SECS
+}
 
 /// Reloads started per frame at most. [design: spreads the read pool's work and the frame's
 /// cost of asking]
@@ -714,11 +726,11 @@ fn stream(
     let now = real.elapsed_secs_f64();
     let state = &mut *state;
 
-    // The sweep: its end, then this frame's shapes. A sweep that found no shapes (a loading
-    // screen, the main menu) waits [`EMPTY_SWEEP_SECS`] before the next looks again, rather
-    // than ending a sweep and taking the cache's census every frame.
-    let empty_wait = state.list.is_empty() && now - state.swept_at < EMPTY_SWEEP_SECS;
-    if state.cursor >= state.list.len() && !empty_wait {
+    // The sweep: its end, then this frame's shapes. A sweep that looked at all its shapes
+    // (none, on a loading screen or the main menu, or fewer than a frame's) waits until
+    // [`SWEEP_EVERY_SECS`] after its start before the next begins, rather than ending a sweep
+    // and taking the cache's census every frame ([`sweep_due`]).
+    if sweep_due(state.cursor, state.list.len(), now, state.swept_at) {
         let started = std::time::Instant::now();
         state.swept_at = now;
         state.tracker.end_sweep(now);
@@ -1003,6 +1015,22 @@ mod tests {
         t.refresh(none(), none(), 2.0);
         assert!(t.key_of(1).is_some(), "in flight");
         assert!(t.key_of(2).is_none());
+    }
+
+    #[test]
+    fn a_sweep_starts_no_sooner_than_a_quarter_second_after_the_last() {
+        // A small place: 300 shapes, all looked at in the sweep's first frame (at 5.0).
+        assert!(!sweep_due(300, 300, 5.1, 5.0), "all looked at, but too soon");
+        assert!(sweep_due(300, 300, 5.25, 5.0), "a quarter second on");
+        assert!(!sweep_due(120, 300, 9.0, 5.0), "shapes left to look at");
+        // No shapes (a loading screen): the same wait.
+        assert!(!sweep_due(0, 0, 5.2, 5.0));
+        assert!(sweep_due(0, 0, 5.3, 5.0));
+        // The start: no sweep yet (begun at 0), the first comes a quarter second in.
+        assert!(!sweep_due(0, 0, 0.1, 0.0));
+        assert!(sweep_due(0, 0, 0.25, 0.0));
+        // A big place whose sweep took longer than the wait starts the next at once.
+        assert!(sweep_due(50_000, 50_000, 5.6, 5.0));
     }
 
     #[test]
