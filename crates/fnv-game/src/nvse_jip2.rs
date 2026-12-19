@@ -483,11 +483,13 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // Units per second on the axis (none given: the speed), from live physics velocity
         // when synced, otherwise measured frame to frame from the first call on [design].
         // The physics velocity is the character's own, not how far its feet moved over the
-        // frame: the horizontal velocity its last step asked for, or what the world let
-        // through when a wall took more than 5 % of it (`fnv_phys::character`), its vertical
-        // speed, and a pending SetActorVelocity override laid over both. So it can differ
-        // from how far the feet moved: by up to 5 % along a wall, on a frame with no
-        // physics step, or with a pending override not yet stepped.
+        // frame: the horizontal velocity its last step asked for, unless what the world let
+        // through was shorter than 95 % of it, then that (`fnv_phys::character`); its
+        // vertical speed; a pending SetActorVelocity override laid over both. So it can
+        // differ from how the feet moved: when a wall turned the step but let 95 % of its
+        // speed or more through (the direction, and so a single axis, can then differ more
+        // than the speed), on a frame with no physics step, or with an override not yet
+        // stepped.
         "getactorvelocity" => {
             let a = subject.unwrap_or(FormId::PLAYER_REF);
             let v = g.actor_velocity(a);
