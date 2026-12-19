@@ -172,7 +172,7 @@ const STAMP_FILE: &str = "build.txt";
 const WARMING_FILE: &str = "warming";
 
 /// This build, as the cache folder's stamp says it: NVForever's build (the version, a
-/// nightly's id with it: docs/design/nightly-channel.md Â§3), and its commit when the build
+/// nightly's id with it: docs/design/nightly-channel.md §3), and its commit when the build
 /// carries one. The executable also embeds the Git ref resolved by build.rs.
 fn this_build() -> String {
     build_stamp(nvf_build::commit(), crate::BUILT_FROM.get().copied().flatten())
@@ -448,6 +448,8 @@ impl Plugin for PipelineDiskCachePlugin {
             warming: Some(dir.join(WARMING_FILE)),
             ..default()
         })
+        // Last runs after Update, where Bevy's ExitSystems can emit AppExit. The .after()
+        // constraint only applies within Last and adds no ordering across schedules.
         .add_systems(Last, (note_screen_end, save_when_quiet, end_warming).chain().after(bevy::window::ExitSystems));
     }
 }
