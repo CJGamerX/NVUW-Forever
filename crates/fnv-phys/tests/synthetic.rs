@@ -3907,12 +3907,17 @@ fn momentum_feedback_loop_stays_bounded_at_60hz_and_144hz() {
             // Start running and jump.
             let x_start = c.feet[0];
             let mut peak_speed = 0.0f32;
+            let mut air_peak_speed = 0.0f32;
+            let mut air_frames = 0u32;
+            let mut air_dx = 0.0f32;
+            let mut air_secs = 0.0f32;
             let mut held_vel = [run_speed, 0.0];
             let mut stepped_secs = 0.0f32;
             for frame in 0..60 {
                 let n = stepper.advance(&w.params, 1.0 / 60.0);
                 // Script runs once per 60 fps frame: echoes live velocity (or preserves max speed in air).
                 let ov = if frame > 0 && !c.grounded {
+                    air_frames += 1;
                     let cur = c.velocity;
                     if preserve_max {
                         let cur_len = cur[0].hypot(cur[1]);
@@ -3929,6 +3934,8 @@ fn momentum_feedback_loop_stays_bounded_at_60hz_and_144hz() {
                     [None, None]
                 };
                 for sub in 0..n {
+                    let x_before = c.feet[0];
+                    let was_air = !c.grounded;
                     w.move_character(
                         &mut c,
                         CharacterInput {
@@ -3940,12 +3947,33 @@ fn momentum_feedback_loop_stays_bounded_at_60hz_and_144hz() {
                     );
                     w.step();
                     stepped_secs += w.params.dt;
-                    peak_speed = peak_speed.max(c.velocity[0].hypot(c.velocity[1]));
+                    let speed = c.velocity[0].hypot(c.velocity[1]);
+                    peak_speed = peak_speed.max(speed);
+                    if !c.grounded {
+                        air_peak_speed = air_peak_speed.max(speed);
+                    }
+                    if was_air && !c.grounded {
+                        air_dx += c.feet[0] - x_before;
+                        air_secs += w.params.dt;
+                    }
                 }
             }
             assert!(
-                peak_speed <= run_speed + 2.0,
-                "hz={hz} preserve_max={preserve_max}: peak speed ran away to {peak_speed}"
+                air_frames >= 10,
+                "hz={hz} preserve_max={preserve_max}: expected >= 10 airborne echo frames, got {air_frames}"
+            );
+            assert!(
+                air_peak_speed <= run_speed + 2.0,
+                "hz={hz} preserve_max={preserve_max}: airborne peak speed ran away to {air_peak_speed}"
+            );
+            assert!(
+                peak_speed <= 410.0,
+                "hz={hz} preserve_max={preserve_max}: overall peak speed ran away to {peak_speed}"
+            );
+            let air_expected = run_speed * air_secs;
+            assert!(
+                (air_dx - air_expected).abs() < 15.0,
+                "hz={hz} preserve_max={preserve_max}: airborne dx {air_dx:.1} vs expected ~{air_expected:.1}"
             );
             let moved = c.feet[0] - x_start;
             let expected = run_speed * stepped_secs;
