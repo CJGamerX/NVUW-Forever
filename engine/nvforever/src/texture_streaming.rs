@@ -20,8 +20,16 @@
 //! with a NIF material (`MeshMaterial3d<NifMaterial>`, and the ground-blend variant through its
 //! source material, `BlendShape`), round-robin; a pass over all of them is a sweep, and a
 //! sweep starts no sooner than [`SWEEP_EVERY_SECS`] after the one before started. For a
-//! shape the play camera saw last frame (`ViewVisibility`), its bounding sphere's size on
-//! screen in pixels is [`projected_px`]; each texture of its material then wants the level
+//! shape some view drew last frame (`ViewVisibility`), its bounding sphere's size in pixels
+//! is the largest over the 3D views that draw it ([`Views::size`], #9019) [design]: the
+//! primary view, the play camera ([`primary_camera`]: the player's, else the active 3D
+//! camera drawn last), counts every such shape, as before; any other active 3D camera (a
+//! game table's, Caravan's, a terminal's or lock's, the 3D scope lens's world view) counts
+//! a shape only when their render layers meet and the shape's sphere is in its frustum. The
+//! water mirror's and the scene cube's cameras are left out: they draw the main view's world
+//! for it (as world.rs `note_other_cameras`). A perspective view's size is [`projected_px`],
+//! an orthographic one's [`ortho_px`]; a view whose eye is inside the sphere makes it the
+//! floor. Each texture of the shape's material then wants the level
 //! whose largest side is about [`TEXELS_PER_PIXEL`] texels per pixel of that size
 //! ([`wanted_level`]), clamped to the texture's own range. [design: a deliberately crude first
 //! rule: a texture usually wraps its object about once, so the object's size on screen stands
@@ -48,7 +56,8 @@
 //! under the same handle, materials pointed at it by nvf-assets `texture/view_swap.rs`).
 //! A debug line every [`DEBUG_EVERY_SECS`] and a summary at exit (`texture streaming: N
 //! promoted, M demoted, ...`) say what it did; both also say how many sweeps ended and what
-//! their ends cost ([`SweepEnds`], #9021).
+//! their ends cost ([`SweepEnds`], #9021), and the exit how many promotions a view other than
+//! the primary wanted (`Counters::promoted_by_other`, #9019), when any did.
 //!
 //! **The run's state is fixed at the start** ([`wanted`]), as the Texture size row's: the test
 //! aid `NVF_TEXTURE_STREAMING` (`1` on, `0` off) when set, else the row's saved value in
@@ -67,8 +76,8 @@
 //! works there]
 
 use crate::memory_budget::MemoryBudget;
-use bevy::camera::primitives::Aabb;
-use bevy::camera::visibility::ViewVisibility;
+use bevy::camera::primitives::{Aabb, Frustum, Sphere as BoundingSphere};
+use bevy::camera::visibility::{RenderLayers, ViewVisibility, DEFAULT_LAYERS};
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use nvf_assets::nif_surface_blend::{source_material, BlendShape};
@@ -251,6 +260,96 @@ pub fn projected_px(radius: f32, distance: f32, fov_y: f32, viewport_h: f32) -> 
     Some(radius * 2.0 * viewport_h / (2.0 * distance * tan.max(f32::EPSILON)))
 }
 
+/// The size on screen, in pixels, of a bounding sphere of `radius` in an orthographic view
+/// whose view area is `view_h` world units tall over `viewport_h` pixels:
+/// `radius * 2 * viewport_h / view_h`, whatever its distance.
+pub fn ortho_px(radius: f32, view_h: f32, viewport_h: f32) -> f32 {
+    radius * 2.0 * viewport_h / view_h.max(f32::EPSILON)
+}
+
+/// How a view projects.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lens {
+    /// Perspective, by its vertical field of view (radians).
+    Perspective(f32),
+    /// Orthographic, by the height of its view area (world units).
+    Orthographic(f32),
+}
+
+/// A 3D view the shapes' sizes are measured in, as one frame reads its camera (module notes,
+/// **Targets**).
+#[derive(Clone, Debug)]
+pub struct View {
+    /// The eye's position in the world.
+    pub eye: Vec3,
+    pub lens: Lens,
+    /// The height of what it draws into, in pixels.
+    pub viewport_h: f32,
+    /// The layers it draws (the default layer when its camera has none).
+    pub layers: RenderLayers,
+    /// Its frustum, when its camera has one.
+    pub frustum: Option<Frustum>,
+}
+
+impl View {
+    /// The size in pixels of a bounding sphere at `centre` of `radius` in this view (`None`:
+    /// the eye is inside it, [`projected_px`]).
+    pub fn px(&self, centre: Vec3, radius: f32) -> Option<f32> {
+        match self.lens {
+            Lens::Perspective(fov_y) => projected_px(radius, centre.distance(self.eye), fov_y, self.viewport_h),
+            Lens::Orthographic(view_h) => Some(ortho_px(radius, view_h, self.viewport_h)),
+        }
+    }
+
+    /// Whether this view, not the primary one, draws a shape on `layers` whose bounding
+    /// sphere is at `centre` of `radius`: their layers meet and the sphere is in its frustum
+    /// (no frustum: not counted). [design: the primary view counts without this test, as
+    /// before #9019]
+    pub fn draws(&self, layers: &RenderLayers, centre: Vec3, radius: f32) -> bool {
+        self.layers.intersects(layers) && self.frustum.as_ref().is_some_and(|f| f.intersects_sphere(&BoundingSphere { center: centre.into(), radius }, true))
+    }
+}
+
+/// A shape's size over the views that draw it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeSize {
+    /// The largest size in pixels; `None`: some view's eye is inside its sphere (the floor).
+    pub px: Option<f32>,
+    /// The primary view's size alone; `None` when there is no primary view.
+    pub primary: Option<Option<f32>>,
+}
+
+/// One frame's views: the primary (the play camera) and the others that draw shapes.
+#[derive(Debug, Default)]
+pub struct Views {
+    pub primary: Option<View>,
+    pub others: Vec<View>,
+}
+
+impl Views {
+    /// No view to measure in.
+    pub fn is_empty(&self) -> bool {
+        self.primary.is_none() && self.others.is_empty()
+    }
+
+    /// The size of a shape on `layers` whose bounding sphere is at `centre` of `radius`: the
+    /// largest over the primary view (always counted) and the other views that draw it, an
+    /// eye inside the sphere in any of them winning. `None` when no view counts it.
+    pub fn size(&self, centre: Vec3, radius: f32, layers: &RenderLayers) -> Option<ShapeSize> {
+        let primary = self.primary.as_ref().map(|v| v.px(centre, radius));
+        let mut px = primary;
+        for view in self.others.iter().filter(|v| v.draws(layers, centre, radius)) {
+            let p = view.px(centre, radius);
+            px = Some(match px {
+                None => p,
+                Some(None) => None,
+                Some(Some(a)) => p.map(|b| a.max(b)),
+            });
+        }
+        px.map(|px| ShapeSize { px, primary })
+    }
+}
+
 /// The blurriest level a texture of `file_levels` levels with floor `floor` may be at.
 fn blurriest(floor: u32, file_levels: u32) -> u32 {
     file_levels.saturating_sub(MIN_LEVELS).max(floor)
@@ -303,8 +402,13 @@ struct Tracked {
     /// The sharpest level wanted in the sweep under way, and the largest size on screen seen.
     sweep: Option<u32>,
     sweep_px: f32,
+    /// The sharpest level the primary view alone wanted in the sweep under way.
+    sweep_primary: Option<u32>,
     /// The last whole sweep's largest size on screen (orders promotions).
     px: f32,
+    /// The last whole sweep's target came from a view other than the primary: sharper than
+    /// the primary alone wanted, or the primary did not count the texture's shapes.
+    by_other: bool,
     /// Since when the target has been sharper, or blurrier, than the level loaded.
     sharper_since: Option<f64>,
     blurrier_since: Option<f64>,
@@ -317,7 +421,21 @@ struct Tracked {
 
 impl Tracked {
     fn new(info: Info, restore: bool) -> Self {
-        Tracked { loaded: info.top_level, info, target: None, sweep: None, sweep_px: 0.0, px: 0.0, sharper_since: None, blurrier_since: None, last_reload: None, failed_at: None, restore }
+        Tracked {
+            loaded: info.top_level,
+            info,
+            target: None,
+            sweep: None,
+            sweep_px: 0.0,
+            sweep_primary: None,
+            px: 0.0,
+            by_other: false,
+            sharper_since: None,
+            blurrier_since: None,
+            last_reload: None,
+            failed_at: None,
+            restore,
+        }
     }
 
     /// Start or stop the two timers from the target and the level loaded.
@@ -361,6 +479,8 @@ struct InFlight {
     kind: Kind,
     /// When its target first became sharper than the level loaded (promotions).
     wanted_since: Option<f64>,
+    /// A promotion a view other than the primary wanted ([`Tracked::by_other`]).
+    by_other: bool,
 }
 
 /// What may be started this frame.
@@ -382,6 +502,8 @@ pub struct Counters {
     /// Promotions' waits from wanted to drawn, added up (seconds), and how many.
     pub wait_secs: f64,
     pub waits: u64,
+    /// Promotions a view other than the primary wanted (#9019).
+    pub promoted_by_other: u64,
 }
 
 /// The streamer's decisions, as pure functions of time and this state (the Bevy system
@@ -419,19 +541,35 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
         }
     }
 
-    /// A shape seen in the sweep under way uses texture `key` at `px` pixels on screen
-    /// ([`projected_px`]; `None`: the camera is inside it). Textures not followed are ignored.
+    /// A shape seen in the sweep under way uses texture `key` at `px` pixels on screen in the
+    /// primary view alone ([`projected_px`]; `None`: the camera is inside it). Textures not
+    /// followed are ignored. (The tests' shorthand for [`Self::see_sized`].)
+    #[cfg(test)]
     pub fn see(&mut self, key: K, px: Option<f32>) {
+        self.see_sized(key, ShapeSize { px, primary: Some(px) });
+    }
+
+    /// A shape seen in the sweep under way uses texture `key` at `size` over the views that
+    /// draw it ([`Views::size`]). Textures not followed are ignored.
+    pub fn see_sized(&mut self, key: K, size: ShapeSize) {
         let Some(t) = self.tracked.get_mut(&key) else { return };
-        let level = wanted_level(px, t.info.file_side, t.info.floor, t.info.file_levels);
+        let (side, floor, levels) = (t.info.file_side, t.info.floor, t.info.file_levels);
+        let want = |px: Option<f32>| wanted_level(px, side, floor, levels);
+        let level = want(size.px);
+        let primary = size.primary.map(want);
         t.sweep = Some(t.sweep.map_or(level, |l| l.min(level)));
-        t.sweep_px = t.sweep_px.max(px.unwrap_or(f32::INFINITY));
+        if let Some(p) = primary {
+            t.sweep_primary = Some(t.sweep_primary.map_or(p, |l| l.min(p)));
+        }
+        t.sweep_px = t.sweep_px.max(size.px.unwrap_or(f32::INFINITY));
     }
 
     /// A sweep ended: each texture's sharpest wanted level becomes its target (its blurriest
     /// level when no seen shape used it), and the next sweep starts empty.
     pub fn end_sweep(&mut self, now: f64) {
         for t in self.tracked.values_mut() {
+            let primary = t.sweep_primary.take();
+            t.by_other = t.sweep.is_some_and(|s| primary.is_none_or(|p| s < p));
             t.target = Some(t.sweep.take().unwrap_or_else(|| blurriest(t.info.floor, t.info.file_levels)));
             t.px = std::mem::take(&mut t.sweep_px);
             t.observe(now);
@@ -482,7 +620,7 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
     pub fn started(&mut self, pick: &Pick<K>, now: f64) {
         let Some(t) = self.tracked.get_mut(&pick.key) else { return };
         t.last_reload = Some(now);
-        self.in_flight.insert(pick.key, InFlight { kind: pick.kind, wanted_since: t.sharper_since });
+        self.in_flight.insert(pick.key, InFlight { kind: pick.kind, wanted_since: t.sharper_since, by_other: pick.kind == Kind::Promote && t.by_other });
     }
 
     /// The cache refused a pick's reload at `now`: it waits [`MIN_GAP_SECS`] (the next census
@@ -504,6 +642,7 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
                     Kind::Restore => c.restored += 1,
                     Kind::Promote => {
                         c.promoted += 1;
+                        c.promoted_by_other += u64::from(flight.by_other);
                         if let Some(since) = flight.wanted_since {
                             c.wait_secs += (now - since).max(0.0);
                             c.waits += 1;
@@ -595,6 +734,8 @@ pub struct Streaming {
     /// The sweeps' ends over the run, and their count at the last debug line.
     ends: SweepEnds,
     ends_at_debug: u64,
+    /// This frame's views (kept to reuse the list's memory).
+    views: Views,
 }
 
 /// The plugin; `read_ini`: a `--play` run, whose saved row counts; `benchmark`: a benchmark
@@ -666,24 +807,70 @@ impl Plugin for TextureStreamingPlugin {
 type SweptShapes = Or<(With<MeshMaterial3d<NifMaterial>>, With<BlendShape>)>;
 
 /// What [`stream`] reads of a shape.
-type ShapeItem = (&'static ViewVisibility, &'static GlobalTransform, &'static Aabb, Option<&'static MeshMaterial3d<NifMaterial>>, Option<&'static BlendShape>);
+type ShapeItem = (
+    &'static ViewVisibility,
+    &'static GlobalTransform,
+    &'static Aabb,
+    Option<&'static MeshMaterial3d<NifMaterial>>,
+    Option<&'static BlendShape>,
+    Option<&'static RenderLayers>,
+);
 
-/// The world cameras, as [`play_camera`] reads them: the player's, or in a run without one
-/// (explorer mode) the free camera.
-type PlayCameras<'w, 's> = Query<'w, 's, (&'static Camera, &'static GlobalTransform, &'static Projection, Has<nvf_play::PlayerCamera>), With<Camera3d>>;
+/// What [`collect_views`] reads of a 3D camera: whether it is the player's, and whether it
+/// is the water mirror's or the scene cube's (left out: module notes, **Targets**).
+type CameraItem = (
+    Entity,
+    &'static Camera,
+    &'static GlobalTransform,
+    &'static Projection,
+    Option<&'static RenderLayers>,
+    Option<&'static Frustum>,
+    (Has<nvf_play::PlayerCamera>, Has<crate::reflection::ReflectionCamera>, Has<crate::scene_cube::SceneCubeCamera>),
+);
+
+/// The 3D cameras.
+type PlayCameras<'w, 's> = Query<'w, 's, CameraItem, With<Camera3d>>;
 
 /// What tells whether memory is tight (module notes).
 type MemoryState<'w> = (Option<Res<'w, MemoryBudget>>, Option<Res<'w, GpuLedger>>, Option<Res<'w, TextureByteBound>>);
 
-/// The camera textures are judged from: its position, vertical field of view and viewport
-/// height in pixels. The active player camera; without one (explorer mode has none), the
-/// active 3D camera drawn last (the window's view, drawn after any view into a texture).
-fn play_camera(cameras: &PlayCameras) -> Option<(Vec3, f32, f32)> {
-    let active = || cameras.iter().filter(|(c, ..)| c.is_active);
-    let (camera, at, projection, _) = active().find(|(.., player)| *player).or_else(|| active().max_by_key(|(c, ..)| c.order))?;
-    let Projection::Perspective(p) = projection else { return None };
-    let height = camera.physical_viewport_size()?.y as f32;
-    (height > 0.0).then_some((at.translation(), p.fov, height))
+/// The primary view's camera, the play camera: the active player camera; without one
+/// (explorer mode has none), the active 3D camera drawn last (the window's view, drawn after
+/// any view into a texture).
+fn primary_camera(cameras: &PlayCameras) -> Option<Entity> {
+    let active = || cameras.iter().filter(|(_, c, ..)| c.is_active);
+    let (e, ..) = active().find(|(.., (player, _, _))| *player).or_else(|| active().max_by_key(|(_, c, ..)| c.order))?;
+    Some(e)
+}
+
+/// A camera's view: perspective or orthographic, drawing into a target of some height.
+fn view_of(camera: &Camera, at: &GlobalTransform, projection: &Projection, layers: Option<&RenderLayers>, frustum: Option<&Frustum>) -> Option<View> {
+    let lens = match projection {
+        Projection::Perspective(p) => Lens::Perspective(p.fov),
+        Projection::Orthographic(o) => Lens::Orthographic(o.area.height()),
+        _ => return None,
+    };
+    let viewport_h = camera.physical_viewport_size()?.y as f32;
+    (viewport_h > 0.0).then(|| View { eye: at.translation(), lens, viewport_h, layers: layers.unwrap_or(DEFAULT_LAYERS).clone(), frustum: frustum.copied() })
+}
+
+/// This frame's views into `views` (module notes, **Targets**): the primary, the play camera
+/// ([`primary_camera`]) when it is a perspective view, as before #9019; and every other
+/// active 3D camera but the water mirror's and the scene cube's.
+fn collect_views(cameras: &PlayCameras, views: &mut Views) {
+    let primary = primary_camera(cameras);
+    views.primary = None;
+    views.others.clear();
+    for (e, camera, at, projection, layers, frustum, (_, mirror, cube)) in cameras.iter() {
+        if !camera.is_active {
+            continue;
+        }
+        if Some(e) == primary {
+            views.primary = view_of(camera, at, projection, layers, frustum).filter(|v| matches!(v.lens, Lens::Perspective(_)));
+        } else if !mirror && !cube {
+            views.others.extend(view_of(camera, at, projection, layers, frustum));
+        }
+    }
 }
 
 /// Whether memory is tight (module notes): the memory budget says the caches are pressed, or
@@ -741,10 +928,11 @@ fn stream(
         state.cursor = 0;
         state.ends.add(started.elapsed().as_secs_f64());
     }
-    if let Some((eye, fov, height)) = play_camera(&cameras) {
+    collect_views(&cameras, &mut state.views);
+    if !state.views.is_empty() {
         let end = (state.cursor + ENTITIES_PER_FRAME).min(state.list.len());
         for &e in &state.list[state.cursor..end] {
-            let Ok((seen, at, aabb, ordinary, blend)) = shapes.get(e) else { continue };
+            let Ok((seen, at, aabb, ordinary, blend, layers)) = shapes.get(e) else { continue };
             if !seen.get() {
                 continue;
             }
@@ -754,9 +942,9 @@ fn stream(
                 continue;
             }
             let (centre, radius) = sphere(at, aabb);
-            let px = projected_px(radius, centre.distance(eye), fov, height);
+            let Some(size) = state.views.size(centre, radius, layers.unwrap_or(DEFAULT_LAYERS)) else { continue };
             for image in nvf_assets::release::material_images(material) {
-                state.tracker.see(image.id(), px);
+                state.tracker.see_sized(image.id(), size);
             }
         }
         state.cursor = end;
@@ -820,6 +1008,9 @@ fn report(mut exit: MessageReader<AppExit>, state: Res<Streaming>) {
         );
         if c.restored > 0 {
             info!("texture streaming: {} textures put back at their floor after something other than a world model asked for them", c.restored);
+        }
+        if c.promoted_by_other > 0 {
+            info!("texture streaming: {} of the promoted were wanted by a view other than the player's", c.promoted_by_other);
         }
         let ends = state.ends;
         if ends.count > 0 {
@@ -897,6 +1088,112 @@ mod tests {
         assert!(near(projected_px(50.0, 1000.0, fov, 2000.0), 100.0), "a taller viewport, more pixels");
         assert_eq!(projected_px(50.0, 40.0, fov, 1000.0), None, "inside the sphere");
         assert_eq!(projected_px(50.0, 50.0, fov, 1000.0), None, "touching it");
+    }
+
+    /// A perspective view at `eye` looking down -z, 60° tall, over 1000 pixels, drawing
+    /// `layers`, its frustum from 1 to 10,000 units out.
+    fn perspective_view(eye: Vec3, layers: RenderLayers) -> View {
+        let fov = 60f32.to_radians();
+        let projection = Projection::Perspective(PerspectiveProjection { fov, aspect_ratio: 1.0, near: 1.0, far: 10_000.0, ..default() });
+        let frustum = projection.compute_frustum(&GlobalTransform::from(Transform::from_translation(eye)));
+        View { eye, lens: Lens::Perspective(fov), viewport_h: 1000.0, layers, frustum: Some(frustum) }
+    }
+
+    fn near(a: Option<f32>, b: f32) -> bool {
+        a.is_some_and(|a| (a - b).abs() < 1e-3)
+    }
+
+    /// With the primary view alone, a shape's size is the primary's, as before #9019, whatever
+    /// its layers or where it is (no frustum test).
+    #[test]
+    fn the_primary_view_alone_sizes_as_before() {
+        let primary = perspective_view(Vec3::ZERO, RenderLayers::default());
+        let fov = 60f32.to_radians();
+        let views = Views { primary: Some(primary), others: Vec::new() };
+        for (centre, layers) in [(Vec3::new(0.0, 0.0, -2000.0), RenderLayers::default()), (Vec3::new(0.0, 0.0, 2000.0), RenderLayers::layer(9))] {
+            let today = projected_px(50.0, centre.length(), fov, 1000.0);
+            assert_eq!(views.size(centre, 50.0, &layers), Some(ShapeSize { px: today, primary: Some(today) }), "{centre}");
+        }
+        let inside = views.size(Vec3::new(0.0, 0.0, -10.0), 50.0, &RenderLayers::default());
+        assert_eq!(inside, Some(ShapeSize { px: None, primary: Some(None) }), "the eye inside: the floor");
+        assert_eq!(Views::default().size(Vec3::ZERO, 50.0, &RenderLayers::default()), None, "no view");
+    }
+
+    /// A shape far from the primary view but near another view that draws it takes that
+    /// view's size; only views whose layers meet the shape's and whose frustum holds it count.
+    #[test]
+    fn another_view_that_draws_a_shape_can_size_it_bigger() {
+        let stage = RenderLayers::layer(7);
+        let primary = perspective_view(Vec3::ZERO, RenderLayers::default());
+        let other = perspective_view(Vec3::new(0.0, 0.0, -5000.0), RenderLayers::from_layers(&[0, 7]));
+        let views = Views { primary: Some(primary), others: vec![other] };
+        let fov = 60f32.to_radians();
+        // 6,000 units from the primary's eye, 1,000 ahead of the other's.
+        let centre = Vec3::new(0.0, 0.0, -6000.0);
+        let size = views.size(centre, 50.0, &stage).expect("counted");
+        assert!(near(size.px, projected_px(50.0, 1000.0, fov, 1000.0).unwrap()), "the other view's size, {size:?}");
+        assert!(near(size.primary.flatten(), projected_px(50.0, 6000.0, fov, 1000.0).unwrap()), "the primary's kept apart");
+        // On a layer the other view does not draw: the primary's size alone.
+        let apart = views.size(centre, 50.0, &RenderLayers::layer(3)).unwrap();
+        assert_eq!(apart.px, apart.primary.flatten());
+        // Behind the other view's eye (outside its frustum): the primary's alone.
+        let behind = views.size(Vec3::new(0.0, 0.0, -4000.0), 50.0, &stage).unwrap();
+        assert_eq!(behind.px, behind.primary.flatten());
+        // A view with no frustum does not count.
+        let blind = Views { primary: None, others: vec![View { frustum: None, ..perspective_view(Vec3::new(0.0, 0.0, -5000.0), stage.clone()) }] };
+        assert_eq!(blind.size(centre, 50.0, &stage), None);
+    }
+
+    /// An orthographic view's size depends on its view area, not on distance.
+    #[test]
+    fn an_orthographic_views_size_is_the_sphere_over_its_view_area() {
+        assert!((ortho_px(50.0, 960.0, 720.0) - 75.0).abs() < 1e-3, "100 units across of 960 over 720 pixels");
+        assert!((ortho_px(50.0, 480.0, 720.0) - 150.0).abs() < 1e-3, "half the view area, twice the size");
+        let projection = OrthographicProjection { area: Rect::new(-500.0, -480.0, 500.0, 480.0), near: 0.0, far: 6000.0, ..OrthographicProjection::default_3d() };
+        let eye = Vec3::new(0.0, 0.0, 3000.0);
+        let frustum = Projection::Orthographic(projection).compute_frustum(&GlobalTransform::from(Transform::from_translation(eye)));
+        let table = View { eye, lens: Lens::Orthographic(960.0), viewport_h: 720.0, layers: RenderLayers::layer(7), frustum: Some(frustum) };
+        let views = Views { primary: None, others: vec![table] };
+        let size = views.size(Vec3::new(100.0, 0.0, 0.0), 50.0, &RenderLayers::layer(7)).expect("on the table");
+        assert!(near(size.px, 75.0));
+        assert_eq!(size.primary, None, "no primary view");
+        assert_eq!(views.size(Vec3::new(2000.0, 0.0, 0.0), 50.0, &RenderLayers::layer(7)), None, "off the table's view");
+    }
+
+    /// An eye inside the shape's sphere in any view that draws it gives the floor.
+    #[test]
+    fn an_eye_inside_the_sphere_in_any_view_wins() {
+        let primary = perspective_view(Vec3::ZERO, RenderLayers::default());
+        let at = Vec3::new(0.0, 0.0, -3000.0);
+        let views = Views { primary: Some(primary), others: vec![perspective_view(at, RenderLayers::default())] };
+        let size = views.size(at, 50.0, &RenderLayers::default()).unwrap();
+        assert_eq!(size.px, None);
+        assert!(size.primary.flatten().is_some(), "the primary sees it small");
+    }
+
+    /// A promotion whose target only another view asked for is counted apart; one the
+    /// primary asked for as sharp is not.
+    #[test]
+    fn promotions_another_view_wanted_are_counted() {
+        let mut t = Tracker::default();
+        t.refresh([(1, info(2)), (2, info(2)), (3, info(2)), (4, info(2))], none(), 0.0);
+        // 1: small in the primary, big in another view. 2: the primary alone, big. 3: as
+        // sharp in both. 4: drawn by another view only (no primary view).
+        t.see_sized(1, ShapeSize { px: Some(1024.0), primary: Some(Some(1.0)) });
+        t.see(2, Some(1024.0));
+        t.see_sized(3, ShapeSize { px: Some(1024.0), primary: Some(Some(1024.0)) });
+        t.see_sized(4, ShapeSize { px: Some(1024.0), primary: None });
+        t.end_sweep(0.0);
+        for now in [1.0, 1.1] {
+            for pick in t.choose(now, OPEN) {
+                assert_eq!(pick.kind, Kind::Promote);
+                t.started(&pick, now);
+            }
+        }
+        for key in 1..=4 {
+            assert_eq!(t.landed(key, Ok(0), 2.0), Some(Kind::Promote), "texture {key}");
+        }
+        assert_eq!((t.counters.promoted, t.counters.promoted_by_other), (4, 2), "1 and 4");
     }
 
     #[test]
