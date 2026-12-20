@@ -18,6 +18,7 @@ struct NvfPhysicalAerialUniform {
     air_mie: vec4<f32>,
     air_beam: vec4<f32>,
     air_sun: vec4<f32>,
+    air_floor: vec4<f32>,
 }
 
 @group(0) @binding(53) var<uniform> nvf_aerial: NvfPhysicalAerialUniform;

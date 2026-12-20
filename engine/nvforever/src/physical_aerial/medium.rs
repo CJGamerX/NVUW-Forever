@@ -5,7 +5,9 @@
 //! place ([`PhysicalAir::from_sky`]) and handed to the GPU in [`super::PhysicalAerialUniform`].
 //!
 //! This slice moves the inputs only: every value is the one each reader took before, so the
-//! picture does not change. A later slice makes the land's and the clouds' values one. Nothing
+//! picture does not change. A later slice makes the land's and the clouds' values one. One
+//! term changes the table's picture: [`PhysicalAir::low_air_along_ray`], the far air floor
+//! gathered along a rising ray (docs/design/graphics-enhanced.md, Physical lighting's fog). Nothing
 //! here exists under Display lighting: the plugin installs the writer only under Physical
 //! lighting (physical_aerial.rs `PhysicalAerialPlugin::build`).
 
@@ -108,6 +110,45 @@ pub(crate) struct PhysicalAir {
     /// toward the horizon colour is 0. Not a preset term; the uniform carries it in `preset.z`.
     pub(crate) twilight_gate_low: f32,
     pub(crate) clouds: CloudAir,
+    /// The table's far air floor gathers the low air along a rising ray (true, the look) or
+    /// takes the end's height alone (false, the floor before it: [`low_air_along_ray`], a
+    /// developer aid's comparison) [design].
+    pub(crate) low_air_along_ray: bool,
+}
+
+/// The aid's value (`NVF_PLAY_DEBUG_LOW_AIR`, spaces trimmed, read as a number): exactly 0 (`0`,
+/// `0.0`) `Some(false)`, the old far air floor by the end's height alone; 1 (and unset)
+/// `Some(true)`, the low air gathered along the ray; anything else `None`, not understood (the
+/// look stays on and the caller warns).
+pub(crate) fn parse_low_air(text: Option<&str>) -> Option<bool> {
+    let Some(text) = text else { return Some(true) };
+    match text.trim().parse::<f32>() {
+        Ok(0.0) => Some(false),
+        Ok(1.0) => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether the far air floor gathers the low air along a rising ray this run: always in a build
+/// without developer aids; `NVF_PLAY_DEBUG_LOW_AIR=0` turns it off in one that has them, for
+/// before/after stills on one executable (read once; logged when off, warned when the value is
+/// not 0 or 1).
+pub(crate) fn low_air_along_ray() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let text = crate::dev_aids::var("NVF_PLAY_DEBUG_LOW_AIR");
+        let on = parse_low_air(text.as_deref()).unwrap_or_else(|| {
+            warn!(
+                "NVF_PLAY_DEBUG_LOW_AIR={:?}: only 0 (the old far air floor) and 1 (the default) are understood; the low air along the ray stays on",
+                text.as_deref().unwrap_or_default()
+            );
+            true
+        });
+        if !on {
+            info!("air medium: the far air floor by the end's height alone, as before the low air along the ray (NVF_PLAY_DEBUG_LOW_AIR=0)");
+        }
+        on
+    })
 }
 
 /// The fewest wall-clock seconds between two of the air's log lines.
@@ -214,6 +255,7 @@ impl PhysicalAir {
             preset,
             twilight_gate_low: gate_low,
             clouds: CloudAir::today(crate::cloud_archetypes::archetype_sky_horizon(sky)),
+            low_air_along_ray: low_air_along_ray(),
         }
     }
 
@@ -279,6 +321,7 @@ impl PhysicalAir {
                 self.clouds.beam_phase_cap,
             ),
             air_sun: self.clouds.beam_sun.map_or(Vec4::ZERO, |s| s.extend(1.0)),
+            air_floor: if self.low_air_along_ray { Vec4::X } else { Vec4::ZERO },
         }
     }
 }
@@ -425,6 +468,26 @@ mod tests {
             assert_eq!(new.air_mie, Vec4::new(air.mie_scattering_km, air.mie_extinction_km, air.g, air.direct_sun), "{name}");
             assert_eq!(new.air_beam, Vec4::new(BEAM_SIGMA_PER_UNIT, BEAM_SCALE_HEIGHT, BEAM_TAU_CAP, BEAM_PHASE_CAP), "{name}");
             assert_eq!(new.air_sun, Vec4::ZERO, "{name}: the clouds' own sun colour");
+            // The far air floor's switch (`air_floor`, #6469): the description takes this run's
+            // (`low_air_along_ray`, on unless a developer aid turns it off). In either position
+            // every field before it is bitwise the same, so with it off the uniform is the old
+            // body's and slice 1a's, bit for bit; only `air_floor.x` tells them apart.
+            assert_eq!(air.low_air_along_ray, low_air_along_ray(), "{name}: the run's switch");
+            let fields_1a = |u: &PhysicalAerialUniform| -> Vec<u32> {
+                [u.sun_dir, u.params, u.weather_fog, u.weather_range, u.mist, u.preset, u.air_haze, u.air_mie, u.air_beam, u.air_sun]
+                    .iter()
+                    .flat_map(|v| v.to_array())
+                    .map(f32::to_bits)
+                    .collect()
+            };
+            for on in [true, false] {
+                let switched = PhysicalAir { low_air_along_ray: on, ..air };
+                let u = switched.uniform(Mat4::IDENTITY, Mat4::IDENTITY);
+                assert_eq!(old_fields(&u), old_fields(&old), "{name}, low air {on}: the old body's fields");
+                assert_eq!(fields_1a(&u), fields_1a(&new), "{name}, low air {on}: slice 1a's fields");
+                assert_eq!(u.air_floor, if on { Vec4::new(1.0, 0.0, 0.0, 0.0) } else { Vec4::ZERO }, "{name}, low air {on}");
+                assert_eq!(u.air_floor.x.to_bits(), if on { 1.0f32.to_bits() } else { 0 }, "{name}, low air {on}: off is +0.0");
+            }
         }
         // The twilight gate's edge (#8403) is carried, not zeroed: the cases hold both halves of
         // the day's.
@@ -437,6 +500,29 @@ mod tests {
             (1.15e-6, 28_000.0, 0.72, 9.0, 0.14, None),
             "the march's old literals"
         );
+    }
+
+    /// The comparison switch (`NVF_PLAY_DEBUG_LOW_AIR`): only a value of exactly 0 turns the low
+    /// air along the ray off; 1 and unset (and every build without developer aids, where the aid
+    /// reads as unset) keep the look on; any other value is not understood (on, with a warning).
+    /// It is read through the developer aids alone.
+    #[test]
+    fn the_low_air_switch_is_on_unless_the_aid_says_0() {
+        assert_eq!(parse_low_air(None), Some(true), "unset: on");
+        for off in ["0", " 0 ", "0\n", "0.0", "00", "-0"] {
+            assert_eq!(parse_low_air(Some(off)), Some(false), "{off:?}: exactly zero, off");
+        }
+        for on in ["1", " 1 ", "1.0"] {
+            assert_eq!(parse_low_air(Some(on)), Some(true), "{on:?}: on");
+        }
+        // A depth (as a trial's variable of this name took), a word or nothing is not understood:
+        // the look stays on with a warning.
+        for unknown in ["", "off", "yes", "2.5", "0.5", "1.75", "3", "NaN"] {
+            assert_eq!(parse_low_air(Some(unknown)), None, "{unknown:?}: not understood");
+        }
+        let src = include_str!("medium.rs").replace('\r', "");
+        let read = ["crate::dev_aids::var(\"NVF_PLAY_DEBUG_", "LOW_AIR\")"].concat();
+        assert_eq!(src.matches(&read).count(), 1, "read once, through the developer aids");
     }
 
     /// The log's line names both haze colours and the Mie terms. It is written when the air is
