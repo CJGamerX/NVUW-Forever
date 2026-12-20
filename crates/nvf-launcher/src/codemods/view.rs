@@ -1,14 +1,18 @@
 use super::{
     developer,
     install::{self, Local, Receipt},
+    needs,
     UNREADABLE, *,
 };
 use crate::theme;
 use eframe::egui::{self, RichText};
 use fnv_install::EngineHome;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 mod store;
+mod toggle;
 use store::badge;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +28,19 @@ pub(crate) struct Browser {
     catalogs: Vec<(Repo, Result<Catalog, String>)>,
     local: Option<Local>,
     refresh: Option<Receiver<(Repo, Result<Catalog, String>)>>,
-    operation: Option<Receiver<Result<String, String>>>,
+    operation: Option<Receiver<Result<Done, String>>>,
+    /// A game or benchmark the launcher started runs; shared with the worker thread.
+    running: Arc<AtomicBool>,
+    /// That game was started with Developer mode, so it can refresh code mods.
+    started_developer: Arc<AtomicBool>,
+    /// Screenshot aid: as if the game ran.
+    aid_running: bool,
+    /// The on/off button pressed this frame: the mod and whether to turn it on.
+    asked: Option<(String, bool)>,
+    prompt: Option<toggle::Prompt>,
+    /// The mod an update turned off for new permissions, offered for review.
+    review: Option<String>,
+    ini_changed: bool,
     ready: bool,
     note: Option<(String, bool)>,
     enter_source: Option<String>,
@@ -109,6 +125,12 @@ enum StatusFilter {
     UpdateAvailable,
 }
 
+/// What the worker thread did.
+struct Done {
+    note: String,
+    review: Option<String>,
+}
+
 enum Confirm {
     Add(Repo),
     RemoveSource(Repo),
@@ -124,7 +146,8 @@ enum Action {
         pin: bool,
     },
     Pin(String, Receipt, bool),
-    Uninstall(String, Receipt),
+    /// With the mods that need it, which are turned off first.
+    Uninstall(String, Receipt, Vec<String>),
 }
 
 fn updateable(repo: &Repo, entry: &Entry, installed: Option<&Receipt>) -> bool {
@@ -359,6 +382,15 @@ impl Browser {
             self.reload(home, ui.ctx());
         }
 
+        if self.game_running() {
+            let words = if self.developer_game() {
+                toggle::RUNNING_DEVELOPER
+            } else {
+                toggle::why_locked(self.developer.mode)
+            };
+            ui.colored_label(theme::p().gold, words);
+        }
+
         ui.horizontal_wrapped(|ui| {
             // Whole controls move to the next row, never the words inside one.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -391,6 +423,14 @@ impl Browser {
         if let Some((note, error)) = &self.note {
             ui.colored_label(if *error { theme::p().bad } else { theme::p().good }, note);
         }
+        if let Some(id) = self.review.clone() {
+            if ui
+                .add_enabled(self.can_change(), egui::Button::new("Review and turn on"))
+                .clicked()
+            {
+                self.asked = Some((id, true));
+            }
+        }
         self.open_from_aid();
         let action = if self.selected.is_some() {
             ui.separator();
@@ -406,9 +446,11 @@ impl Browser {
             None
         };
         if let Some(action) = action {
-            self.run(home.clone(), ui.ctx().clone(), action);
+            self.run(home.clone(), ui.ctx().clone(), ini, action);
         }
-        self.source_dialog(ui.ctx(), home);
+        self.switch_asked(home, ini);
+        self.switch_dialog(ui.ctx(), home, ini);
+        self.source_dialog(ui.ctx(), home, ini);
         self.developer_dialog(ui.ctx(), home, ini);
     }
 
@@ -436,7 +478,10 @@ impl Browser {
             self.operation = None;
             self.local = None;
             self.note = Some(match result {
-                Ok(note) => (note, false),
+                Ok(done) => {
+                    self.review = done.review;
+                    (done.note, false)
+                }
                 Err(error) => (error, true),
             });
             ui.ctx().request_repaint();
@@ -654,7 +699,7 @@ impl Browser {
         true
     }
 
-    fn source_dialog(&mut self, ctx: &egui::Context, home: &EngineHome) {
+    fn source_dialog(&mut self, ctx: &egui::Context, home: &EngineHome, ini: &str) {
         if let Some(input) = &mut self.enter_source {
             let mut next = None;
             let mut cancel = false;
@@ -688,6 +733,12 @@ impl Browser {
             return;
         };
         let mut apply = false;
+        let dependents = match (confirm, &self.local) {
+            (Confirm::Uninstall(id, _), Some(local)) => local.dependents(id),
+            _ => Vec::new(),
+        };
+        let allowed = !matches!(confirm, Confirm::Uninstall(..)) || self.can_change();
+        let local = self.local.as_ref();
         let response = egui::Modal::new(egui::Id::unique("confirm-codemod-action")).show(ctx, |ui| {
             ui.set_max_width(400.0);
             let label = match confirm {
@@ -708,19 +759,30 @@ impl Browser {
                     ui.heading("Uninstall code mod");
                     ui.label(id);
                     ui.label("The mod's local package will be removed. Its storage stays in your saves.");
-                    "Uninstall"
+                    if dependents.is_empty() {
+                        "Uninstall"
+                    } else {
+                        ui.label("These code mods need it and are on:");
+                        for other in &dependents {
+                            ui.label(format!("• {}", local.map_or(other.as_str(), |l| l.name(other))));
+                        }
+                        "Turn off all"
+                    }
                 }
             };
             ui.horizontal(|ui| {
-                apply = ui.button(label).clicked();
+                apply = ui.add_enabled(allowed, egui::Button::new(label)).clicked();
                 ui.button("Cancel").clicked()
             }).inner
         });
         if apply {
             match self.confirmation.take().expect("confirmation is open") {
-                Confirm::Uninstall(id, receipt) => {
-                    self.run(home.clone(), ctx.clone(), Action::Uninstall(id, receipt))
-                }
+                Confirm::Uninstall(id, receipt) => self.run(
+                    home.clone(),
+                    ctx.clone(),
+                    ini,
+                    Action::Uninstall(id, receipt, dependents),
+                ),
                 choice => {
                     let result = match choice {
                         Confirm::Add(repo) => {
@@ -745,37 +807,129 @@ impl Browser {
         }
     }
 
-    fn run(&mut self, home: EngineHome, ctx: egui::Context, action: Action) {
+    fn run(&mut self, home: EngineHome, ctx: egui::Context, ini: &str, action: Action) {
+        let ticked = self.developer.mode;
+        // Checked when the change is made, not only when its button was drawn.
+        if let Err(error) = toggle::unless_running(&self.running, self.developer_game(), ticked) {
+            self.note = Some((error, true));
+            return;
+        }
         let (send, receive) = mpsc::channel();
         self.operation = Some(receive);
         self.note = None;
+        self.review = None;
+        let running = Arc::clone(&self.running);
+        let started = Arc::clone(&self.started_developer);
+        let aid = self.aid_running && ticked;
+        let ini = ini.to_owned();
         std::thread::spawn(move || {
-            let result = match action {
-                Action::Install {
-                    repo,
-                    id,
-                    release,
-                    installed,
-                    pin,
-                } => install::install(&home, &repo, &id, &release, installed.as_ref(), pin).map(
-                    |()| {
-                        format!(
-                            "Installed {} {}. Review its permissions before enabling.",
-                            release.info.name, release.info.version
-                        )
-                    },
-                ),
-                Action::Pin(id, expected, pinned) => {
-                    install::set_pin(&home, &id, &expected, pinned)
-                        .map(|()| format!("{id} {}.", if pinned { "pinned" } else { "unpinned" }))
-                }
-                Action::Uninstall(id, receipt) => {
-                    install::uninstall(&home, &id, &receipt).map(|()| format!("Uninstalled {id}."))
-                }
+            // Read when asked: a game may have started during the download.
+            let may_change = || {
+                toggle::unless_running(&running, aid || started.load(Ordering::Relaxed), ticked)
             };
+            let result = apply(&home, &ini, action, &may_change);
             let _ = send.send(result);
             ctx.request_repaint();
         });
+    }
+}
+
+/// Switch on again what an install or update of `id` switched off, and say how it went.
+fn after_install(
+    home: &EngineHome,
+    data: Option<&std::path::Path>,
+    before: &Local,
+    id: &str,
+    info: &ManifestInfo,
+    updating: bool,
+    result: Result<(), String>,
+) -> Result<Done, String> {
+    let down = needs::taken_down(before, id);
+    let names = || {
+        let names: Vec<_> = down.iter().map(|id| before.name(id)).collect();
+        names.join(", ")
+    };
+    if let Err(error) = result {
+        // With the package as it was, only the switches have to go back.
+        if !down.is_empty()
+            && install::switches_text(home)? != before.switches
+            && Local::read(home, BTreeSet::new(), data)?.packages.get(id) == before.packages.get(id)
+        {
+            needs::put_back(home, &down)
+                .map_err(|e| format!("{error} These are left off: {}: {e}", names()))?;
+        }
+        return Err(error);
+    }
+    let (name, version) = (&info.name, &info.version);
+    let off = needs::keep_on(home, data, before, id, updating).map_err(|error| {
+        format!("Installed {name} {version}, but these are left off: {}: {error}", names())
+    })?;
+    let mut note = format!("Installed {name} {version}.");
+    if !updating {
+        note.push_str(" It is off: turn it on when you are ready.");
+    } else if off.asks_more {
+        note.push_str(" It asks for new permissions, so it was turned off.");
+    } else if off.mods.iter().any(|m| m == id) {
+        note.push_str(" What it needs is not met, so it was turned off.");
+    }
+    let others: Vec<_> = off.mods.iter().filter(|m| *m != id).cloned().collect();
+    if !others.is_empty() {
+        note.push_str(&format!(" Turned off as they need it: {}.", others.join(", ")));
+    }
+    let review = updating && off.mods.iter().any(|m| m == id);
+    Ok(Done {
+        note,
+        review: review.then(|| id.to_owned()),
+    })
+}
+
+/// One change to the installed mods, on the worker thread.
+fn apply(
+    home: &EngineHome,
+    ini: &str,
+    action: Action,
+    may_change: &dyn Fn() -> Result<(), String>,
+) -> Result<Done, String> {
+    let done = |note| Done { note, review: None };
+    let data = install::game_install(ini).map(|game| game.data);
+    let data = data.as_deref();
+    match action {
+        Action::Install {
+            repo,
+            id,
+            release,
+            installed,
+            pin,
+        } => {
+            let before = Local::read(home, BTreeSet::new(), data)?;
+            let updating = installed.is_some();
+            let result = install::install(
+                home,
+                &repo,
+                &id,
+                &release,
+                installed.as_ref(),
+                pin,
+                &needs::taken_down(&before, &id),
+                may_change,
+            );
+            after_install(home, data, &before, &id, &release.info, updating, result)
+        }
+        Action::Pin(id, expected, pinned) => {
+            may_change()?;
+            install::set_pin(home, &id, &expected, pinned)?;
+            Ok(done(format!("{id} {}.", if pinned { "pinned" } else { "unpinned" })))
+        }
+        Action::Uninstall(id, receipt, dependents) => {
+            may_change()?;
+            let switches = install::switches_text(home)?;
+            needs::turn_off(home, data, &id, &dependents)?;
+            if let Err(error) = install::uninstall(home, &id, &receipt) {
+                install::restore_switches(home, &switches)?;
+                return Err(error);
+            }
+            Ok(done(format!("Uninstalled {id}.")))
+        }
     }
 }
 

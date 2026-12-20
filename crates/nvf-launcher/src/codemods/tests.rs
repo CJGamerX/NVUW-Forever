@@ -558,6 +558,7 @@ fn a_normal_build_ignores_the_local_source_folder() {
 #[cfg(feature = "dev-source")]
 #[test]
 fn the_developer_build_reads_a_local_source_within_the_size_limit() {
+    let _env = DEV_SOURCE_ENV.lock().unwrap_or_else(|e| e.into_inner());
     let folder = dev_folder("read");
     std::env::set_var("NVF_LAUNCHER_CODEMODS_DIR", &folder.0);
     let catalog = fetch_catalog(&repo()).unwrap();

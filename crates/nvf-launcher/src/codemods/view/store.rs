@@ -1,15 +1,16 @@
 //! The page's storefront (#8187): a grid of cards, and one mod's details in its place.
 
 use super::*;
+use crate::codemods::install::Package;
+use crate::codemods::needs::origin_words;
 use eframe::egui::{text::LayoutJob, Color32, FontId, Rect, Sense, Stroke, StrokeKind};
 
 const CARD_HEIGHT: f32 = 206.0;
 const GAP: f32 = 8.0;
 const PICTURE_HEIGHT: f32 = 48.0;
+const SWITCH_WIDTH: f32 = 110.0;
 const CHANGED: &str = "Changed without a new version";
 const NO_MATCH: &str = "No code mods match these filters.";
-pub(super) const HAND_COPIED: &str =
-    "The installed code mods were copied in by hand. They aren't listed here yet.";
 
 /// Cards across a grid `width` points wide: 3, or 2 in the smallest window.
 pub(super) fn columns(width: f32) -> usize {
@@ -58,6 +59,9 @@ fn changed_listed(receipt: &Receipt, entry: &Entry) -> bool {
         .any(|release| receipt.changed(release))
 }
 
+/// The source of a card for a mod no source installed.
+static LOCAL: Repo = Repo(String::new());
+
 /// What one card stands for.
 pub(super) enum Item<'a> {
     Listed(&'a Repo, &'a Entry),
@@ -65,6 +69,8 @@ pub(super) enum Item<'a> {
     Unreadable(&'a Repo, &'a str),
     /// An installed mod that no source's catalog lists now.
     Orphan(&'a str, &'a Receipt),
+    /// An installed mod the launcher did not install: copied in by hand, in `Data` or in a mod.
+    Local(&'a str, &'a Package),
 }
 
 impl<'a> Item<'a> {
@@ -74,6 +80,7 @@ impl<'a> Item<'a> {
             Item::Listed(repo, entry) => (repo, &entry.id),
             Item::Unreadable(repo, id) => (repo, id),
             Item::Orphan(id, receipt) => (&receipt.repo, id),
+            Item::Local(id, _) => (&LOCAL, id),
         }
     }
 }
@@ -86,6 +93,8 @@ struct Card<'a> {
     authors: String,
     description: &'a str,
     status: Option<(String, Color32)>,
+    /// The on/off button's mod and whether it is on.
+    switch: Option<(&'a str, bool)>,
 }
 
 impl Browser {
@@ -151,6 +160,19 @@ impl Browser {
         })
     }
 
+    /// Whether `id` runs: switched on, with all code mods on.
+    fn is_on(&self, id: &str) -> bool {
+        self.local
+            .as_ref()
+            .is_some_and(|l| l.all_on && l.is_on(id))
+    }
+
+    /// The on/off button of an installed, readable mod on the Installed tab.
+    fn switch_of<'a>(&self, id: &'a str) -> Option<(&'a str, bool)> {
+        let local = self.local.as_ref()?;
+        (self.tab == Tab::Installed && local.package(id).is_some()).then(|| (id, self.is_on(id)))
+    }
+
     /// Whether the tab shown holds `source`'s mod `id`.
     fn on_tab(&self, repo: &Repo, id: &str) -> bool {
         self.tab == Tab::Browse
@@ -158,7 +180,17 @@ impl Browser {
                 .local
                 .as_ref()
                 .and_then(|l| l.installed.get(id))
-                .is_some_and(|r| r.as_ref().is_none_or(|r| r.repo.matches(repo)))
+                .is_some_and(|r| r.as_ref().is_some_and(|r| r.repo.matches(repo)))
+    }
+
+    /// The installed mods no source installed.
+    fn by_others(&self) -> impl Iterator<Item = (&str, &Package)> {
+        self.local.iter().flat_map(|l| {
+            l.packages
+                .iter()
+                .filter(|(id, _)| l.installed.get(*id).is_none_or(Option::is_none))
+                .map(|(id, p)| (id.as_str(), p))
+        })
     }
 
     /// How many of the tab's mods have each permission, in `PERMISSIONS`' order.
@@ -175,10 +207,16 @@ impl Browser {
         PERMISSIONS
             .iter()
             .map(|(permission, _)| {
-                listed
-                    .iter()
-                    .filter(|(_, e)| e.current.info.permissions.contains(*permission))
-                    .count()
+                let installed = self
+                    .by_others()
+                    .filter(|_| self.tab == Tab::Installed)
+                    .filter(|(_, p)| p.permissions.contains(*permission))
+                    .count();
+                installed
+                    + listed
+                        .iter()
+                        .filter(|(_, e)| e.current.info.permissions.contains(*permission))
+                        .count()
             })
             .collect()
     }
@@ -191,7 +229,8 @@ impl Browser {
             let official = self.official_ids();
             items.retain(|item| {
                 let (repo, id) = item.key();
-                let copy = !matches!(item, Item::Orphan(..)) && self.is_copy(&official, repo, id);
+                let copy = !matches!(item, Item::Orphan(..) | Item::Local(..))
+                    && self.is_copy(&official, repo, id);
                 hidden += usize::from(copy);
                 !copy
             });
@@ -200,6 +239,7 @@ impl Browser {
             let (repo, id) = item.key();
             let name = match item {
                 Item::Listed(_, entry) => entry.current.info.name.to_lowercase(),
+                Item::Local(_, package) => package.name.to_lowercase(),
                 _ => id.to_owned(),
             };
             let source = repo.0.to_lowercase();
@@ -230,6 +270,7 @@ impl Browser {
         }
         if self.tab == Tab::Installed {
             self.orphans(&search, &mut items);
+            self.locals(&search, &mut items);
         }
         items
     }
@@ -264,6 +305,30 @@ impl Browser {
         }
     }
 
+    fn locals<'a>(&'a self, search: &str, items: &mut Vec<Item<'a>>) {
+        if !matches!(
+            self.state_filter,
+            StatusFilter::All | StatusFilter::Installed
+        ) || self.source_filter.is_some()
+            || self.tier_filter.is_some()
+        {
+            return;
+        }
+        for (id, package) in self.by_others() {
+            let wanted = self
+                .permission_filter
+                .is_none_or(|p| package.permissions.contains(p));
+            let found = search.is_empty()
+                || [id, &package.name, &package.description]
+                    .into_iter()
+                    .chain(package.authors.iter().map(String::as_str))
+                    .any(|s| s.to_lowercase().contains(search));
+            if wanted && found {
+                items.push(Item::Local(id, package));
+            }
+        }
+    }
+
     fn card<'a>(&'a self, item: &Item<'a>) -> Card<'a> {
         let weak = theme::p().weak;
         match *item {
@@ -279,6 +344,7 @@ impl Browser {
                     name: &entry.current.info.name,
                     authors: entry.current.info.authors.join(", "),
                     description: &entry.current.info.description,
+                    switch: self.switch_of(&entry.id).filter(|_| installed.is_some()),
                     status: match card_status(repo, entry, installed) {
                         CardStatus::UpdateAvailable => {
                             Some(("Update available".into(), theme::p().good))
@@ -304,14 +370,30 @@ impl Browser {
                 authors: String::new(),
                 description: UNREADABLE,
                 status: None,
+                switch: None,
             },
-            Item::Orphan(id, receipt) => Card {
+            Item::Orphan(id, receipt) => {
+                let package = self.local.as_ref().and_then(|l| l.packages.get(id));
+                Card {
+                    key: item.key(),
+                    opens: true,
+                    name: package.map_or(id, |p| p.name.as_str()),
+                    authors: package.map(|p| p.authors.join(", ")).unwrap_or_default(),
+                    description: package
+                        .and_then(|p| p.broken.as_deref())
+                        .unwrap_or_else(|| self.why_unlisted(id, &receipt.repo)),
+                    status: Some((format!("Installed {}", receipt.version), weak)),
+                    switch: self.switch_of(id),
+                }
+            }
+            Item::Local(id, package) => Card {
                 key: item.key(),
-                opens: true,
-                name: id,
-                authors: String::new(),
-                description: self.why_unlisted(id, &receipt.repo),
-                status: Some((format!("Installed {}", receipt.version), weak)),
+                opens: package.broken.is_none(),
+                name: &package.name,
+                authors: package.authors.join(", "),
+                description: package.broken.as_deref().unwrap_or(&package.description),
+                status: Some((origin_words(&package.origin), weak)),
+                switch: self.switch_of(id),
             },
         }
     }
@@ -331,13 +413,10 @@ impl Browser {
     /// Why the grid is empty.
     pub(super) fn empty_message(&self) -> &'static str {
         if self.tab == Tab::Installed {
-            let Some(local) = self.local.as_ref().filter(|l| !l.installed.is_empty()) else {
-                return "No code mods are installed.";
-            };
-            return if !self.filtered() && local.installed.values().all(Option::is_none) {
-                HAND_COPIED
-            } else {
+            return if self.local.as_ref().is_some_and(|l| !l.installed.is_empty()) {
                 NO_MATCH
+            } else {
+                "No code mods are installed."
             };
         }
         if self.refresh.is_some() {
@@ -367,6 +446,8 @@ impl Browser {
             return;
         }
         let mut open = None;
+        let mut asked = None;
+        let can_change = self.can_change();
         let back = back_to.as_ref().and_then(|((repo, id), _)| {
             items
                 .iter()
@@ -399,7 +480,7 @@ impl Browser {
                             egui::vec2(width, CARD_HEIGHT),
                         );
                         let card = self.card(item);
-                        let response = draw_card(ui, rect, &card);
+                        let response = draw_card(ui, rect, &card, can_change, &mut asked);
                         if card.opens && response.clicked() {
                             open = Some((card.key.0.clone(), card.key.1.to_owned()));
                         }
@@ -419,6 +500,9 @@ impl Browser {
                 }
             });
         self.back_to = back_to;
+        if asked.is_some() {
+            self.asked = asked;
+        }
         if open.is_some() {
             self.back_to = None;
             self.selected = open;
@@ -443,9 +527,21 @@ impl Browser {
     }
 
     /// `NVF_LAUNCHER_PAGE=codemods:<spec>`, for screenshots: `installed`, `filters`,
-    /// `filtered:<owner/repo>` (every filter set, with that source) or `details:<id>`.
+    /// `filtered:<owner/repo>` (every filter set, with that source), `details:<id>`,
+    /// `on:<id>` or `off:<id>` (the Installed tab with that button pressed), or `running:`
+    /// before any of these (as if the game ran).
     pub(crate) fn aid(&mut self, spec: &str) {
-        if spec == "installed" {
+        if let Some(rest) = spec.strip_prefix("running:") {
+            self.aid_running = true;
+            self.aid(rest);
+        } else if let Some((on, id)) = spec
+            .strip_prefix("on:")
+            .map(|id| (true, id))
+            .or_else(|| spec.strip_prefix("off:").map(|id| (false, id)))
+        {
+            self.tab = Tab::Installed;
+            self.asked = Some((id.to_owned(), on));
+        } else if spec == "installed" {
             self.tab = Tab::Installed;
         } else if spec == "filters" {
             self.more_filters = true;
@@ -469,6 +565,9 @@ impl Browser {
         if let Some((repo, _)) = found {
             self.selected = Some((repo.clone(), id.clone()));
             self.open_id = None;
+        } else if self.refresh.is_none() && self.by_others().any(|(other, _)| other == id) {
+            self.selected = Some((LOCAL.clone(), id.clone()));
+            self.open_id = None;
         }
     }
 
@@ -479,6 +578,13 @@ impl Browser {
 
     /// Everything about the selected mod, under its name and main button.
     fn inspect(&mut self, ui: &mut egui::Ui, repo: Repo, id: String) -> Option<Action> {
+        if repo == LOCAL {
+            self.inspect_local(ui, &id);
+            return None;
+        }
+        let can_change = self.can_change();
+        let on = self.is_on(&id);
+        let mut asked = None;
         let local = self.local.as_ref()?;
         let installed = local.installed.get(&id);
         let owned = installed
@@ -491,7 +597,7 @@ impl Browser {
             .and_then(|(_, r)| r.as_ref().ok())
             .and_then(|c| c.mods.iter().find(|e| e.id == id));
         let mut action = None;
-        let can_change = self.operation.is_none();
+        let switchable = owned.is_some() && local.package(&id).is_some();
         let history = |old: &&Release| {
             owned.is_some_and(|receipt| {
                 version::compare(&old.info.version, &receipt.version).is_some_and(|o| o.is_lt())
@@ -522,7 +628,10 @@ impl Browser {
             .zip(owned)
             .is_some_and(|(entry, receipt)| changed_listed(receipt, entry));
         ui.horizontal_wrapped(|ui| {
-            ui.heading(entry.map_or(id.as_str(), |e| &e.current.info.name));
+            ui.heading(entry.map_or_else(|| local.name(&id), |e| &e.current.info.name));
+            if switchable {
+                switch_button(ui, &id, on, can_change, &mut asked);
+            }
             let (Some(entry), Some(reviewed)) = (entry, reviewed) else {
                 return;
             };
@@ -564,6 +673,9 @@ impl Browser {
         if entry.is_none() {
             ui.label(self.why_unlisted(&id, &repo));
         }
+        if let Some(why) = owned.and_then(|_| local.packages.get(&id)?.broken.as_deref()) {
+            ui.colored_label(theme::p().bad, why);
+        }
         if let Some(receipt) = owned {
             ui.label(format!(
                 "Installed version {}{}",
@@ -585,8 +697,8 @@ impl Browser {
                 .filter(|r| {
                     version::compare(&reviewed.info.version, &r.version).is_some_and(|o| o.is_gt())
                 })
-                .and_then(|_| local.permissions.get(&id))
-                .map(|had| &reviewed.info.permissions - had)
+                .and_then(|_| local.package(&id))
+                .map(|had| &reviewed.info.permissions - &had.permissions)
                 .unwrap_or_default();
             inspect_release(ui, reviewed, local, &added);
             if !changed && entry.previous_versions.iter().any(|old| history(&old)) {
@@ -631,7 +743,64 @@ impl Browser {
                 }
             });
         }
+        if asked.is_some() {
+            self.asked = asked;
+        }
         action
+    }
+
+    /// The details of a mod no source installed: its own manifest.
+    fn inspect_local(&mut self, ui: &mut egui::Ui, id: &str) {
+        let can_change = self.can_change();
+        let on = self.is_on(id);
+        let mut asked = None;
+        let Some(package) = self.local.as_ref().and_then(|l| l.packages.get(id)) else {
+            ui.label("It is no longer installed.");
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(&package.name);
+            if package.broken.is_none() {
+                switch_button(ui, id, on, can_change, &mut asked);
+            }
+        });
+        ui.label(origin_words(&package.origin));
+        if let Some(why) = &package.broken {
+            ui.colored_label(theme::p().bad, why);
+        } else {
+            ui.label(format!("Version {}", package.version));
+            if !package.authors.is_empty() {
+                ui.label(format!("By {}", package.authors.join(", ")));
+            }
+            ui.separator();
+            ui.label(&package.description);
+            ui.strong("Permissions");
+            permission_list(ui, &package.permissions, &BTreeSet::new());
+            if !package.required.is_empty() {
+                ui.strong("Required code mods");
+                for requirement in &package.required {
+                    ui.label(format!("{} ({})", requirement.id, requirement.version));
+                }
+            }
+        }
+        if asked.is_some() {
+            self.asked = asked;
+        }
+    }
+}
+
+/// "On" or "Off", and the button that changes it.
+fn switch_button(
+    ui: &mut egui::Ui,
+    id: &str,
+    on: bool,
+    enabled: bool,
+    asked: &mut Option<(String, bool)>,
+) {
+    ui.label(if on { "On" } else { "Off" });
+    let label = if on { "Turn off" } else { "Turn on" };
+    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+        *asked = Some((id.to_owned(), !on));
     }
 }
 
@@ -660,7 +829,13 @@ fn text(
 }
 
 /// One card. Its response is clicked by a click, or by Enter or Space in focus.
-fn draw_card(ui: &mut egui::Ui, rect: Rect, card: &Card<'_>) -> egui::Response {
+fn draw_card(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    card: &Card<'_>,
+    can_change: bool,
+    asked: &mut Option<(String, bool)>,
+) -> egui::Response {
     let (repo, id) = card.key;
     let sense = if card.opens {
         Sense::click()
@@ -709,11 +884,35 @@ fn draw_card(ui: &mut egui::Ui, rect: Rect, card: &Card<'_>) -> egui::Response {
     top += 18.0;
     text(&painter, area, top, card.description, 14.0, strong, 2);
     top += 38.0;
-    let (badge, color) = badge_text(repo);
+    let (badge, color) = if repo == &LOCAL {
+        (String::new(), p.weak)
+    } else {
+        badge_text(repo)
+    };
     let badge_cut = text(&painter, area, top, &badge, 13.0, color, 2);
     top += 34.0;
+    let mut line = area;
+    if let Some((id, on)) = card.switch {
+        line.max.x -= SWITCH_WIDTH;
+        let corner = egui::pos2(area.right() - SWITCH_WIDTH, area.bottom() - 22.0);
+        let at = Rect::from_min_size(corner, egui::vec2(SWITCH_WIDTH, 22.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().button_padding.y = 1.0;
+                let label = if on { "Turn off" } else { "Turn on" };
+                if ui.add_enabled(can_change, egui::Button::new(label)).clicked() {
+                    *asked = Some((id.to_owned(), !on));
+                }
+                ui.label(RichText::new(if on { "On" } else { "Off" }).color(if on {
+                    p.good
+                } else {
+                    p.weak
+                }));
+            });
+        });
+    }
     if let Some((status, color)) = &card.status {
-        text(&painter, area, top, status, 13.0, *color, 1);
+        text(&painter, line, top, status, 13.0, *color, 1);
     }
     if badge_cut {
         response.on_hover_text(&repo.0)
@@ -746,31 +945,19 @@ fn permission_line(ui: &mut egui::Ui, permission: &str, words: &str) {
     .on_hover_text(permission);
 }
 
-fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local, added: &BTreeSet<String>) {
-    ui.label(format!(
-        "{} · {} · API {}",
-        release.info.version,
-        tier_name(release.tier_shown()),
-        release.info.api
-    ));
-    ui.label(format!(
-        "By {} · {}",
-        release.info.authors.join(", "),
-        release.info.license
-    ));
-    if let Some(reason) = release.unsupported() {
-        ui.colored_label(theme::p().bad, reason);
-    }
-    ui.separator();
-    ui.label(&release.info.description);
-    ui.strong("Permissions");
-    if release.info.permissions.is_empty() {
+/// The permissions in their words and groups, the `added` ones first.
+pub(super) fn permission_list(
+    ui: &mut egui::Ui,
+    permissions: &BTreeSet<String>,
+    added: &BTreeSet<String>,
+) {
+    if permissions.is_empty() {
         ui.label("No additional permissions");
     }
     let own = || {
         PERMISSIONS
             .iter()
-            .filter(|(permission, _)| release.info.permissions.contains(*permission))
+            .filter(|(permission, _)| permissions.contains(*permission))
     };
     if own().any(|(permission, _)| added.contains(*permission)) {
         ui.label(RichText::new("New in this version").color(theme::p().gold));
@@ -790,6 +977,27 @@ fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local, added: &
             permission_line(ui, permission, words);
         }
     }
+}
+
+fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local, added: &BTreeSet<String>) {
+    ui.label(format!(
+        "{} · {} · API {}",
+        release.info.version,
+        tier_name(release.tier_shown()),
+        release.info.api
+    ));
+    ui.label(format!(
+        "By {} · {}",
+        release.info.authors.join(", "),
+        release.info.license
+    ));
+    if let Some(reason) = release.unsupported() {
+        ui.colored_label(theme::p().bad, reason);
+    }
+    ui.separator();
+    ui.label(&release.info.description);
+    ui.strong("Permissions");
+    permission_list(ui, &release.info.permissions, added);
     for permission in release.unknown_permissions() {
         ui.colored_label(theme::p().bad, format!("Unknown permission: {permission}"));
     }

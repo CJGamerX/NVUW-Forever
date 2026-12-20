@@ -2,6 +2,7 @@
 
 mod developer;
 mod install;
+mod needs;
 pub(crate) use developer::launch_args;
 pub(crate) use install::{has_package_manifests, lock as lock_home};
 mod version;
@@ -862,6 +863,10 @@ fn redirect(repo: &Repo, from: &str, to: &str, file: &str) -> Result<String, Str
         Err("Release redirect left the selected GitHub repository or its asset server.".into())
     }
 }
+
+/// Held by each test that sets `NVF_LAUNCHER_CODEMODS_DIR`, which the whole process sees.
+#[cfg(all(test, feature = "dev-source"))]
+static DEV_SOURCE_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Developer builds only (the `dev-source` feature, for testing the page with made-up mods):
 /// with `NVF_LAUNCHER_CODEMODS_DIR=<folder>` set, a source's files are read from
