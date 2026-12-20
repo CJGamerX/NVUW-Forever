@@ -113,6 +113,11 @@ pub struct ActorWorld {
     /// Session epoch of `drawn_picks`, guarded against `Runtime::session_epoch()` so
     /// pre-load entries are discarded on save restore.
     pub(crate) picks_epoch: std::sync::atomic::AtomicU64,
+    /// The skeletons and model lists scripts gave creature bases (SetCRESkeletonModel,
+    /// ToggleCreatureModel; `fnv_game::Game::creature_model_changes`, told by
+    /// `appearance.rs`): a creature drawn from then on is drawn from them (actors.md
+    /// §10.7, #9134).
+    pub creature_models: Mutex<fnv_actor::CreatureModelChanges>,
 }
 
 /// A MatchFaceGeometry call as the resolver applies it ([`ActorWorld::faces`]): the
@@ -170,6 +175,7 @@ impl ActorWorld {
             pinned_picks: Mutex::new(HashMap::new()),
             drawn_picks: Mutex::new(HashMap::new()),
             picks_epoch: std::sync::atomic::AtomicU64::new(0),
+            creature_models: Mutex::new(HashMap::new()),
         }
     }
 
@@ -318,17 +324,23 @@ impl ActorWorld {
         face.fgga = fnv_game::appearance::blend_coefficients(&face.fgga, &source.1, f64::from(m.percent));
     }
 
+    /// The creature `reference` draws, with the skeleton and model list scripts gave its
+    /// Model/Animation source ([`Self::creature_models`]); its animation folder is the
+    /// skeleton's, so it follows too.
     pub fn resolve_creature(&self, base: u32, reference: u32) -> Result<CreatureAppearance, String> {
         self.resolve_creature_inner(base, reference).map(|(c, _, _)| c)
     }
 
     fn resolve_creature_inner(&self, base: u32, reference: u32) -> Result<(CreatureAppearance, FormId, fnv_actor::resolve::ActorPicks), String> {
-        let seed = self.seed(reference);
-        let level = self.level(reference);
+        let resolver = Resolver { actors: &self.actors, forms: &self.forms };
+        let (seed, level) = (self.seed(reference), self.level(reference));
         let pinned = self.pinned_for(seed);
-        let (c, recorded) = Resolver { actors: &self.actors, forms: &self.forms }
-            .resolve_creature_at_pinned(FormId(base), seed, level, pinned.as_ref())
-            .map_err(|e| e.to_string())?;
+        let changes = self.creature_models.lock().ok().filter(|c| !c.is_empty());
+        let (c, recorded) = match changes {
+            Some(c) => resolver.resolve_creature_changed_pinned(FormId(base), seed, level, &c, pinned.as_ref()),
+            None => resolver.resolve_creature_at_pinned(FormId(base), seed, level, pinned.as_ref()),
+        }
+        .map_err(|e| e.to_string())?;
         Ok((c, seed, recorded))
     }
 
