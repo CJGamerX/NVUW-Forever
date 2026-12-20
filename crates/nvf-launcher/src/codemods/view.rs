@@ -34,6 +34,11 @@ pub(crate) struct Browser {
     tier_filter: Option<Tier>,
     permission_filter: Option<&'static str>,
     state_filter: StatusFilter,
+    sort: SortBy,
+    /// List a third party's mods whose ID an official mod also uses.
+    show_copies: bool,
+    /// The tier and permission filters are open.
+    more_filters: bool,
     tab: Tab,
     /// The mod whose details replace the grid.
     selected: Option<(Repo, String)>,
@@ -55,6 +60,43 @@ struct DeveloperPopup {
     listening: bool,
     /// F8, the panel's own key, was just pressed for it.
     refused_f8: bool,
+}
+
+/// The filter row's fixed widths, so it stays one row in the smallest window.
+const SOURCE_WIDTH: f32 = 130.0;
+const STATUS_WIDTH: f32 = 140.0;
+const SORT_WIDTH: f32 = 116.0;
+
+/// A combo box exactly `width` wide, its selected text cut with an ellipsis.
+fn filter_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    width: f32,
+    selected: String,
+    menu: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    // As tall as the buttons beside it, or the theme's padding makes the row step down.
+    let text = ui.text_style_height(&egui::TextStyle::Button);
+    let height = (text + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y);
+    let size = egui::vec2(width, height);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        egui::ComboBox::from_id_salt(id)
+            .width(width)
+            .truncate()
+            .selected_text(selected)
+            .show_ui(ui, menu)
+            .response
+    })
+    .inner
+}
+
+/// The order of the cards; official mods come first in both.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum SortBy {
+    #[default]
+    Name,
+    Source,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +360,8 @@ impl Browser {
         }
 
         ui.horizontal_wrapped(|ui| {
+            // Whole controls move to the next row, never the words inside one.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             if ui
                 .add_enabled(self.operation.is_none(), egui::Button::new("Add Source…"))
                 .clicked()
@@ -338,9 +382,9 @@ impl Browser {
             if self.refresh.is_some() || self.operation.is_some() {
                 ui.spinner();
                 ui.label(if self.operation.is_some() {
-                    "Applying change…"
+                    "Applying…"
                 } else {
-                    "Checking sources…"
+                    "Checking…"
                 });
             }
         });
@@ -354,7 +398,10 @@ impl Browser {
         } else {
             self.source_list(ui);
             self.filters(ui);
-            ui.separator();
+            // The third-party line takes the separator's place, to keep the first card row in.
+            if !self.copies_row(ui) {
+                ui.separator();
+            }
             self.grid(ui);
             None
         };
@@ -469,32 +516,36 @@ impl Browser {
         });
     }
 
+    fn filtered(&self) -> bool {
+        !self.search.trim().is_empty()
+            || self.state_filter != StatusFilter::All
+            || self.source_filter.is_some()
+            || self.tier_filter.is_some()
+            || self.permission_filter.is_some()
+    }
+
+    fn clear_filters(&mut self) {
+        self.search.clear();
+        self.state_filter = StatusFilter::All;
+        self.source_filter = None;
+        self.tier_filter = None;
+        self.permission_filter = None;
+    }
+
     fn filters(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("codemod-source")
-                .selected_text(self.source_filter.as_ref().map_or("All sources", |r| &r.0))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.source_filter, None, "All sources");
-                    for repo in &self.sources {
-                        ui.selectable_value(&mut self.source_filter, Some(repo.clone()), &repo.0);
-                    }
-                });
-            egui::ComboBox::from_id_salt("codemod-tier")
-                .selected_text(self.tier_filter.map_or("All tiers", tier_name))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.tier_filter, None, "All tiers");
-                    for tier in [Tier::Visual, Tier::Gameplay] {
-                        ui.selectable_value(&mut self.tier_filter, Some(tier), tier_name(tier));
-                    }
-                });
-            egui::ComboBox::from_id_salt("codemod-permission")
-                .selected_text(self.permission_filter.unwrap_or("All permissions"))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.permission_filter, None, "All permissions");
-                    for &(permission, words) in PERMISSIONS {
-                        ui.selectable_value(&mut self.permission_filter, Some(permission), words);
-                    }
-                });
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            let source = self.source_filter.as_ref().map(|r| r.0.clone());
+            let shown = source.clone().unwrap_or_else(|| "All sources".to_owned());
+            let response = filter_combo(ui, "codemod-source", SOURCE_WIDTH, shown, |ui| {
+                ui.selectable_value(&mut self.source_filter, None, "All sources");
+                for repo in &self.sources {
+                    ui.selectable_value(&mut self.source_filter, Some(repo.clone()), &repo.0);
+                }
+            });
+            if let Some(source) = source {
+                response.on_hover_text(source);
+            }
             let choices = [
                 (StatusFilter::All, "All statuses"),
                 (StatusFilter::Compatible, "Compatible"),
@@ -506,14 +557,101 @@ impl Browser {
                 .iter()
                 .find(|(s, _)| *s == self.state_filter)
                 .map_or("", |(_, name)| *name);
-            egui::ComboBox::from_id_salt("codemod-status")
-                .selected_text(name)
-                .show_ui(ui, |ui| {
-                    for (status, name) in choices {
-                        ui.selectable_value(&mut self.state_filter, status, name);
+            filter_combo(ui, "codemod-status", STATUS_WIDTH, name.to_owned(), |ui| {
+                for (status, name) in choices {
+                    ui.selectable_value(&mut self.state_filter, status, name);
+                }
+            })
+            .on_hover_text(name);
+            let sorts = [
+                (SortBy::Name, "By name"),
+                (SortBy::Source, "By source"),
+            ];
+            let shown = sorts[usize::from(self.sort == SortBy::Source)].1;
+            filter_combo(ui, "codemod-sort", SORT_WIDTH, shown.to_owned(), |ui| {
+                for (sort, name) in sorts {
+                    ui.selectable_value(&mut self.sort, sort, name);
+                }
+            })
+            .on_hover_text(shown);
+            self.more_filters_button(ui);
+            if self.filtered() && ui.button("Clear filters").clicked() {
+                self.clear_filters();
+            }
+        });
+    }
+
+    /// The tier and permission filters, in a pop-up so they take no room from the cards.
+    fn more_filters_button(&mut self, ui: &mut egui::Ui) {
+        let set =
+            usize::from(self.tier_filter.is_some()) + usize::from(self.permission_filter.is_some());
+        let label = if set == 0 {
+            "More filters".to_owned()
+        } else {
+            format!("More filters ({set})")
+        };
+        let button = ui.add(egui::Button::new(label).selected(self.more_filters));
+        if button.clicked() {
+            self.more_filters = !self.more_filters;
+        }
+        if !self.more_filters {
+            return;
+        }
+        let counts = self.permission_counts();
+        // The list runs to the window's bottom before it scrolls: under the button are the
+        // tier row, the line and the pop-up's margins.
+        let below = ui.ctx().content_rect().bottom() - button.rect.bottom();
+        let height = (below - 80.0).max(120.0);
+        egui::Popup::from_response(&button)
+            .open_bool(&mut self.more_filters)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.tier_filter, None, "All tiers");
+                    for tier in [Tier::Visual, Tier::Gameplay] {
+                        ui.selectable_value(&mut self.tier_filter, Some(tier), tier_name(tier));
                     }
                 });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("codemod-permissions")
+                    .max_height(height)
+                    .min_scrolled_height(height)
+                    .show(ui, |ui| {
+                        ui.selectable_value(&mut self.permission_filter, None, "All permissions");
+                        for (&(permission, words), count) in PERMISSIONS.iter().zip(counts) {
+                            // Only what a mod on this tab has, and the one selected.
+                            if count == 0 && self.permission_filter != Some(permission) {
+                                continue;
+                            }
+                            ui.selectable_value(
+                                &mut self.permission_filter,
+                                Some(permission),
+                                format!("{words} ({count})"),
+                            );
+                        }
+                    });
+            });
+    }
+
+    /// The tick box for third-party copies, when there are any. Whether it was drawn.
+    fn copies_row(&mut self, ui: &mut egui::Ui) -> bool {
+        let hidden = self.shown().1;
+        if hidden == 0 && !(self.show_copies && self.any_copies()) {
+            return false;
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.show_copies, "Show third-party copies");
+            if hidden > 0 {
+                let copies = if hidden == 1 { "copy is" } else { "copies are" };
+                ui.colored_label(
+                    theme::p().weak,
+                    format!("{hidden} third-party {copies} hidden."),
+                );
+            }
         });
+        true
     }
 
     fn source_dialog(&mut self, ctx: &egui::Context, home: &EngineHome) {

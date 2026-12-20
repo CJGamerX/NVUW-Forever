@@ -72,6 +72,87 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("world.destruct", "Makes props destructible with physics debris"),
 ];
 
+/// The heading a permission is listed under in a mod's details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Game,
+    LooksAndSound,
+    MenusAndControls,
+    SavesAndSettings,
+    OtherMods,
+}
+
+impl Group {
+    const ALL: [(Self, &str); 5] = [
+        (Self::Game, "The game"),
+        (Self::LooksAndSound, "Looks and sound"),
+        (Self::MenusAndControls, "Menus and controls"),
+        (Self::SavesAndSettings, "Saves and settings"),
+        (Self::OtherMods, "Other mods and co-op"),
+    ];
+}
+
+/// Each permission's heading, and whether it is strong (it changes the game or the saves).
+const PERMISSION_KINDS: &[(&str, Group, bool)] = {
+    use Group::{
+        Game, LooksAndSound as Looks, MenusAndControls as Menus, OtherMods as Others,
+        SavesAndSettings as Saves,
+    };
+    &[
+        ("game.read", Game, false),
+        ("game.write", Game, true),
+        ("events", Game, false),
+        ("script.functions", Game, false),
+        ("hooks", Game, true),
+        ("save", Saves, true),
+        ("visual.bones", Looks, false),
+        ("visual.nif-data", Looks, false),
+        ("visual.world", Looks, false),
+        ("config", Saves, false),
+        ("net.sync", Others, false),
+        ("world.build", Game, true),
+        ("render.rtt", Looks, false),
+        ("render.material", Looks, false),
+        ("interop.export", Others, false),
+        ("interop.call", Others, false),
+        ("anim.rig", Looks, false),
+        ("ui.menus", Menus, false),
+        ("world.sim", Game, true),
+        ("render.shader", Looks, false),
+        ("assets.preload", Looks, false),
+        ("audio.control", Looks, false),
+        ("ui", Menus, false),
+        ("weather.write", Looks, true),
+        ("vfx.draw", Looks, false),
+        ("audio.play", Looks, false),
+        ("physics.write", Game, true),
+        ("input.bind", Menus, false),
+        ("anim.play", Looks, false),
+        ("ui.overlay", Menus, false),
+        ("combat.write", Game, true),
+        ("content.define", Game, true),
+        ("ai.control", Game, true),
+        ("dialogue.write", Game, true),
+        ("vehicles.control", Game, true),
+        ("anim.pose", Looks, false),
+        ("anim.movement", Game, true),
+        ("physics.rig", Game, true),
+        ("debug.draw", Looks, false),
+        ("anim.assets", Looks, false),
+        ("audio.radio", Looks, false),
+        ("combat.vats", Game, true),
+        ("camera.cinematic", Looks, false),
+        ("world.destruct", Game, true),
+    ]
+};
+
+fn permission_kind(permission: &str) -> Option<(Group, bool)> {
+    PERMISSION_KINDS
+        .iter()
+        .find(|(token, ..)| *token == permission)
+        .map(|&(_, group, strong)| (group, strong))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceTrust {
     OfficialVerified,
@@ -419,6 +500,22 @@ struct Release {
 }
 
 impl Release {
+    /// Visual or Gameplay, from the permissions alone, by the source template's rule
+    /// (`release_notes` in templates/codemods-repo/scripts/generate_index.py): Visual when it
+    /// has a `visual.*` permission and nothing else but `config` and `ui`, else Gameplay. The
+    /// index's own `tier` is not used [design].
+    fn tier_shown(&self) -> Tier {
+        let all = || self.info.permissions.union(&self.info.script_permissions);
+        let visual = all().any(|p| p.starts_with("visual."));
+        let gameplay =
+            all().any(|p| !matches!(p.as_str(), "config" | "ui") && !p.starts_with("visual."));
+        if visual && !gameplay {
+            Tier::Visual
+        } else {
+            Tier::Gameplay
+        }
+    }
+
     fn compatible(&self) -> bool {
         self.unsupported().is_none()
     }
