@@ -5121,8 +5121,6 @@ fn downed(
     }
 }
 
-/// [`downed`]'s work once the game runs in a session.
-#[allow(clippy::too_many_arguments)]
 /// Whether the Activate press respawns a downed player now: not on the frame they went down
 /// (the downed screen has not been up yet, so the press was for something else, and with a
 /// respawn wait of 0 it would take the respawn at once) [design].
@@ -5130,6 +5128,8 @@ fn respawn_taken(just_downed: bool, pressed: bool) -> bool {
     pressed && !just_downed
 }
 
+/// [`downed`]'s work once the game runs in a session.
+#[allow(clippy::too_many_arguments)]
 fn downed_body(
     coop: &mut Coop,
     g: &mut fnv_game::Game<'static>,
