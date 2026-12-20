@@ -2425,4 +2425,7 @@ script also has a ScriptEffectUpdate block, which this engine does not run (belo
   or dead targets) with `self_ref` = target and `action_ref` = attacker, after recording
   `self.jip.hits` so `GetHit*` report this hit and before `actor::add_damage` (with
   `hit_effects::apply` already run beforehand in `nvf-play`), using a transient
-  `InstKey::AmmoImpact` instance removed right after `ScriptEffectStart`.
+  `InstKey::AmmoImpact` instance removed right after `ScriptEffectStart`. This engine
+  applies the Ammo Effects' damage changes before `Game::hit`, so "before the
+  ammunition's Ammo Effects" above is met only in part: the script runs after those
+  damage changes.
