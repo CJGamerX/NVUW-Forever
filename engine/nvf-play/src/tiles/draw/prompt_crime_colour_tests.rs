@@ -41,6 +41,7 @@ fn texts(verb: &str, crime: bool) -> Texts {
         xp_level_up: String::new(),
         needs: std::array::from_fn(|_| String::new()),
         sneak: None,
+        sneak_warning: false,
         prompt_key: Some("E)".into()),
         prompt_verb: Some(verb.into()),
         target_crime: crime,
