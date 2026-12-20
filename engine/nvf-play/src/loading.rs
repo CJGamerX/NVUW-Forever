@@ -1342,9 +1342,10 @@ mod tests {
         assert!(!start_waits_beside(&Loading { trip, start_actors: residents, ..default() }, None), "a travel's screen alone");
     }
 
-    /// Up to the frame after the screen updates, then until the screen is down; whether the
-    /// turn was ever given meanwhile.
+    /// From a screen that is up, update until it is down; whether the turn was ever given
+    /// meanwhile.
     fn turn_seen_until_down(app: &mut App) -> bool {
+        assert!(app.world().resource::<Loading>().active(), "no screen up to follow");
         let t0 = std::time::Instant::now();
         let mut seen = false;
         while app.world().resource::<Loading>().active() {
@@ -1363,6 +1364,8 @@ mod tests {
         app.update();
         let t = Travel { world: None, interior: Some(0x100), feet: [1.0, 2.0, 3.0], heading_deg: 90.0, pitch_deg: None };
         app.world_mut().write_message(TravelRequest(t));
+        app.update();
+        assert!(!app.world().resource::<Loading>().textures_turn, "up, its travel not gone out");
         assert!(turn_seen_until_down(&mut app), "given while nothing else was waited for");
         assert!(!app.world().resource::<Loading>().textures_turn, "the frame it came down");
         app.world_mut().write_message(TravelRequest(t));
