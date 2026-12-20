@@ -233,6 +233,13 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
         // docs/handoff/observer-checks/9093-steal-prompt-systemcolor.md]. Written only
         // while a prompt shows, so the tiles keep their last colour once it goes, as the
         // strings above keep their last value.
+        // The cost, the one #9086 accepts for the sneak word: writing 1 for a prompt that
+        // is no crime sets a trait a mod's own tile may have set otherwise, so a HUD mod
+        // that colours these three file tiles itself (its own `systemcolor`, or
+        // `&nosystemcolor;` with `red`/`green`/`blue`) loses that choice while a prompt is
+        // up. The reported HUDs leave them on `&hudmain;`, where writing 1 changes nothing;
+        // leaving 1 unwritten instead would strand the box red after the first Steal
+        // prompt [design, #9093].
         if texts.prompt_verb.is_some() {
             let colour = if texts.target_crime { 2.0 } else { 1.0 };
             for path in ["justify_center_hotrect", "justify_center_hotrect/button_text", "justify_center_hotrect/PCShortcutLabel"] {
