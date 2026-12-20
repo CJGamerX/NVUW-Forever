@@ -18,12 +18,20 @@ configured with a tag and icon filename (`FalloutNV.esm` `00000F`) returns the
 configured icon filename string while passing a string tag instead of a form fails
 script compilation [observed: original FNV 1.4.0.525 with xNVSE 6.4.9 and yUI 140].
 
+Accordingly, the bounded configuration reader below is wired to `ySIGetTrait
+"filename"` while preserving the existing in-memory `ySIGetTrait` / `ySISetTrait`
+`"tag"` and `"icon"` behavior; `ySIGetTagTrait` is not part of `yUI 140`.
+
 ## Quick Loot source compatibility
 
-Prior compiler notes in `crates/fnv-script/src/compile/gen/x.rs` record
-`ySIGetTagTrait` calls in JustAssortedMods.esp 4.6 (`"string"` with an array
-element as receiver or explicit argument, with no public documentation page)
-[observed: JustAssortedMods.esp 4.6, recorded in `crates/fnv-script/src/compile/gen/x.rs`].
+Standing beside (not replacing) the `yUI 140` observation above, NVForever answers
+`ySIGetTagTrait` as an accepted `[design]` compatibility choice for Just Assorted
+Mods / Quick Loot (maintainer decision, 2026-12-20, #8563). Prior compiler notes
+in `crates/fnv-script/src/compile/gen/x.rs` record `ySIGetTagTrait` calls in
+JustAssortedMods.esp 4.6 (`"string"` with an array element as receiver or explicit
+argument, with no public documentation page) [observed: JustAssortedMods.esp 4.6,
+recorded in `crates/fnv-script/src/compile/gen/x.rs`], and #8562 reports
+`JLMySIItemUDF` and `JLMSortByTagUDF` calling it.
 
 [hypothesis] The function follows the `ySIGetTrait` convention of a trait
 name followed by an optional form. An omitted form uses the receiver's base
@@ -32,9 +40,15 @@ object. An explicit form is queried directly. No tag-string overload is known.
 including session overrides.
 
 [design] NVForever registers this spelling for source calls without assigning
-a native opcode or changing plugin detection. Missing values and unsupported
-traits return the empty string, including with no configuration. Only the
-existing `ySIGetTrait` retains its loaded-book fallback icon.
+a native opcode or changing `yUI 140` plugin detection. Missing values and
+unsupported traits return the empty string, including when ySI JSON packs are
+loaded. Unlike `ySIGetTrait` — which falls back to
+`interface\icons\Misc_Unknown.dds` when ySI JSON packs are loaded — returning
+`""` keeps a miss distinguishable from a matched icon path so callers that test
+for an empty string do not treat an untagged or unmatched item as having the
+fallback icon. Only the existing `ySIGetTrait` retains its loaded-book fallback
+icon. (This difference is a `[design]` choice; it has not been observed in an
+original-game run with a plugin registering `ySIGetTagTrait`.)
 
 ## Source mapping
 
