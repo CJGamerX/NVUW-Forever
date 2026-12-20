@@ -197,3 +197,83 @@ pWriteFileAlt "HO\note.txt" a"#;
     });
     assert!(!dir.0.join("layer").join("HO").exists(), "nothing written to disk");
 }
+
+/// A hotkey mod's INI in its own mod folder: a section of `EditorID=1/0` lines, which the
+/// mod reads line by line (Windows line ends).
+const HOTKEY_INI: &str = r"config\hotkeymod\keys.ini";
+const HOTKEY_TEXT: &[u8] = b"[PRIORITY]\r\nStimA=1\r\nStimB=1\r\nStimC=0\r\n\r\n[CONFIG]\r\niHotkey = 16\r\n";
+
+fn hotkey_mod_over(dir: &Path) {
+    set_roots(Roots {
+        read: vec![dir.join("layer"), dir.join("mods").join("Hotkey"), dir.join("game").join("Data")],
+        hosted_from: Some(1),
+        write: Some(dir.join("layer")),
+        list: Some(Arc::new(|pre: &str| [HOTKEY_INI].iter().filter(|p| p.starts_with(&format!("{pre}\\"))).map(|p| p.to_string()).collect())),
+        reader: Some(Arc::new(|p: &str| p.eq_ignore_ascii_case(HOTKEY_INI).then(|| HOTKEY_TEXT.to_vec()))),
+        lookup: Some(Arc::new(|p: &str| u8::from(p.eq_ignore_ascii_case(HOTKEY_INI)))),
+        ..Roots::default()
+    });
+}
+
+fn with_stimpaks(f: impl FnOnce(&mut Game<'_>)) {
+    let npc_data = [50i32.to_le_bytes().to_vec(), vec![5; 7]].concat();
+    let enit = [u32s(&[5]), vec![0; 4], u32s(&[0]), 0f32.to_le_bytes().to_vec(), u32s(&[0])].concat();
+    let alch = |fid: u32, edid: &str| record(b"ALCH", 0, fid, &[sub(b"EDID", z(edid)), sub(b"FULL", z(edid)), sub(b"DATA", 0.5f32.to_le_bytes().to_vec()), sub(b"ENIT", enit.clone())]);
+    let bytes = [
+        tes4(),
+        top(b"NPC_", &record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), sub(b"DATA", npc_data)])),
+        top(b"ALCH", &[alch(0x821, "StimA"), alch(0x822, "StimB"), alch(0x823, "StimC")].concat()),
+        top(b"FLST", &record(b"FLST", 0, 0x830, &[sub(b"EDID", z("AnyList")), sub(b"LNAM", 0x823u32.to_le_bytes().to_vec())])),
+    ]
+    .concat();
+    let plugins = [Plugin::parse(&bytes, "Stims.esm".into()).unwrap()];
+    let order = LoadOrder::new(&plugins).unwrap();
+    let schemas = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = Schema::load_dir(schemas.join("fnv")).unwrap();
+    let functions = schemas.join("script/functions.json");
+    let catalogue = serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap();
+    let forms = FormStore::build(&order, &schema);
+    let refs = RefTable::build(&order, &schema);
+    let data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(), &catalogue, &refs);
+    let mut game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    f(&mut game);
+}
+
+#[test]
+fn a_hotkey_mods_ini_list_finds_and_uses_the_players_stimpaks() {
+    // A stimpak hotkey mod (Stimpak Hotcontrol) builds its list at each key press: a clone
+    // of a form list, cleared, then each `EditorID=1` line of its INI's section, read from
+    // its mod folder through the game folder's `Data\` path; it counts the player's items
+    // of the clone and uses the first held with EquipItem2, which B42 Inject's use-item
+    // handler animates [observed: the mod's files in the owner's MO2 profile, 2026-12-20;
+    // the key always said there were no stimpaks while the clone counted 0]. The steps
+    // are written here in our own words.
+    let _held = lock();
+    let dir = Dir::new("hotkey");
+    hotkey_mod_over(&dir.0);
+    with_stimpaks(|g| {
+        let build = r#"set rForm to TempCloneForm AnyList 1
+ListClear rForm
+let aRows := GetINISection "PRIORITY" "hotkeymod\keys.ini"
+int iLine
+let iLine := ar_Size aRows
+while (iLine -= 1) >= 0
+    let a := sv_Split (ReadStringFromFile "Data\config\hotkeymod\keys.ini" (iLine + 2), 1) "="
+    if eval (ar_Size a) != 2 || IsFormValid (EditorIDToFormID (a[0])) == 0 || #a[1] == 0
+        continue
+    endif
+    ListAddForm rForm (EditorIDToFormID (a[0])) -2 1
+loop"#;
+        assert_eq!(ask(g, build, "ListGetCount rForm"), XVal::Num(2.0), "StimA and StimB; StimC is 0 and the original's entry cleared");
+        assert_eq!(ask(g, build, "player.GetItemCount rForm"), XVal::Num(0.0), "none held yet");
+        ask(g, "player.AddItem StimB 2\nplayer.AddItem StimC 4", "0");
+        assert_eq!(ask(g, build, "player.GetItemCount rForm"), XVal::Num(2.0), "the held StimB only");
+        // The use: the first held entry, through EquipItem2, raises the use-item event a
+        // handler filtered by the clone hears.
+        let usage = format!(
+            "{build}\nSetOnUseAidItemEventHandler (begin Function {{ref rUsed}}\n    Player.AuxVarSetRef \"*Used\" rUsed\nend) 1 rForm\nint iAt\nlet iAt := ListGetCount rForm\nwhile (iAt -= 1) >= 0\n    if eval player.GetItemCount (ListGetNthForm rForm iAt)\n        player.EquipItem2 (ListGetNthForm rForm iAt) 0 1\n        break\n    endif\nloop"
+        );
+        assert_eq!(ask(g, &usage, "player.GetItemCount StimB"), XVal::Num(1.0), "one used");
+        assert_eq!(ask(g, "", "Player.AuxVarGetRef \"*Used\""), XVal::Ref(0x822), "the use-item handler heard it");
+    });
+}

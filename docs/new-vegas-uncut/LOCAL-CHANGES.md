@@ -3,7 +3,7 @@
 Base: upstream `main` at `35e88d78f` (2026-12-18, version 0.10.0). Changes 1 to 7 were
 made on `fed199e` (2026-12-11) and changes 8 to 33 on `82dd533` (2026-12-13, the nightly,
 version 0.9.2); both were moved over (see "Moved to the nightly" and "Moved to 0.10.0"
-below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 40 on `35e88d78f`.
+below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 41 on `35e88d78f`.
 
 Each change gets a number and four things: what was changed (with the file and function),
 why, the evidence (tagged `[documented]`, `[observed]` or `[hypothesis]`, as the charter
@@ -2176,6 +2176,91 @@ argument. NVForever answered none, so the mod never saw a water source.
 - `BaseRemoveItem`'s catalogue row lists the base as needed; taking the calling
   reference's when it is missing is a [hypothesis].
 
+### 41. A cloned form list is a form list to the functions that take one
+
+**What.**
+
+- `crates/fnv-game/src/functions/refs.rs`: new `is_form_list`. It is true for an FLST
+  record, and for a `TempCloneForm` copy of one (through `unclone`). A clone's entries are
+  its own, the ones `ListClear` and `ListAddForm` gave it (`list_members`).
+- It replaces the check of the form's own record type, which a clone made at run time does
+  not have, wherever a function takes "an item or a form list":
+  - `functions/items.rs` (`items`): `GetItemCount`, `AddItem`, `RemoveItem` and
+    `GetEquipped`;
+  - `game.rs` (the script host's `members`): `ListGetCount`, `GetNumItems` and `ForEach`;
+  - `functions/refs.rs`: `AddFormToFormList`;
+  - `nvse_unlisted.rs`: `ListToArray`;
+  - `nvse_jip6.rs`: `SetMessageDisabled`;
+  - `nvse_jip2.rs`: `AssignKeyword` and `RemoveKeyword`;
+  - `nvse_plugins.rs`: `ToggleItemUnique`;
+  - `nvse_showoff3.rs`: `GetEquippedItemRefForItem`;
+  - `nvse_itr2.rs`: `ShowBarterMenuBlacklist` and `ShowBarterMenuWhitelist`;
+  - `nvse_jip13.rs`: `GetHasContact` and `GetHasContactBase`;
+  - `nvse_ttw.rs`: `MarkActivatorAshPile` and `SetTerminalUIModel`.
+- A weapon's ammo list (`nvse_items.rs`) is left as it was: it comes from the record's
+  NAM0, and no script function writes NAM0, so it can't be a clone.
+
+**Why.** Stimpak Hotcontrol's hotkey (Q in the owner's INI) builds its list of stimpaks at
+each press: a clone of a form list, cleared, then the stimpaks its INI names. It then asks
+the player's `GetItemCount` of the clone. NVForever read the clone as one item, so the
+count was 0 and the key always said there were no stimpaks. `ListGetCount` of a clone read
+0 too, and `ForEach` over one stopped the script ("neither a form list nor a container").
+
+**Evidence.**
+
+- [observed: the mod's files in the owner's MO2 profile, 2026-12-20] The key handler is a
+  user-defined function its Script Runner file compiles. It reads the INI's `[PRIORITY]`
+  lines one by one from the mod's `Config` folder, fills a cloned list with `ListAddForm`,
+  and counts it with `GetItemCount`. It picks the stimpak from the same clone
+  (`ListGetCount`, `ListGetNthForm`) and uses it with `EquipItem2`.
+- [observed: a headless probe, then the tests below] Every step before the count already
+  worked: the section's size from `GetINISection`, `ReadStringFromFile` of the
+  `Data\config\...` file in the mod folder, the line's split, `#`, `EditorIDToFormID`, and
+  `ListAddForm` on the clone (it returned the right index). `GetItemCount` and
+  `ListGetCount` of the clone read 0.
+- [observed in this code] A clone's `GetType` was already 85, since the script host's
+  `form_sig` follows `unclone`, as do the event filters' list matching (`list_members`) and
+  JIP's empty-list wildcard. Only these checks asked the record table directly.
+- [hypothesis, fit to the mod] The original counts a clone's entries: the published mod
+  works there, and it has no other way to find a stimpak.
+- [observed: B42 Inject, B42 Interact, Ingestible Queue and Pipboy Holo Panel in the same
+  profile] B42 Inject and B42 Interact clone lists too. They use them only with `ListClear`
+  and `ListAddForm` and as event filters, which already read a clone's entries, so they
+  were not affected.
+
+**Checked.**
+
+- `fnv-game`, new test target `cloned_form_lists` (3 tests, on a plugin of its own), each
+  through a cleared clone given its entries:
+  - `GetItemCount`, `AddItem` and `RemoveItem`;
+  - `ListGetCount`, `ForEach`, `ListToArray` and `AddFormToFormList`;
+  - `SetMessageDisabled`, `AssignKeyword`, `ToggleItemUnique`, `SetTerminalUIModel`,
+    `GetEquippedItemRefForItem` and `ShowBarterMenuBlacklist`.
+- `jip13` (the integration target): `GetHasContact` with a cloned list.
+- `mo2_mod_files`, new `a_hotkey_mods_ini_list_finds_and_uses_the_players_stimpaks`, with the
+  steps in our own words:
+  - the INI in a mod folder, read through the game folder's `Data\` path, Windows line ends;
+  - the list built from its lines, an `=0` line left out;
+  - the count before and after the player has stimpaks;
+  - the use through `EquipItem2`, heard by a use-item handler filtered by the clone.
+- Mutation checks (12: each of the 11 call sites put back, and the helper without
+  `unclone`): see "Change 41, checked".
+
+**Known limits.**
+
+- Not yet played.
+- A fresh clone of a list starts empty here. In the original it may start with the
+  original's entries (separate work, see `docs/spec-notes/jip-cloned-list-wildcard.md`).
+  Stimpak Hotcontrol and B42 Inject clear their clones first, so it does not matter to them.
+- B42 Inject itself:
+  - Its script's steps were checked headless: the list from its animation folders, the
+    use-item handler filtered by that clone, the consume sound copied onto a cloned sound,
+    the animation path set on a cloned idle, the folder path built with `$`, `PC1st`,
+    string slicing, and `GetFiles` over the MO2 mod folders.
+  - None was wrong. The play build already applies a cloned idle's path and a cloned
+    sound's file, and runs the animations' `ScriptLine:` text keys.
+  - The animation, the attached model and the sounds have not been seen played.
+
 ## Moved to the nightly (2026-12-13)
 
 The base moved from `fed199e` (2026-12-11) to upstream `main` at `82dd533` (2026-12-13,
@@ -2408,6 +2493,45 @@ With changes 1 to 40 in place on upstream `main` `35e88d78f` (see "Moved to 0.10
     Radiant Infinium's seven, HairPatcher's `GenericCheckForm` and Companion Command's
     `ClearModNVSEVars`. No unknown enumeration name: upstream's `DynamicIdle` is B42 Melee
     Bash's.
+  - `ext script-runner --run --udf`: 209 of 209 Script Runner files compile, and the
+    restart (160), new game (43) and exit (1) files run, none stopping; 139 of 139 UDF
+    files compile, none calling a function that nothing knows.
+- The Linux and Windows dists `NVU-F-0.10.0` were built from this tree with
+  `tools/new-vegas-uncut/`.
+- Not done: playing. Nothing above starts the game with the list's data.
+
+## Change 41, checked (2026-12-20, Linux)
+
+With changes 1 to 41 in place on upstream `main` `35e88d78f`, in release, as upstream's CI
+runs the tests:
+
+- The root workspace, `cargo test --workspace --release --no-fail-fast`: all 175 test
+  programs pass (140 test binaries and 35 doc-test runs), 7,003 tests (28 ignored). Among
+  them `fnv-game` 3,410 (5 ignored), with change 41's four new tests; `fnv-script` 340 and
+  `fnv-ui` 196 (1 ignored).
+- How that is counted: one result line per test program. One test in `sup5` runs itself
+  again as a child process, which prints a second result line; that line is left out.
+  [hypothesis, fit to the numbers: that day's log is gone] The 2026-12-18 count above took
+  that line in, as a program and a test of its own, and as all of `sup5` for `fnv-game`.
+  Counted as here, that day had 174 programs, 6,999 tests and `fnv-game` 3,406.
+- `nvforever`'s library: 5,370 passed (3 ignored). `nvf-play`'s library, with its test
+  features: 4,787 passed (9 ignored). Both as on 2026-12-18; change 41 is in `fnv-game`
+  only.
+- `cargo clippy --workspace --all-targets`, at the root and in `engine/`: clean, but for
+  upstream's vendored `gilrs` (two warnings).
+- Mutation checks for change 41, each run as its own build with the file put back byte for
+  byte afterwards (and touched, so the next build is not the mutant's):
+  - each of the 11 call sites with the record-type check put back: `items`, `members`,
+    `AddFormToFormList`, `ListToArray`, `SetMessageDisabled`, the keywords,
+    `ToggleItemUnique`, `GetEquippedItemRefForItem`, the barter filter, the contact lists
+    and the TTW functions' forms;
+  - `is_form_list` without `unclone`.
+  - Each of the 12 makes a test fail. With the files put back, the tests pass.
+- Over the list's profile as it is today (400 plugins on, 769 active mod folders), with
+  this tree's `fnvtool`, the same as on 2026-12-18 [observed]:
+  - `ext report`: all 400 plugins load; 2,336 of 2,338 script units compile from source
+    (Charisma Plus and ICE keep their bytes), with the same nine unknown function names
+    and no unknown enumeration name.
   - `ext script-runner --run --udf`: 209 of 209 Script Runner files compile, and the
     restart (160), new game (43) and exit (1) files run, none stopping; 139 of 139 UDF
     files compile, none calling a function that nothing knows.

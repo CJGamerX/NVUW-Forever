@@ -102,6 +102,9 @@ again. Each could become a code mod (route 3) where the API can express it.
 | Bottle the Water (loose `NVSE` files) | 2 | An activator's or placeable water's water is found from the reference at the crosshair. Open water: not yet (the engine finds only activators' water) | 40 |
 | Oven Cooker (loose `NVSE` files, with KEYWORDS) | 1 | Works headless: Z at an oven tagged by KEYWORDS gives the mod's repair message, and a repaired oven opens the campfire recipes. Animated Workbench is not in the list, so no idle plays | |
 | Desert Ranger Interface | 2 | Its interface sheet and HUD pictures show: with them, the HUD, menus and minigames keep the game's look under Menu Font Sharp. Not yet played | 34 |
+| Stimpak Hotcontrol (loose `NVSE` files and its INI) | 2 | Its key (Q in the owner's INI) finds the player's stimpaks: it counts a cloned list built from its INI, which read 0 before. It uses one with `EquipItem2`, which B42 Inject animates. Checked headless, not yet played | 41 |
+| B42 Inject 0.15b and its item add-ons (loose `NVSE` files, animations) | 2 | Its script's steps work headless: the item list from its animation folders, the use-item handler filtered by that list, the consume sound and the animation path set on cloned forms, and the path built from the item's EditorID. The play build applies a cloned idle's path and a cloned sound's file, and runs the animations' `ScriptLine:` keys. Not yet seen played | 41 |
+| Ingestible Queue (loose `NVSE` file) | 1 | Its Pip-Boy hook is filtered by an array it frees right after, and the filter still matches (the array is kept). Not yet played | |
 | Helmet Overlay 1.10 (`Helmet Overlay.esm`) | 1 | Its config is read from its mod folder under Mod Organizer 2, and the overlay it picks for each headwear lasts over the load. Its installer (a C# script) had not run; the files it places were copied in with the owner's leave. Not yet played | 33 |
 | Vendor stock that mods place: Another Kick in the Head, Ammo Crafting Schematics, Cowboy Coffee, Classic Fallout Weapons Remastered, Dragonskin Tactical Outfit, Cyberware, AQS Sackful of Hats | 2 | Each puts a container its vendor owns in the vendor's cell (72 containers at 31 vanilla vendors, with Um Mounts III's); the vendors sell from them | 26 |
 | NVU-F Core | 3 | Not yet checked; `build.sh` runs `fnvtool codemod check` on it | `nvuf-core` |
@@ -391,3 +394,17 @@ list's other animation, kNVSE and loose-file (ESP-less) mods work on 0.10.0.
   that ignored it.
 - Still open: ICE's hit handler (its script keeps its bytes, and the handler is refused as
   not a function script), Charisma Plus (a syntax error), Bottle the Water at open water.
+
+Asked on 2026-12-20: make B42 Inject work; Q, which should use a stimpak, said there were
+none.
+
+- Q is Stimpak Hotcontrol's key, not B42 Inject's. It builds its list of stimpaks as a
+  clone of a form list, and NVForever read a clone as one item, never as a list: the count
+  was 0 (change 41). The same check was fixed in every other function that takes an item
+  or a list.
+- [observed: a headless run of each step] B42 Inject's own script found no other gap; see
+  change 41's known limits for what was and was not checked. The owner's play logs of
+  2026-12-19 show no aid item used, so what else did not work is not known yet.
+- Stimpak Hotkey ESPLess is on too, on H (`iStimpakHotKey=35`). It finds stimpaks by JIP
+  keyword (`GetKeywordForms` of `Stimpak` and three more). [observed: a search of the 769
+  active mod folders] No mod assigns those keywords, so H finds none; not looked at further.
