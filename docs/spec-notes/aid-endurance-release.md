@@ -41,7 +41,9 @@ from native or imported saves.
 [hypothesis] Order numerical removal by ordinary remaining time for due, eligible
 slots. Use a shared comparator only at the same exact remaining time for a proved
 pair. For a menu Wait step, use the step's one cutoff for a due proved pair, rather
-than ordering the two within that hour. Sleep, travel and generic bulk clock
+than ordering the two within that hour. An eligible END bonus can also expire
+alone at that cutoff, including when a Health modifier is still held; Health-only
+cutoffs do not gain any special settlement. Sleep, travel and generic bulk clock
 advancement are not menu Wait.
 
 [design] The existing due test, script Update/Finish traversal, and original ID

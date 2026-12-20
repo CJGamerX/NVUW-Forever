@@ -30,6 +30,18 @@ fn equal_deadlines_and_strict_threshold_in_both_listings() {
 }
 
 #[test]
+fn solo_endurance_matches_ordinary_expiry() {
+    let mut f = timed(true, (9, 9));
+    f.data
+        .effect_items
+        .get_mut(&FormId(DUAL_BUFF))
+        .unwrap()
+        .retain(|item| item.actor_value == Some(ENDURANCE));
+    clock(&f, 80., &[9], false, (76., 24.));
+    clock(&f, 80., &[], true, (76., 24.));
+}
+
+#[test]
 fn permanent_health_stays_in_its_pool_after_wait() {
     let f = timed(true, (4, 9));
     let mut g = game(&f);
@@ -56,7 +68,9 @@ fn partial_wait_keeps_live_slots_and_ordinary_play_resumes() {
     for order in [false, true] {
         for (durations, remaining, wait_hp, play_hp) in [
             ((4, 129), (0., 3.), (1., 99.), (76., 24.)),
-            ((129, 4), (60., 0.), (20., 140.), (1., 99.)),
+            // A due END slot settles against Health that is still held; the
+            // later Health expiry does not repair the damage a second time.
+            ((129, 4), (60., 0.), (76., 84.), (16., 84.)),
             ((129, 129), (60., 3.), (20., 140.), (16., 84.)),
         ] {
             let f = timed(order, durations);
@@ -401,6 +415,38 @@ fn update_extension_prevents_stale_wait_settlement() {
         assert_eq!(e.elapsed, 120.);
         assert!(e.duration > e.elapsed);
     }
+}
+
+#[test]
+fn update_extension_of_health_does_not_promote_a_collected_pair_to_solo_wait() {
+    let mut f = timed(true, (70, 90));
+    let w = witness_source(
+        &mut f,
+        0xB00,
+        "Begin ScriptEffectUpdate\nModNthTempEffectTimeLeft 1 250\nEnd".into(),
+    );
+    f.data
+        .effect_items
+        .get_mut(&FormId(DUAL_BUFF))
+        .unwrap()
+        .insert(0, w);
+    let mut g = game(&f);
+    let r = actor(&mut g, true);
+    let ids = g.ingest(r, FormId(DUAL_BUFF)).effects;
+    damage(&mut g, r, 140.);
+    g.pass_wait_hours(1.);
+    check(
+        &mut g,
+        r,
+        (20., 140.),
+        "the collected pair is no longer valid",
+    );
+    assert_eq!(held(&g, r), (60., 0.));
+    assert_eq!(finished(&g, &ids), [ids[0], ids[2]]);
+    assert!(g
+        .effects
+        .iter()
+        .any(|e| e.id == ids[1] && e.elapsed < e.duration));
 }
 
 #[test]

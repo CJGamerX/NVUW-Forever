@@ -895,11 +895,7 @@ impl Game<'_> {
                 });
             }
         }
-        expiries.retain(|_, groups| {
-            groups.iter().any(|g| {
-                g.endurance.is_some() && (mode == AidExpiryMode::Ordinary || g.health.is_some())
-            })
-        });
+        expiries.retain(|_, groups| groups.iter().any(|g| g.endurance.is_some()));
     }
 
     pub(crate) fn settle_aid_expiries(
@@ -971,7 +967,12 @@ impl Game<'_> {
                     });
                 match mode {
                     AidExpiryMode::Ordinary => modifier || witness,
-                    AidExpiryMode::Wait => pair && (modifier || witness),
+                    // Admit an END-only cutoff, not a collected pair that a callback
+                    // has since made incomplete.
+                    AidExpiryMode::Wait => {
+                        (pair && (modifier || witness))
+                            || (g.health.is_none() && end.is_some_and(|(index, _)| index == i))
+                    }
                 }
             }
         }) {
