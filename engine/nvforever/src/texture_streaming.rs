@@ -62,11 +62,13 @@
 //! ([`Hold`]): its last wait. A screen (`Loading::active`, a seamless door's black too) is
 //! ready once the place has settled, it is the textures' turn (`Loading::textures_turn`: the
 //! screen, its travel gone out, waits for nothing else, its caps applied) and there is a
-//! primary view to size from [design: in a measured Goodsprings start no swept shape was
-//! shown until about 20 frames before the screen came down (cells are spawned hidden and
-//! shown when their last reference has spawned, world.rs `finish_cell`, which does not
-//! explain the whole wait), so a hold begun earlier sized nothing and ended at once; the turn
-//! also covers the cells, the actors in view, the start's residents and scripts]. The hold
+//! primary view to size from. [observed: a Goodsprings start of this branch, 2026-12-19,
+//! with the hold begun before the turn: no swept shape was shown until about 20 frames
+//! before the screen came down, and the hold sized nothing and ended at once; cells are
+//! spawned hidden and shown when their last reference has spawned, world.rs `finish_cell`,
+//! which does not explain the whole wait] [design: so the textures' wait is the screen's
+//! last; the turn also covers the cells, the actors in view, the start's residents and
+//! scripts]. The hold
 //! begins on the first ready frame and ends when a sweep made wholly on ready frames, sizing
 //! at least one shape, ends with no reload in flight and nothing left below its target
 //! ([`clean_sweep`]), or [`TEXTURES_HOLD_SECS`] after it began, however many frames in
@@ -193,8 +195,8 @@ pub const BEHIND_MAX_IN_FLIGHT: usize = 16;
 /// flight, the read pool bounds them (see [`BEHIND_MAX_IN_FLIGHT`])]
 pub const BEHIND_STARTS_PER_FRAME: usize = 16;
 
-/// Seconds a loading screen waits at most for its textures to sharpen ([`Hold`]), from when
-/// the world's own waits are over. [design: a screen must never hang on textures; a reload
+/// Seconds a loading screen waits at most for its textures to sharpen ([`Hold`]), from the
+/// hold's first frame. [design: a screen must never hang on textures; a reload
 /// reads for 150-850 ms, so a few rounds of [`BEHIND_MAX_IN_FLIGHT`] fit, and those left
 /// sharpen after the screen, as in play]
 pub const TEXTURES_HOLD_SECS: f64 = 3.0;
@@ -558,12 +560,13 @@ struct InFlight {
 /// What may be started this frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Gate {
-    /// The place settled, and no loading screen up or one whose world's own waits are over.
+    /// The place settled, and no loading screen up or one whose hold has begun (held or over:
+    /// [`Hold::begun`]).
     pub open: bool,
     /// Memory tight (module notes): demotions allowed.
     pub tight: bool,
-    /// Behind a loading screen whose world's own waits are over (module notes, **Behind the
-    /// loading screen**): a promotion does not wait, the larger limits
+    /// Held behind a loading screen ([`Hold::busy`]; module notes, **Behind the loading
+    /// screen**): a promotion does not wait, the larger limits
     /// ([`BEHIND_MAX_IN_FLIGHT`], [`BEHIND_STARTS_PER_FRAME`]), no demotion.
     pub behind: bool,
 }
@@ -1176,8 +1179,9 @@ fn stream(
     match step {
         HoldStep::Began => state.hold_promoted = state.tracker.counters.promoted,
         HoldStep::Capped => {
-            let (below, _) = state.tracker.left(now);
-            warn!("texture streaming: {below} textures still below target after {TEXTURES_HOLD_SECS:.0} s behind the loading screen; going on (they sharpen after it)");
+            let (below, failed) = state.tracker.left(now);
+            let failed = failed_suffix(failed);
+            warn!("texture streaming: {below} textures still below target after {TEXTURES_HOLD_SECS:.0} s behind the loading screen; going on (they sharpen after it){failed}");
         }
         _ => {}
     }
@@ -1254,7 +1258,7 @@ fn stream(
         // reload's back-off said apart, after the shapes (the start of the line is matched).
         let (below, failed) = state.tracker.left(now);
         let n = state.tracker.counters.promoted - state.hold_promoted;
-        let failed = if failed > 0 { format!(", {failed} waiting after a failed reload") } else { String::new() };
+        let failed = failed_suffix(failed);
         info!("texture streaming: {n} textures sharpened behind the loading screen in {:.0} ms, {below} still below target ({} shapes sized){failed}", secs * 1000.0, state.last_sized);
     }
     set_textures_busy(&mut loading, state.hold.busy());
@@ -1302,6 +1306,16 @@ fn stream(
 /// the player will see; the hold goes on, to its cap if need be].
 fn clean_sweep(sharpened: bool, sized: usize) -> bool {
     sharpened && sized > 0
+}
+
+/// What the hold's end lines add for the textures waiting out a failed reload's back-off
+/// (nothing without any).
+fn failed_suffix(failed: usize) -> String {
+    if failed > 0 {
+        format!(", {failed} waiting after a failed reload")
+    } else {
+        String::new()
+    }
 }
 
 /// Whether a frame is ready for the hold (module notes, **Behind the loading screen**): a
@@ -1422,7 +1436,7 @@ mod tests {
 
     const OPEN: Gate = Gate { open: true, tight: false, behind: false };
     const TIGHT: Gate = Gate { open: true, tight: true, behind: false };
-    /// Behind a loading screen whose world's own waits are over, memory tight or not.
+    /// Held behind a loading screen, memory tight or not.
     const BEHIND: Gate = Gate { open: true, tight: false, behind: true };
     const BEHIND_TIGHT: Gate = Gate { open: true, tight: true, behind: true };
 

@@ -253,11 +253,11 @@ pub struct Loading {
     /// so the hold comes once, at the true end. Set by the screen's own system, which alone
     /// knows all it waits for, its caps applied (physics, the scripts); false with no screen,
     /// under a cover, and cleared as a screen begins or comes down. nvforever's texture
-    /// streamer begins its wait only then, the screen's last: in a measured Goodsprings start
-    /// no world shape it sweeps was shown until about 20 frames before the screen came down
-    /// (cells are spawned hidden and shown when their last reference has spawned, nvforever
-    /// `world.rs` `finish_cell`; that does not explain the whole wait), so earlier there was
-    /// nothing to size. It reads this one frame later and raises [`Loading::textures_busy`] in
+    /// streamer begins its wait only then, the screen's last [design], since earlier there was
+    /// nothing to size [observed: a Goodsprings start of this branch, 2026-12-19: no world
+    /// shape it swept was shown until about 20 frames before the screen came down; cells are
+    /// spawned hidden and shown when their last reference has spawned, nvforever `world.rs`
+    /// `finish_cell`, which does not explain the whole wait]. It reads this one frame later and raises [`Loading::textures_busy`] in
     /// time: the frame the turn is given is the first of [`SETTLE_FRAMES`] the screen needs
     /// with nothing waited for, and the wait arrives in the next.
     pub textures_turn: bool,
@@ -1385,6 +1385,24 @@ mod tests {
         app.world_mut().write_message(Uncover);
         app.update();
         assert!(!app.world().resource::<Loading>().textures_turn);
+    }
+
+    /// A cover over the start's screen: the start's wait list gives the turn (nothing but the
+    /// textures waited for), the cover withholds it.
+    #[test]
+    fn a_cover_over_the_starts_screen_has_no_turn() {
+        let mut app = app();
+        app.insert_resource(StartCover);
+        app.update();
+        assert!(app.world().resource::<Loading>().textures_turn, "the start's screen alone, nothing waited for");
+        // The textures' own wait keeps the start's screen up, and is no other wait.
+        app.world_mut().resource_mut::<Loading>().textures_busy = true;
+        app.world_mut().write_message(CoverRequest { to: None });
+        for _ in 0..5 {
+            app.update();
+            let l = app.world().resource::<Loading>();
+            assert!(l.starting() && l.cover && !l.textures_turn, "covered");
+        }
     }
 
     /// A seamless door's travel behind black has its turn as a screen's does.
