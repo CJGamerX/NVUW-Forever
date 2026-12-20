@@ -320,7 +320,7 @@ pub fn register(app: &mut App) {
         setting(
             PRESET_KEY,
             "Mobile preset",
-            "Battery: 30 FPS, 33% (SGSR 2), Fast shadows. Balanced: 30 FPS, 50% (SGSR 2). Quality: 60 FPS, native (100%). Balanced and Quality use Smooth shadows. Menus stay at display resolution.",
+            "Battery: 30 FPS, 33% (SGSR 2), Fast shadows. Balanced: 30 FPS, 50% (SGSR 2). Quality: 60 FPS, native. Menus stay at display resolution.",
         ),
         ChoiceList {
             names: |w| {
