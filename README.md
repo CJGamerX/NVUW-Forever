@@ -1,6 +1,6 @@
 # NVUW-Forever: Uncut Wastelands Forever
 
-This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its `main` at `35e88d78f` (2026-12-18, version 0.10.0; branch `new-vegas-uncut-nightly`). It adds 44 engine changes so that the code mods of a 400-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
+This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its `main` at `20e437a6d` (2026-12-20, version 0.10.1; branch `new-vegas-uncut-nightly`). It adds 44 engine changes so that the code mods of a 400-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
 
 Until 2026-12-18 the fork was called NVU-F (New Vegas Uncut Forever). The build scripts, the dist folders (`NVU-F-<version>-…`), `nvu-f/` and the `NVU-F local change N` tags in the code keep that name.
 
@@ -27,7 +27,7 @@ The Windows script does the same, cross-compiled, but leaves the code mod check 
 The result is NVForever with the 44 changes, for one job: running the New Vegas Uncut mod list.
 - It plays Fallout: New Vegas from your own game folder. It only reads `Data` and never writes into the game folder or `Documents\My Games\FalloutNV`.
 - Started on the list's Mod Organizer 2 instance (`--mo2`, see [docs/mod-organizer-2.md](docs/mod-organizer-2.md)), it loads all 400 plugins of the list in its order; upstream stops at 255.
-- It compiles 2,336 of the list's 2,338 script units that use the script extenders from their source. Then it runs them, with the fixes below: the mounts of Um Mounts III and Illyism's rideable creatures, the giant cazador's flight, the NV Animated Portable Bed, climbing, B42 Melee Bash, the FO4 Power Armor Features menu, Live Dismemberment and Critical Damage Overhaul's hit and effect scripts, Desert Ranger Interface, Bottle the Water, Stealth Takedown Framework's slow motion, and the other mods named in the changes.
+- It compiles 2,273 of the list's 2,275 script units that use the script extenders from their source (since 0.10.1, 63 functions defined with `Begin Function` run from their compiled code instead, as in the original). Then it runs them, with the fixes below: the mounts of Um Mounts III and Illyism's rideable creatures, the giant cazador's flight, the NV Animated Portable Bed, climbing, B42 Melee Bash, the FO4 Power Armor Features menu, Live Dismemberment and Critical Damage Overhaul's hit and effect scripts, Desert Ranger Interface, Bottle the Water, Stealth Takedown Framework's slow motion, and the other mods named in the changes.
 - `nvuf-core` is a small Lua code mod that shows NVU-F's code mods run. After a game loads, the log says `NVU-F code mods running (build 1)`, and `NVUF_Build` in the console answers 1.
 
 To play, unpack the Windows zip, or use the Linux folder, outside the game folder, and start `nvforever-launcher`. The first time, point it at your Fallout: New Vegas folder. What has and hasn't been played yet is under [Checks](#checks) and [Still open](#still-open).
@@ -35,7 +35,7 @@ To play, unpack the Windows zip, or use the Linux folder, outside the game folde
 ## The changes, by area
 
 ### Load order
-- **1. More than 255 plugins.** The load order keeps up to 4,096 plugins, where upstream drops everything past the 255th along with its dependents. With 255 or fewer, nothing changes. Past that, the tail plugins share slot 0xFD, and each tail plugin's new records get FormIDs there in load order. On 0.10.0 this also covers kNVSE's new animation folders by plugin and form (#8075).
+- **1. More than 255 plugins.** The load order keeps up to 4,096 plugins, where upstream drops everything past the 255th along with its dependents. With 255 or fewer, nothing changes. Past that, the tail plugins share slot 0xFD, and each tail plugin's new records get FormIDs there in load order. On 0.10.0 this also covers kNVSE's new animation folders by plugin and form (#8075). On 0.10.1 also its entries for a plugin's forms (#8613): an entry for a plugin past the 255th holds for that plugin's forms, not for every plugin sharing its slot.
 
 ### Script compiler and runtime (`fnv-script`)
 - **2.** A comma right after a function's name on a `set` line is read as the argument separator (Universal Item Sorter).
@@ -53,7 +53,7 @@ To play, unpack the Windows zip, or use the Linux folder, outside the game folde
 ### Script functions and plugin answers (`fnv-game`)
 - **6.** VATS area queries for Back and Front, and the four `GetVATS…TargetVisible`, callable from scripts. Before, they read 0 (the Climbing mod's wall test, AKH).
 - **11.** Outside OnActivate, `GetActionRef` and `IsActionRef` give the reference's last activator (Workbench Repairs).
-- **17.** `IsPluginInstalled "itr-nvse"` answers 1 (version 1.1.0); the engine already runs its functions (FO4 Power Armor Features' start-up check).
+- **17.** `IsPluginInstalled "itr-nvse"` answers 1 (version 1.1.0); the engine already runs its functions (FO4 Power Armor Features' start-up check). Since 0.10.1 upstream answers it itself, as version 2.3.0, which is what the build now reports.
 - **24.** `GetOptionalPatch` answers whether NVForever already behaves as that JIP LN patch would, e.g. `uNPCPerks` gives 1, since any actor holds the perks scripts give it. Before, every name gave 0 (FO4 Power Armor Features asked at every load).
 - **33.** A script's file path under the game's folder that starts with `Data\` now reads the Data the game sees, Mod Organizer 2's mod folders included (`ReadArrayFromFile`, `ReadStringFromFile` and the other file readers). JIP's temporary (`*`) variables now last over a load, as the event handlers do. Helmet Overlay needs both: it reads its config that way, and keeps each helmet's overlay in such variables, set once at the main menu. Before, no overlay showed.
 - **35.** In a hit handler, the base game's `GetHitLocation` and `GetLastHitCritical` read the hit being handled, as JIP's getters do. Before, they read the previous hit (Live Dismemberment, Critical Damage Overhaul).
@@ -67,7 +67,7 @@ To play, unpack the Windows zip, or use the Linux folder, outside the game folde
 
 ### Player movement, furniture, inventory, menus (`nvf-play`, `nvforever`)
 - **8.** A recipe menu a script opens while the Pip-Boy inventory is up replaces the inventory, instead of opening blank (Psyker's Psionic Research).
-- **9.** A script's small move of the player (SetPos Z a few units a frame) is made at once, not dropped as "already there" (the Climbing mod, jetpacks, ledge grabs).
+- **9.** A script's small move of the player (SetPos Z a few units a frame) is made at once, not dropped as "already there" (the Climbing mod, jetpacks, ledge grabs). Since 0.10.1 upstream moves the player a step itself (#8915), but drops a lift of under 4 units and sets a bigger one back on the ground; this change still makes a lift exactly.
 - **10.** Armour with no body slots still runs its OnEquip from the inventory (NV Animated Portable Bed's item).
 - **15.** The player's contacts (`GetContactRefs`) are what a slightly larger capsule touches: floor, wall, a person beside them. Before, the list was always empty (the Climbing mod).
 - **19.** The player can use furniture a script created with PlaceAtMe (the Portable Bed's Sleep button). Since 0.10.0 upstream's own `furniture::placed_at` does this.
@@ -99,21 +99,23 @@ B42 fires a fan of short "rays" with FireWeapon from a hidden marker at the play
 
 ## Checks
 
-On 0.10.0 (upstream `main` `35e88d78f` merged in), 2026-12-20, on Linux, in release as upstream's CI runs the tests:
-- Root workspace: all 176 test programs pass (141 test binaries and 35 doc-test runs), 7,010 tests (28 ignored), among them `fnv-game` 3,417, `fnv-script` 340 and `fnv-ui` 196.
-- `nvf-play`'s library, 4,787 tests, and `nvforever`'s, 5,372, pass.
+On 0.10.1 (upstream `main` `20e437a6d` merged in), 2026-12-20, on Linux, in release as upstream's CI runs the tests:
+- Root workspace: all 177 test programs pass (142 test binaries and 35 doc-test runs), 7,291 tests (30 ignored), among them `fnv-game` 3,525, `fnv-script` 345 and `fnv-ui` 198.
+- `nvf-play`'s library, 4,887 tests, and `nvforever`'s, 5,612, pass.
+- The engine workspace's own tests (upstream CI's "Engine tests"): 1,295 pass and one fails, upstream's own: `nvf-coop` has a co-op feature (7759) with no name. It fails the same on upstream `main`; the fork does not touch `nvf-coop`.
+- Upstream CI's other checks pass: the game-data guard, `tools/smoke verify`, and the Python self-tests of `tools/codemod_wasm`, `parity-lab` and `tools/capture`.
 - Clippy is clean at the root and in `engine/`, apart from the vendored `gilrs`'s two deprecation warnings.
-- Over the list's profile as it is today (400 plugins, 769 active mod folders), `fnvtool`: all 400 plugins load, 2,336 of 2,338 script units compile from source (Charisma Plus and ICE keep their bytes), all 209 Script Runner files compile and the 204 that run at a restart, a new game or the exit run, and all 139 UDF files compile.
-- Mutation checks: with each new fix taken out, its test fails (11 checks for change 34, 13 for changes 35 to 40, 12 for change 41, one each for changes 42 and 43, and two for change 44). Change 29 has no test of its own; see LOCAL-CHANGES.md.
-- Played on Windows under Proton: changes 1 to 31, on 0.9.2. On Linux, the 0.10.0 dist since 2026-12-20: change 41's Q uses a stimpak. Changes 32 to 40 and 42 to 44 haven't been checked in play yet. Not every change has been put to its test in play: B42 Melee Bash (20–23) and Fallout 4 Power Armor Features' uNPCPerks (24) are still open, see CODE-MODS.md. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The giant cazador flies: it climbs as it runs, glides down and lands alive (change 31).
+- Over the list's profile as it is today (400 plugins, 769 active mod folders), `fnvtool`: all 400 plugins load, 2,273 of 2,275 script units compile from source (Charisma Plus and ICE keep their bytes; 63 `Begin Function` units run from their compiled code since 0.10.1), all 209 Script Runner files compile and the 204 that run at a restart, a new game or the exit run, and all 139 UDF files compile.
+- Mutation checks: with each new fix taken out, its test fails (11 checks for change 34, 13 for changes 35 to 40, 12 for change 41, one each for changes 42 and 43, two for change 44, and on 0.10.1 one for change 1's plugin entries and two for change 9's lift). Change 29 has no test of its own; see LOCAL-CHANGES.md.
+- Played on Windows under Proton: changes 1 to 31, on 0.9.2. On Linux, the 0.10.0 dist since 2026-12-20: change 41's Q uses a stimpak. On Windows under Proton, 2026-12-20, changes 1 to 44 on 0.10.0: B42 Inject works, Q and the Pip-Boy's aid items alike (changes 41 and 42), and the giant cazador flies. Changes 32 to 40, 43 and 44 haven't been checked in play yet. Not every change has been put to its test in play: B42 Melee Bash (20–23) and Fallout 4 Power Armor Features' uNPCPerks (24) are still open, see CODE-MODS.md. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The giant cazador flies: it climbs as it runs, glides down and lands alive (change 31).
 
 ## Clean-room
 No xNVSE, JIP LN, JohnnyGuitar or kNVSE source was used, and no game executable was read. Mod behaviour comes from `fnvtool` decompiles of the plugins, the mods' own script files and animations, and NVForever's own play logs. kNVSE's text keys (changes 43 and 44) follow its public text key reference.
 
 ## Still open
-- Not yet checked in play: changes 32 to 40 and 42 to 44, and the 0.10.0 build as a whole (1,434 upstream commits merged in).
+- Not yet checked in play: changes 32 to 40, 43 and 44, and the 0.10.1 build as a whole (1,975 upstream commits merged in).
 - Two script units keep their compiled bytes instead of running from source: Charisma Plus (a syntax error) and ICE (an unresolved name); ICE's hit handler is refused as "not a function script". Companion Command calls `ClearModNVSEVars`, which NVForever doesn't know yet. B42 Melee Bash's `DynamicIdle` is known since upstream `35e88d78f`, and Agonize and HumanizeBrutalize run from source since change 38.
-- Bottle the Water at open water: the engine finds only an activator's water.
+- Bottle the Water at open water: `GetCrosshairWater` finds only an activator's water. Since 0.10.1 the engine's own crosshair finds open water (#8435), but scripts are not told of it.
 - The giant cazador loses far more health than the hits the log shows, and after the first hit its maximum reads 59 where its record says 800.
 - The rest of what is open is in [CODE-MODS.md](docs/new-vegas-uncut/CODE-MODS.md).
 

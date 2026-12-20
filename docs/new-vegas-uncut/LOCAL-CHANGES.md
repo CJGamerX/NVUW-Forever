@@ -1,9 +1,10 @@
 # Local changes to NVForever for New Vegas Uncut Forever
 
-Base: upstream `main` at `35e88d78f` (2026-12-18, version 0.10.0). Changes 1 to 7 were
+Base: upstream `main` at `20e437a6d` (2026-12-20, version 0.10.1). Changes 1 to 7 were
 made on `fed199e` (2026-12-11) and changes 8 to 33 on `82dd533` (2026-12-13, the nightly,
 version 0.9.2); both were moved over (see "Moved to the nightly" and "Moved to 0.10.0"
-below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 41 on `35e88d78f`.
+below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 44 on `35e88d78f`
+(see "Moved to 0.10.1 at 20e437a6d").
 
 Each change gets a number and four things: what was changed (with the file and function),
 why, the evidence (tagged `[documented]`, `[observed]` or `[hypothesis]`, as the charter
@@ -47,6 +48,11 @@ forms, the save's gone slot) and 0xFF the forms made in play.
   `ui_hudbar.rs`, `sound_extender.rs`, `jip_ccc.rs`, `ysi_filename.rs`, `itr_cover.rs`,
   `fnv-voice/src/index.rs`, `coverage.rs`. Since 0.10.0 also kNVSE's folders by plugin and
   form, new upstream (`nvse_anim_folders::form_folders`, #8075; see "Moved to 0.10.0").
+  Since 0.10.1 also its entries for a plugin's forms (an entry naming a plugin and no form,
+  #8613): the plugin a form comes from is the slot plan's
+  (`nvse_anim_folders::form_plugin_position`), not the top byte, which named the plugin at
+  load position 253 for every packed plugin's form and no packed plugin after it (see
+  "Moved to 0.10.1 at 20e437a6d").
 - Saves: `fnv_save::SaveHeader::packed` lists the packed plugins and their runs (written only
   when there are any); `PluginRemap` turns a saved shared-slot FormID into its plugin and
   object ID and then into the current FormID, so a save survives a changed load order.
@@ -100,6 +106,9 @@ rest, and with them their dependents.
 - `cargo test --release --locked -p fnv-save`: `shared_slot_form_ids_follow_their_plugin_and_record`
   (a packed plugin gone, one renumbered, one newly packed, one past index 255 moved).
 - `cargo check --workspace --all-targets --release --locked`, and the same in `engine/`.
+- `cargo test --release --locked -p fnv-game --test anim_form_folders`:
+  `a_folder_for_a_plugin_past_the_255th_names_its_own_form` (0.10.0) and
+  `a_plugin_entry_past_the_255th_holds_for_that_plugins_forms_only` (0.10.1).
 
 **Tried and taken back.** Writing the runs into each `PluginEntry` of a save: every test that
 builds a plugin list would have needed changing, so they went into the header instead.
@@ -354,6 +363,14 @@ not in the original [hypothesis].
 
 **Checked.** `nvf-play` `phys::nudge_tests::a_climb_step_is_made_exactly_and_a_drop_rests_on_the_floor`.
 
+**On 0.10.1.** Upstream now puts the player at a spot a step away itself, by the arrival
+rule (#8915), and still leaves a move of under a unit across and 4 units up as "where they
+stand". Since the merge, a lift of more than a unit within a step is made exactly as here
+(`script.rs` `climbs`, tested by
+`climb_tests::a_small_lift_is_made_exactly_and_other_moves_are_not`), and any other step,
+across or down, is upstream's arrival rule; this change no longer puts a move down on the
+floor under it itself. See "Moved to 0.10.1 at 20e437a6d".
+
 ### 10. Armour with no body slots runs its OnEquip from the inventory
 
 **What.** `engine/nvf-play/src/menu/model.rs` (`MenuModel::apply`, the inventory's equip,
@@ -597,6 +614,10 @@ screenshot, 2026-12-13).
 
 **Checked.** `fnv-game` `synthetic::built_in_plugins_report_installed` (itr-NVSE installed and
 not below 10100).
+
+**On 0.10.1.** Upstream reports itr-NVSE itself, as 20300, its 2.3.0 [observed by upstream:
+a capture of the original]. That is above the 10100 FO4 Power Armor Features asks for, so
+upstream's row is kept, and this change is upstream's own now; the test above still passes.
 
 ### 18. A scripted shot passes a body it starts inside
 
@@ -2170,9 +2191,10 @@ argument. NVForever answered none, so the mod never saw a water source.
 **Known limits.**
 
 - Not yet played.
-- Bottle the Water at open water still does nothing. `GetCrosshairWater` finds only an
-  activator's water, and the play build drinks only from activators: open water surfaces
-  are not looked at.
+- Bottle the Water at open water still does nothing: `GetCrosshairWater` finds only an
+  activator's water. Since 0.10.1 upstream's play build drinks from placed water and cell
+  water too, and its crosshair finds them (#8435), but scripts are not told of that water;
+  `GetCrosshairWater` could read it now.
 - `BaseRemoveItem`'s catalogue row lists the base as needed; taking the calling
   reference's when it is missing is a [hypothesis].
 
@@ -2249,7 +2271,9 @@ count was 0 and the key always said there were no stimpaks. `ListGetCount` of a 
 **Known limits.**
 
 - Played on 2026-12-20, on the Linux dist: Q uses a stimpak (the owner's report). Items
-  picked in the Pip-Boy were still lost, to Ingestible Queue (change 42).
+  picked in the Pip-Boy were still lost, to Ingestible Queue (change 42). Later that day,
+  on the Windows build under Proton with changes 1 to 44 on 0.10.0: "b42 inject" works
+  (the owner's report).
 - A fresh clone of a list starts empty here. In the original it may start with the
   original's entries (separate work, see `docs/spec-notes/jip-cloned-list-wildcard.md`).
   Stimpak Hotcontrol and B42 Inject clear their clones first, so it does not matter to them.
@@ -2260,7 +2284,9 @@ count was 0 and the key always said there were no stimpaks. `ListGetCount` of a 
     string slicing, and `GetFiles` over the MO2 mod folders.
   - None was wrong. The play build already applies a cloned idle's path and a cloned
     sound's file, and runs the animations' `ScriptLine:` text keys.
-  - The animation, the attached model and the sounds have not been seen played.
+  - The animation, the attached model and the sounds have not been seen played. The
+    owner's report of 2026-12-20 above says it works; the play log shows B42 Inject's
+    Sunset Sarsaparilla model loaded at a drink [observed].
 
 ### 42. `DispatchEventAlt` passes on the script's own reference when none is written
 
@@ -2334,7 +2360,10 @@ its animation, Hit's packs' included.
 
 **Known limits.**
 
-- Not yet played.
+- Played on 2026-12-20, on the Windows build under Proton with changes 1 to 44 on 0.10.0:
+  "b42 inject" works (the owner's report). [observed: that run's log] Ingestible Queue,
+  which holds what is picked in the Pip-Boy, printed the start and the end of its queue
+  five times.
 - 35 item folders name items that no plugin in the list has: 24 `Cannabis` items (Marijuana
   - B42 Inject; the marijuana mod it is made for is not in the list), eight from Fallout 3
   or TTW (`DLC03AquaPura`, `TTWAntNog` and others), JSawyer Ultimate Edition's two
@@ -2543,6 +2572,39 @@ later, still version 0.10.0), merged as before. Two files conflicted:
   know (see "On 0.10.0, checked").
 - `engine/nvf-play/src/script.rs`: upstream's `ScriptState::init_runtime`, with change
   24's patch options set right after it.
+
+## Moved to 0.10.1 at 20e437a6d (2026-12-20)
+
+The owner merged upstream `main` at `20e437a6d` (2026-12-20, version 0.10.1, 541 commits
+after `35e88d78f`; 868 files) into the fork's branch on GitHub (merge `4830cb926`), taking
+`main`'s side in each conflict. Four files conflicted. Three of those choices dropped this
+fork's side where upstream's new code needed it, so the branch did not build; the
+conflicts are resolved again in the next commit, both sides kept:
+
+- `crates/fnv-game/src/nvse_anim_folders.rs`: upstream's new folder scan calls
+  `form_folders` its own way. Change 1's `form` argument (`GameData::form_in_plugin`) is
+  passed in that call again; without it `fnv-game` did not compile. Upstream's new entries
+  for a plugin's forms (#8613) merged with no conflict, but matched a form's top byte: past
+  255 plugins an entry for the plugin at load position 253 held for every packed plugin's
+  forms, and one for a plugin after it for none. Change 1 now gives them the plugin through
+  the slot plan. The list has two such entries today, both for `FalloutNV.esm` (NVAO
+  Melee's `Rock_Fists.json` and JohsnonUnarmed for BareFists' `Johnsonn_Unarmed_Fists.json`),
+  so its animations are the same either way [observed: a scan of the 271
+  `AnimGroupOverride` JSON files in the list's mod folders, 59 of them empty, 2026-12-20].
+- `crates/fnv-script/src/vm/jip.rs`: upstream now reports itr-NVSE as 20300; `main`'s side
+  stays (change 17).
+- `engine/nvf-play/src/player.rs`: upstream's new step holds (`StepHolds`) beside the
+  riding changes' `ride` hook.
+- `engine/nvf-play/src/script.rs`: change 24's patch options and the riding resources
+  beside upstream's new `cover`. Upstream's #8915 now puts the player at a spot a step away
+  by the arrival rule; with `main`'s side alone change 9's lift was dropped again. A lift
+  of more than a unit within a step is made exactly again (change 9).
+
+Changes 42 to 44, made on `35e88d78f` and not yet pushed, were moved onto the merge: their
+one commit was rebased, with no conflicts. None of upstream's 541 commits touches the
+functions changes 41 to 44 change (`DispatchEventAlt`, the cloned-list check, the
+`ScriptLine:` key runner and dispatch). The build scripts' `BASE` is now `20e437a6d`, and
+the dists are named `NVU-F-0.10.1`. See "On 0.10.1 at 20e437a6d, checked".
 
 ## The list, checked as a whole
 
@@ -2786,3 +2848,58 @@ runs the tests:
 - The Linux and Windows dists `NVU-F-0.10.0` were built from this tree with
   `tools/new-vegas-uncut/`.
 - Not done: playing. Nothing above starts the game with the list's data.
+
+## On 0.10.1 at 20e437a6d, checked (2026-12-20, Linux)
+
+With changes 1 to 44 in place on upstream `main` `20e437a6d`, the merge repaired (see "Moved
+to 0.10.1 at 20e437a6d"), in release, as upstream's CI runs the tests:
+
+- The root workspace, `cargo test --workspace --release --no-fail-fast`: all 177 test
+  programs pass (142 test binaries and 35 doc-test runs), 7,291 tests (30 ignored),
+  counted as for change 41. Among them `fnv-game` 3,525 (5 ignored), with the new
+  `anim_form_folders::a_plugin_entry_past_the_255th_holds_for_that_plugins_forms_only`;
+  `fnv-script` 345 and `fnv-ui` 198 (1 ignored).
+- `nvforever`'s library: 5,612 passed (5 ignored). `nvf-play`'s library, with its test
+  features: 4,887 passed (9 ignored), `climb_tests` and upstream's `near_move_tests` among
+  them.
+- The engine workspace's own run, `cargo test --release --no-fail-fast` in `engine/`
+  (upstream CI's "Engine tests"), checked here for the first time: 40 test programs, 1,295
+  passed, 5 ignored, and one failed, upstream's own: `nvf-coop`
+  `net::features::tests::every_local_feature_has_a_name`, as feature 7759
+  (`features/enemy-health.wire`) has no name in `feature_name`. It fails the same on
+  `20e437a6d` and on upstream `main` at `e865fb320`, 101 commits later [observed: neither
+  touches that file since]. The fork does not touch `nvf-coop`, and leaves it as it is.
+- `cargo clippy --workspace --all-targets`, at the root and in `engine/`: clean, but for
+  upstream's vendored `gilrs` (two warnings).
+- Upstream CI's other checks, run here: `game-data-guard`'s three (no game files, no image
+  outside its list, no file over 5 MB), `python tools/smoke verify` (2,439 scenarios), and
+  the Python self-tests of `tools/codemod_wasm` (10), `parity-lab/tests` (66) and
+  `tools/capture/tests` (506): all pass. `cargo deny` was not run: the fork adds no
+  dependency (both `Cargo.lock` files are upstream's).
+- Mutation checks, each run as its own build with the file put back byte for byte
+  afterwards (and touched):
+  - change 1, the plugin a form comes from taken from the top byte again: the new
+    `anim_form_folders` test fails (Tail.esp's gun gets the entry for `Pad253.esp`), the
+    other three pass;
+  - change 9, any rise taken for a lift: `climb_tests` fails (a step across up by a
+    fraction of a unit);
+  - change 9, no lift at all: `climb_tests` fails (the Climbing mod's 2.5 units).
+  - With the files put back, the tests pass.
+- Over the list's profile as it is today (400 plugins on, 769 active mod folders), with
+  this tree's `fnvtool` [observed]:
+  - `ext report`: all 400 plugins load; 2,273 of 2,275 script units compile from source
+    (Charisma Plus and ICE keep their bytes), with the same nine unknown function names and
+    no unknown enumeration name. That is 63 units fewer than on 0.10.0, in 21 plugins:
+    upstream now reads a shipped `Begin Function` block (`45e86a35e`, #8236), so a UDF
+    whose bytes call only functions the table knows runs from its bytes, as the original
+    does, and is not compiled again [observed: each of the 21 plugins has at least as many
+    such UDFs, 70 in all; the other seven are still compiled for another reason].
+  - `ext script-runner --run --udf`: the same as on 0.10.0. 209 of 209 Script Runner files
+    compile, and the restart (160), new game (43) and exit (1) files run, none stopping;
+    139 of 139 UDF files compile, none calling a function that nothing knows.
+  - The list's `AnimGroupOverride` JSON files hold two entries for a plugin's forms, both
+    for `FalloutNV.esm` (change 1's new part above does not change them).
+- The Linux and Windows dists `NVU-F-0.10.1` were built from this tree with
+  `tools/new-vegas-uncut/`.
+- Not done: playing 0.10.1. The owner played changes 1 to 44 on 0.10.0 the same day (see
+  changes 41 and 42).

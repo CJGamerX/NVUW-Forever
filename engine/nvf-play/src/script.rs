@@ -3049,6 +3049,40 @@ fn near_move(from: [f32; 3], to: [f32; 3]) -> NearMove {
     }
 }
 
+/// NVU-F local change 9: whether a script's move of the player from `from` to `to` is made
+/// exactly (`PhysState::nudge_player`, with no search for a floor): a lift of more than a
+/// unit within a step ([`near_move`] not far). The Climbing mod's loop lifts the player a
+/// few units a frame (jetpacks and ledge grabs do the same); on the spot that move was
+/// dropped, and the arrival rule of a step would set the player back on the ground it
+/// left, so the player never rose [hypothesis: the original applies SetPos at once, as
+/// `fnv_game`'s `placed_by_script` has it; mods climb that way]. Any other step is the
+/// arrival rule's, a step across whose height is up by a fraction of a unit among them
+/// (#8915's `SetPos y`: the height a script reads need not be the feet's to the last
+/// digit) [design].
+fn climbs(from: [f32; 3], to: [f32; 3]) -> bool {
+    near_move(from, to) != NearMove::Far && to[2] - from[2] > 1.0 && crate::phys::nudge_kind(from, to) == crate::phys::Nudge::Exact
+}
+
+#[cfg(test)]
+mod climb_tests {
+    use super::climbs;
+
+    /// NVU-F local change 9 beside #8915: a lift of a few units is made exactly; a step
+    /// across (up by a fraction of a unit too), a move down, a move of under a unit and a
+    /// far move are not.
+    #[test]
+    fn a_small_lift_is_made_exactly_and_other_moves_are_not() {
+        let at = [100.0, 200.0, 7360.0];
+        assert!(climbs(at, [100.0, 200.0, 7362.5]), "the Climbing mod's 2.5 units up");
+        assert!(climbs(at, [110.0, 200.0, 7390.0]), "a ledge grab, up and across");
+        assert!(!climbs(at, [112.8, 200.0, 7360.0]), "a step across is the arrival rule's (#8915)");
+        assert!(!climbs(at, [112.8, 200.0, 7360.3]), "so is a step across up by a fraction of a unit");
+        assert!(!climbs(at, [100.0, 200.0, 7357.0]), "a move down");
+        assert!(!climbs(at, [100.0, 200.0, 7360.4]), "under a unit: nothing to do");
+        assert!(!climbs(at, [100.0, 200.0, 7460.0]), "100 units up is a travel");
+    }
+}
+
 #[cfg(test)]
 mod near_move_tests {
     use super::{NearMove, near_move};
@@ -3094,7 +3128,7 @@ pub(crate) fn run_scripts(
     mut open: MessageWriter<OpenContainer>,
     mut used: MessageReader<ItemUsed>,
     (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
-    (paused, hold, (mut seamless, staged_phys, real)): (Res<crate::pause::Paused>, Option<Res<crate::coop_hold::CoopHold>>, SeamlessScripts),
+    (paused, hold, (mut seamless, staged_phys, real), patch_options, (mut ride, actor_blocks)): (Res<crate::pause::Paused>, Option<Res<crate::coop_hold::CoopHold>>, SeamlessScripts, crate::optional_patches::PatchOptionSettings, crate::ride::RideScripts),
     (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active): ScreenAndMenus,
 ) {
     // Items the player used up in the inventory menu (the menu already removed them),
@@ -3777,7 +3811,11 @@ pub(crate) fn run_scripts(
                 // either, but the player is put there (#8915: `player.SetPos y` by 13 units
                 // was dropped, and the player stayed outside the trigger it was moved into).
                 let near = if t.destination(*location) == *location { feet.map_or(NearMove::Far, |f| near_move(f, t.feet)) } else { NearMove::Far };
-                if near == NearMove::Here {
+                // NVU-F local change 9: a lift within a step is made exactly ([`climbs`]).
+                let climb = near != NearMove::Far && door.is_none() && feet.is_some_and(|f| climbs(f, t.feet));
+                if climb && phys.nudge_player(t.feet) {
+                    debug!("script: the player is lifted by a script where they stand, to {:?}", t.feet);
+                } else if near == NearMove::Here {
                     info!("script: the player is moved to where they stand ({:?}); no travel", t.feet);
                 } else if near == NearMove::Step {
                     phys.arrive_player(t.feet);

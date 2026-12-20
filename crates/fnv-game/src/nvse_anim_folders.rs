@@ -159,13 +159,21 @@ impl FolderIndex {
         index
     }
 
+    #[cfg(test)]
     fn for_actor(&self, forms: &[FormId]) -> Vec<usize> {
+        self.for_actor_by(forms, |f| Some(plugin_of(f)))
+    }
+
+    /// NVU-F local change 1: `plugin_of` gives the plugin (load position) a form comes
+    /// from. Past 255 plugins the later ones share a slot, whose number is not their
+    /// position, so the game asks its slot plan ([`form_plugin_position`]).
+    fn for_actor_by(&self, forms: &[FormId], plugin_of: impl Fn(FormId) -> Option<u32>) -> Vec<usize> {
         let mut candidates = self.global.clone();
         for form in forms {
             if let Some(matches) = self.by_form.get(form) {
                 candidates.extend_from_slice(matches);
             }
-            if let Some(matches) = self.by_plugin.get(&plugin_of(*form)) {
+            if let Some(matches) = plugin_of(*form).and_then(|p| self.by_plugin.get(&p)) {
                 candidates.extend_from_slice(matches);
             }
         }
@@ -258,8 +266,17 @@ impl AnimFolders {
 }
 
 /// The plugin a form comes from: its load-order index, the ID's top byte.
+#[cfg(test)]
 fn plugin_of(form: FormId) -> u32 {
     form.0 >> 24
+}
+
+/// NVU-F local change 1: the plugin (load position) a form comes from, as an entry's
+/// `plugins` holds it: through the slot plan (`GameData::form_owner`), since past 255
+/// plugins the later ones share a slot and the top byte is not their position. A form
+/// made in play comes from no plugin.
+fn form_plugin_position(data: &crate::data::GameData, form: FormId) -> Option<u32> {
+    data.form_owner(form).and_then(|(pi, _)| u32::try_from(pi).ok())
 }
 
 /// The frame of every [`REFRESH_FRAMES`] on which `actor`'s entries are evaluated: 1 for
@@ -814,7 +831,9 @@ fn load(g: &Game) -> Vec<FolderEntry> {
     let top = crate::mod_files::entries_in(&root);
     let list = |plugin: &str| crate::mod_files::entries_in(&format!("{root}\\{plugin}"));
     let mut by_plugin = Vec::new();
-    for (folder, form) in form_folders(&top, &g.data.load_order, list) {
+    let data = g.data;
+    let in_plugin = |index: usize, id: u32| data.form_in_plugin(index, id);
+    for (folder, form) in form_folders(&top, &g.data.load_order, in_plugin, list) {
         let key = norm_folder(&folder);
         if named.contains(&key) {
             continue;
@@ -868,10 +887,17 @@ fn load(g: &Game) -> Vec<FolderEntry> {
 /// Whether an entry is for an actor with these forms (reference, base, race, weapon):
 /// one of its forms is among them, or one of them comes from one of its plugins; an
 /// entry with neither is for every actor.
+#[cfg(test)]
 fn folder_entry_names(e: &FolderEntry, forms: &[FormId]) -> bool {
+    folder_entry_names_by(e, forms, |f| Some(plugin_of(f)))
+}
+
+/// NVU-F local change 1: [`folder_entry_names`] with the plugin a form comes from given by
+/// `plugin_of` (the game's is [`form_plugin_position`]).
+fn folder_entry_names_by(e: &FolderEntry, forms: &[FormId], plugin_of: impl Fn(FormId) -> Option<u32>) -> bool {
     (e.forms.is_empty() && e.plugins.is_empty())
         || e.forms.iter().any(|f| forms.contains(f))
-        || forms.iter().any(|&f| e.plugins.contains(&plugin_of(f)))
+        || forms.iter().any(|&f| plugin_of(f).is_some_and(|p| e.plugins.contains(&p)))
 }
 
 impl Game<'_> {
@@ -956,7 +982,8 @@ impl Game<'_> {
     }
 
     fn folder_entry_holds(&mut self, e: &FolderEntry, a: FormId, forms: &[FormId]) -> bool {
-        if !folder_entry_names(e, forms) {
+        let data = self.data;
+        if !folder_entry_names_by(e, forms, |f| form_plugin_position(data, f)) {
             return false;
         }
         if let Some(c) = &e.condition {
@@ -1080,6 +1107,7 @@ impl Game<'_> {
         let weapon = crate::functions::items::equipped_weapon(self, a);
         let weapon_mods = weapon.map_or(0, |w| self.world.get(a).ok().and_then(|s| s.inventory.as_ref()).map_or(0, |inv| inv.equipped_mods(w)));
         let forms = self.entry_forms_of(a, base, weapon);
+        let data = self.data;
         let mut non_polled_ids = Vec::new();
         let mut hold: Vec<&FolderEntry> = Vec::new();
         let mut evaluate = |idx: usize| {
@@ -1093,7 +1121,7 @@ impl Game<'_> {
             hold.push(e);
         };
         if let Some(index) = index {
-            for idx in index.for_actor(&forms) {
+            for idx in index.for_actor_by(&forms, |f| form_plugin_position(data, f)) {
                 evaluate(idx);
             }
         } else {

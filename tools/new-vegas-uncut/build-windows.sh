@@ -39,7 +39,7 @@
 set -euo pipefail
 
 UPSTREAM="https://github.com/LootJunkieAzza/NVForever"
-BASE="35e88d78f200e1d3c5027e54d3624f74d96502ee"   # upstream main, 2026-12-18, version 0.10.0
+BASE="20e437a6d1c0f0db8bd40583d04109e5882ef27a"   # upstream main, 2026-12-20, version 0.10.1
 
 kind="gnu"; accept=0; only="all"; src=""; jobs=""; out=""; zip=1; keep_debug=0
 while [ $# -gt 0 ]; do

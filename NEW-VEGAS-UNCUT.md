@@ -4,10 +4,10 @@
 > authors of the mods in the list. Please do not take its bugs to them.
 
 **Status: forty-four local engine changes; builds on Linux and, cross-compiled, for Windows;
-not yet played through.** This branch is NVForever upstream `main` at commit `35e88d78f`
-(2026-12-18, version 0.10.0) plus the changes in
+not yet played through.** This branch is NVForever upstream `main` at commit `20e437a6d`
+(2026-12-20, version 0.10.1) plus the changes in
 [`LOCAL-CHANGES.md`](docs/new-vegas-uncut/LOCAL-CHANGES.md) and the files listed below.
-All 400 plugins of the list load (upstream stops at 255), and 2,336 of their 2,338 script
+All 400 plugins of the list load (upstream stops at 255), and 2,273 of their 2,275 script
 units that use the extenders compile from source. What is still open is listed in
 [`CODE-MODS.md`](docs/new-vegas-uncut/CODE-MODS.md).
 

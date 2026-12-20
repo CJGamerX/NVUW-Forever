@@ -89,6 +89,9 @@ fn files() {
             // The gun of a plugin past the 255th (NVU-F local change 1); loaded only in
             // `a_folder_for_a_plugin_past_the_255th_names_its_own_form`.
             "Tail.esp/800/_male/2hrAttack3.kf",
+            // JSON entries for a plugin past the 255th and no form (NVU-F local change 1).
+            "TailHands/_1stperson/h2hequip.kf",
+            "SlotHands/_1stperson/h2hunequip.kf",
             "FormFolders.esm/Notes/_male/2hrAttack3.kf",
         ] {
             let p = ago.join(f);
@@ -100,6 +103,7 @@ fn files() {
             r#"[{"mod": "FormFolders.esm", "folder": "Fists", "condition": "!(GetEquippedObject 5)"}, {"mod": "NotLoaded.esp", "folder": "Fists"}]"#,
         )
         .unwrap();
+        std::fs::write(ago.join("tail.json"), r#"[{"mod": "Tail.esp", "folder": "TailHands"}, {"mod": "Pad253.esp", "folder": "SlotHands"}]"#).unwrap();
         std::fs::write(ago.join("flagged.json"), r#"{"mod": "FormFolders.esm", "form": "7", "folder": "FormFolders.esm\\7", "condition": "GetActorValue Strength == 99"}"#).unwrap();
         set_roots(Roots { read: vec![dir], ..Roots::default() });
     });
@@ -209,6 +213,44 @@ fn a_folder_for_a_plugin_past_the_255th_names_its_own_form() {
     let world = World::new(&forms, &refs, SimConfig::default());
     let mut g = Game::new(&data, world, GameConfig::default());
     g.tick();
-    let entries: Vec<(String, Vec<FormId>)> = g.anim_folders.entries.iter().map(|e| (e.folder.replace('\\', "/"), e.forms.clone())).collect();
-    assert_eq!(entries, [("Tail.esp/800".to_string(), vec![gun])]);
+    let entries: Vec<(String, Vec<FormId>, Vec<u32>)> = g.anim_folders.entries.iter().map(|e| (e.folder.replace('\\', "/"), e.forms.clone(), e.plugins.clone())).collect();
+    assert_eq!(
+        entries,
+        [("Tail.esp/800".to_string(), vec![gun], vec![]), ("TailHands".to_string(), vec![], vec![299]), ("SlotHands".to_string(), vec![], vec![253])]
+    );
+}
+
+/// NVU-F local change 1 beside #8613: an entry naming a plugin past the 255th and no form
+/// holds for an actor with a form of that plugin, and for no other. Such plugins share
+/// slot FD, so a form's top byte named the plugin at load position FD (here `Pad253.esp`,
+/// which has no forms) for every one of them, and no plugin after it [design].
+#[test]
+fn a_plugin_entry_past_the_255th_holds_for_that_plugins_forms_only() {
+    files();
+    let mut plugins = vec![Plugin::parse(&plugin_bytes(), "FormFolders.esm".into()).unwrap()];
+    plugins.extend((1..299).map(|i| Plugin::parse(&tes4(), format!("Pad{i:03}.esp")).unwrap()));
+    let weap_data = [&10i32.to_le_bytes()[..], &100i32.to_le_bytes(), &0.5f32.to_le_bytes(), &10i16.to_le_bytes(), &[12u8]].concat();
+    for (edid, name) in [("TailGun", "Tail.esp"), ("Tail2Gun", "Tail2.esp")] {
+        let gun = record(b"WEAP", 0, 0x800, &[sub(b"EDID", z(edid)), sub(b"DATA", weap_data.clone())]);
+        plugins.push(Plugin::parse(&[tes4(), top(b"WEAP", &gun)].concat(), name.into()).unwrap());
+    }
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, FunctionTable::load(&p).unwrap(), &j, &refs);
+    let (tail, tail2) = (data.by_edid("TailGun").unwrap(), data.by_edid("Tail2Gun").unwrap());
+    assert_eq!((tail.0 >> 24, tail2.0 >> 24), (0xFD, 0xFD), "both share slot FD: {tail} {tail2}");
+    let world = World::new(&forms, &refs, SimConfig::default());
+    let mut g = Game::new(&data, world, GameConfig::default());
+    g.player_entered(Some(FormId(ROOM)));
+    g.tick();
+    q(&mut g, "player.AddItem TailGun 1\nplayer.EquipItem TailGun");
+    g.refresh_anim_folders();
+    assert_eq!(slash(g.anim_overrides(FormId::PLAYER_REF, true)), ["AnimGroupOverride/TailHands/_1stperson/h2hequip.kf"], "Tail.esp's gun");
+    q(&mut g, "player.AddItem Tail2Gun 1\nplayer.EquipItem Tail2Gun");
+    g.refresh_anim_folders();
+    assert_eq!(slash(g.anim_overrides(FormId::PLAYER_REF, true)), Vec::<String>::new(), "Tail2.esp's gun: neither entry");
 }
