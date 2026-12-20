@@ -147,6 +147,9 @@ const PERMISSION_KINDS: &[(&str, Group, bool)] = {
         ("combat.vats", Game, true),
         ("camera.cinematic", Looks, false),
         ("world.destruct", Game, true),
+        ("vfx.procedural", Looks, false),
+        ("net.localhost", Others, false),
+        ("net.http", Others, false),
     ]
 };
 
