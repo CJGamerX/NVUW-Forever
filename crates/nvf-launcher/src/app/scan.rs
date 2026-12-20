@@ -8,6 +8,10 @@ use fnv_install::{guard_write, plugins, write_whole, EngineHome, GameInstall};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// How long a failed auto-refresh scan waits before it is tried again.
+const AUTO_RETRY_PAUSE: Duration = Duration::from_secs(1);
 
 /// What one mod folder holds.
 pub(crate) struct Folder {
@@ -313,16 +317,23 @@ impl App {
                     self.auto_retries = self.auto_retries.saturating_add(1);
                     if self.auto_retries < 5 {
                         self.auto_wanted = true;
-                        self.auto_retry_in = 60;
+                        self.auto_retry_at = Some(Instant::now() + AUTO_RETRY_PAUSE);
                     } else {
                         self.auto_wanted = false;
                     }
                 }
             }
         }
-        if self.auto_retry_in > 0 {
-            self.auto_retry_in -= 1;
-            return;
+        if let Some(at) = self.auto_retry_at {
+            let now = Instant::now();
+            if now < at {
+                // Re-issued every frame while the retry is pending: a repaint requested
+                // once, when the retry was set, would fire once and go dark again on an
+                // idle launcher.
+                ctx.request_repaint_after(at - now);
+                return;
+            }
+            self.auto_retry_at = None;
         }
         if !self.auto_wanted || self.auto_scan.is_some() {
             return;
@@ -384,7 +395,7 @@ impl App {
             self.auto_retries = self.auto_retries.saturating_add(1);
             if self.auto_retries < 5 {
                 self.auto_wanted = true;
-                self.auto_retry_in = 60;
+                self.auto_retry_at = Some(Instant::now() + AUTO_RETRY_PAUSE);
             }
         }
         if !said.is_empty() && !self.message.as_ref().is_some_and(|(_, bad)| *bad) {
