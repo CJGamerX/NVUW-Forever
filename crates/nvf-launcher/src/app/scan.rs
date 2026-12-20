@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 /// What one mod folder holds.
-pub(super) struct Folder {
+pub(crate) struct Folder {
     pub files: Vec<String>,
     pub kind: &'static str,
     pub note: String,
@@ -20,7 +20,7 @@ pub(super) struct Folder {
 }
 
 #[derive(Default)]
-pub(super) struct Scan {
+pub(crate) struct Scan {
     /// Folders in the mods folder that the rows scanned did not name. Only a full scan looks.
     pub new_folders: Vec<String>,
     /// Every folder found, for taking a folder's own letter case. Only a full scan looks.
@@ -47,7 +47,7 @@ impl Scan {
 
 /// Reads the folders `names` (rows' names), and with `full` also looks for folders the rows do
 /// not name and for the plugins everywhere.
-pub(super) fn scan(home: &EngineHome, game: Option<&GameInstall>, names: &[String], full: bool) -> Scan {
+pub(crate) fn scan(home: &EngineHome, game: Option<&GameInstall>, names: &[String], full: bool) -> Scan {
     let mods = home.mods();
     let mut out = Scan::default();
     let mut all: Vec<String> = names.to_vec();

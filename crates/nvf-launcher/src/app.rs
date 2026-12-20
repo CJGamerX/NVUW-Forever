@@ -15,7 +15,7 @@ use crate::tools::{self, Tool};
 use crate::update::{self, Msg, Phase};
 
 mod pictures;
-mod scan;
+pub(crate) mod scan;
 mod themes;
 use nvf_settings_layout::menu;
 use eframe::egui::{self, load::Bytes, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
@@ -983,10 +983,10 @@ enum ProfileAct {
     DeleteAsk,
 }
 
-struct Clash {
-    other: String,
-    files: Vec<String>,
-    wins: bool,
+pub(crate) struct Clash {
+    pub(crate) other: String,
+    pub(crate) files: Vec<String>,
+    pub(crate) wins: bool,
 }
 
 impl App {
@@ -1206,7 +1206,11 @@ impl App {
         app.page = match std::env::var("NVF_LAUNCHER_PAGE").as_deref() {
             Ok("settings") => Page::Settings,
             Ok("mods") => Page::Mods,
-            Ok("codemods") if code_mods_tab_enabled() => Page::CodeMods,
+            // `codemods:installed` and `codemods:details:<id>`: that tab, or that mod.
+            Ok(p) if p == "codemods" || p.starts_with("codemods:") => {
+                app.code_mods.aid(p.strip_prefix("codemods:").unwrap_or_default());
+                Page::CodeMods
+            }
             Ok("game") => Page::Game,
             Ok("coop") => Page::Coop,
             Ok("benchmark") => Page::Benchmark,
@@ -1336,11 +1340,9 @@ impl App {
             app.page = Page::Mods;
             app.enter_mods();
         }
-        if code_mods_tab_enabled() {
-            if let Some(source) = crate::codemods::cli_source(std::env::args_os().skip(1)) {
-                app.code_mods = crate::codemods::view::Browser::from_cli(source);
-                app.page = Page::CodeMods;
-            }
+        if let Some(source) = crate::codemods::cli_source(std::env::args_os().skip(1)) {
+            app.code_mods = crate::codemods::view::Browser::from_cli(source);
+            app.page = Page::CodeMods;
         }
         app
     }
@@ -1529,6 +1531,7 @@ impl App {
     fn running(&mut self) -> bool {
         let game = self.game_running();
         let bench = self.poll_benchmark();
+        self.code_mods.set_running(game || bench);
         game || bench
     }
 
@@ -1655,10 +1658,13 @@ impl App {
         let layers = self.home.as_ref().map(|h| plugins::mod_content_layers(&h.mods())).unwrap_or_default();
         let logs = self.home.as_ref().map(EngineHome::logs);
         let repaint = ctx.clone();
-        let started = launch::spawn(&exe, &start, &layers).and_then(|c| crate::watch::Watch::start(c, logs, crate::watch::DRAIN_GRACE, move || repaint.request_repaint()));
+        let extra = self.home.as_ref().map(crate::codemods::launch_args).unwrap_or_default();
+        let started = launch::spawn(&exe, &start, &extra, &layers).and_then(|c| crate::watch::Watch::start(c, logs, crate::watch::DRAIN_GRACE, move || repaint.request_repaint()));
         match started {
             Ok(w) => {
                 self.child = Some(w);
+                self.code_mods.set_running(true);
+                self.code_mods.set_started_developer(extra.iter().any(|a| a == "--codemod-dev"));
                 // The game started: a picture decode cut short from here on is not the picture's
                 // fault (docs/design/install-layout.md, picture-loading).
                 if let Some(h) = &self.home {
@@ -2082,7 +2088,15 @@ impl eframe::App for App {
             Page::Home => self.home_page(ui),
             Page::Settings => self.settings_page(ui),
             Page::Mods => self.mods_page(ui),
-            Page::CodeMods => self.code_mods.page(ui, self.home.as_ref(), &self.ini_text),
+            Page::CodeMods => {
+                self.code_mods.page(ui, self.home.as_ref(), &self.ini_text);
+                // Read again for its text only: `reload_ini` would drop unsaved settings.
+                if self.code_mods.take_ini_changed() {
+                    if let Some(text) = self.ini_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+                        self.ini_text = text;
+                    }
+                }
+            }
             Page::Game => {
                 let w = ui.available_width();
                 egui::ScrollArea::vertical().id_salt("game-page").auto_shrink([false, false]).show(ui, |ui| {
@@ -2178,6 +2192,7 @@ fn take_links(ctx: &egui::Context) -> Vec<String> {
 impl App {
     fn test_shot(&mut self, ctx: &egui::Context) {
         let loading = self.pictures.loading();
+        let sources = self.page == Page::CodeMods && self.code_mods.loading();
         let Some((path, frames)) = &mut self.shot else { return };
         // A background picture must be drawn before the shot; one that never loads fails it.
         if loading {
@@ -2186,7 +2201,7 @@ impl App {
                 eprintln!("launcher: screenshot {}: the background picture did not load", path.display());
                 std::process::exit(3);
             }
-        } else if self.news_rx.is_none() {
+        } else if self.news_rx.is_none() && !sources {
             *frames += 1;
         }
         if *frames == 20 {
@@ -2240,7 +2255,7 @@ impl App {
     }
 
     fn open_intro(&mut self) {
-        self.intro = Some(intro::Tour::new(intro::pages(code_mods_tab_enabled()).len()));
+        self.intro = Some(intro::Tour::new(intro::pages().len()));
     }
 
     /// The first-launch introduction (src/intro.rs, #6624): one page at a time, Back and Next,
@@ -2248,7 +2263,7 @@ impl App {
     /// remembers it as seen, or as shown again at the next start with that box ticked.
     fn intro_window(&mut self, ctx: &egui::Context) {
         let Some(tour) = self.intro.as_mut() else { return };
-        let pages = intro::pages(code_mods_tab_enabled());
+        let pages = intro::pages();
         let Some(page) = pages.get(tour.page) else {
             self.intro = None;
             return;
@@ -2377,7 +2392,7 @@ impl App {
         egui::Panel::left("nav").exact_size(210.0).resizable(false).frame(Frame::new().fill(theme::clear(theme::p().panel)).inner_margin(Margin::same(12))).show(root, |ui| theme::backed(ui, theme::p().panel, |ui| {
             egui::ScrollArea::vertical().id_salt("nav").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
-            for (page, name) in nav_pages(code_mods_tab_enabled()) {
+            for (page, name) in nav_pages() {
                 if nav_button(ui, name, self.page == page).clicked() {
                     self.page = page;
                     self.message = None;
@@ -2547,7 +2562,10 @@ const BENCH_UPLOAD_OFF: &str = "Sending a result needs reports turned on (Settin
 const BENCH_NO_CLOSE: &str = "A benchmark is running: close its window to stop it, then close the launcher.";
 
 /// A page button of the left bar; the open page's has a gold edge and mark.
-fn load_mod_rows(home: &EngineHome) -> Vec<ModRow> {
+/// The Mods page's rows: `mod-order.txt` (and its locks) reconciled with the folders in
+/// `mods`. A listed mod whose folder is gone keeps its row; a folder the order does not list
+/// goes at the end.
+pub(crate) fn load_mod_rows(home: &EngineHome) -> Vec<ModRow> {
     let found = crate::modlist::mod_folders(&home.mods()).unwrap_or_default();
     let listed = home.root.join("mod-order.txt");
     // With no list yet every folder is on. After that a folder put there by hand starts off.
@@ -2577,7 +2595,23 @@ fn load_mod_rows(home: &EngineHome) -> Vec<ModRow> {
     order
 }
 
-fn mod_file_keys(folder: &Path) -> Vec<String> {
+/// The shared files of a mod's clash notes, one `file<TAB>used|skipped<TAB>other mod` line
+/// each, sorted (the row menu's copy).
+pub(crate) fn shared_paths_text(clashes: &HashMap<String, Vec<Clash>>, name: &str) -> String {
+    let Some(notes) = clashes.get(name) else { return String::new() };
+    let mut lines = Vec::new();
+    for note in notes {
+        let which = if note.wins { "used" } else { "skipped" };
+        for file in &note.files {
+            lines.push(format!("{file}\t{which}\t{}", note.other));
+        }
+    }
+    lines.sort();
+    lines.dedup();
+    lines.join("\n")
+}
+
+pub(crate) fn mod_file_keys(folder: &Path) -> Vec<String> {
     let root = if folder.join("Data").is_dir() { folder.join("Data") } else { folder.to_path_buf() };
     let mut out = Vec::new();
     let mut stack = vec![root.clone()];
@@ -2911,7 +2945,7 @@ fn suggested_tags(kind: &str, files: &[String], roots: &[String]) -> Vec<&'stati
 }
 
 /// A mod folder's own top-level names, for `modlist::folder_type`.
-fn top_level_names(folder: &Path) -> Vec<String> {
+pub(crate) fn top_level_names(folder: &Path) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str().map(str::to_string)).collect();
     out.sort();
     out
@@ -2922,7 +2956,7 @@ fn note_files(files: &HashMap<String, Vec<String>>, folder: &str, plugin: &str) 
     files.get(folder).and_then(|list| list.iter().find(|f| f.rsplit(['/', '\\']).next().unwrap_or(f).eq_ignore_ascii_case(&key)).cloned()).unwrap_or_else(|| plugin.to_string())
 }
 
-fn clash_notes(rows: &[(String, bool)], files: &HashMap<String, Vec<String>>) -> HashMap<String, Vec<Clash>> {
+pub(crate) fn clash_notes(rows: &[(String, bool)], files: &HashMap<String, Vec<String>>) -> HashMap<String, Vec<Clash>> {
     let mut owners: HashMap<String, Vec<String>> = HashMap::new();
     for (name, on) in rows {
         if !on {
@@ -2960,7 +2994,7 @@ fn clash_notes(rows: &[(String, bool)], files: &HashMap<String, Vec<String>>) ->
 
 /// How a mod's clash notes read: the other mods it wins and loses shared files against, then
 /// the shared files each way.
-fn conflict_counts(notes: &[Clash]) -> (usize, usize, usize, usize) {
+pub(crate) fn conflict_counts(notes: &[Clash]) -> (usize, usize, usize, usize) {
     let wins: Vec<&Clash> = notes.iter().filter(|n| n.wins).collect();
     let loses: Vec<&Clash> = notes.iter().filter(|n| !n.wins).collect();
     let files = |list: &[&Clash]| list.iter().flat_map(|n| n.files.iter()).collect::<HashSet<_>>().len();
@@ -3161,15 +3195,13 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 }
 
 /// The part of 0..1 that `text`, typed into a slider of the evenly spread `words`, stands
-/// for: one of the words (any case), else a number; `None`: neither.
+/// for, as the game's page reads it (`menu::Step::parse`, issue #6632): one of the words
+/// (any case), else the word showing the number nearest the one typed, else (no word shows
+/// a number) the number as the part; `None`: neither.
 fn word_part(words: &[String], text: &str) -> Option<f64> {
-    let t = text.trim();
     let n = words.len();
-    match words.iter().position(|w| w.trim().eq_ignore_ascii_case(t)) {
-        Some(i) if n > 1 => Some(i as f64 / (n - 1) as f64),
-        Some(_) => Some(0.0),
-        None => t.parse::<f64>().ok().filter(|v| v.is_finite()),
-    }
+    let steps: Vec<menu::Step> = words.iter().enumerate().map(|(i, w)| menu::Step { value: if n > 1 { i as f32 / (n - 1) as f32 } else { 0.0 }, label: w.clone() }).collect();
+    menu::Step::parse(&steps, text).map(f64::from)
 }
 
 /// Whether the INI's value `v` is one the game's row kind `kind` takes (else the page goes by
@@ -3199,7 +3231,7 @@ fn menu_control(ui: &mut egui::Ui, key: &str, kind: &menu::Kind, v: &str, contro
             // player moves is fitted as the game fits it; one drawn stays as the INI has it.
             let s = egui::Slider::new(&mut f, *min..=1.0).clamping(egui::SliderClamping::Edits);
             let s = if steps.is_empty() {
-                s.custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0))
+                s.custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).custom_parser(|s| menu::typed_percent(s).map(f64::from))
             } else {
                 let (shown, typed) = (steps.clone(), steps.clone());
                 // Typed into it: a step's words (any case), else a number.
@@ -3384,6 +3416,8 @@ impl App {
                 // while the INI holds it.
                 let rows: Vec<Row> = self.rows.iter().filter(|r| r.tab == tab && (!r.unlisted || self.stored.contains_key(&r.key))).cloned().collect();
                 let mut heading: Option<Option<String>> = None;
+                // The enabled mods' overlaps, found once for the page, not once per row.
+                let overlaps = self.mod_overlaps();
                 for r in rows {
                     // The game's rules: hidden while the row it goes with is not on its
                     // choice, greyed (with the game's reason) while a row it needs is off.
@@ -3412,11 +3446,9 @@ impl App {
                     }
                     // The ray-traced rows where the game's known-crash rule may refuse them
                     // (#8367): a line under the note, the row not greyed.
-                    let note = match self.known_crash_hint(&r.key) {
-                        Some(hint) if r.note.is_empty() => hint,
-                        Some(hint) => format!("{}\n{hint}", r.note),
-                        None => r.note.clone(),
-                    };
+                    // A row an enabled mod overlaps (#8682): its line under the note too.
+                    let hints: Vec<String> = self.known_crash_hint(&r.key).into_iter().chain(Self::mod_overlap_hints(&overlaps, &r.key)).collect();
+                    let note = [r.note.clone()].into_iter().chain(hints).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
                     self.setting_row(ui, &r.key, &r.label, &note, r.kind.as_ref(), greyed.as_deref());
                 }
             }
@@ -3676,9 +3708,7 @@ impl App {
                                         .custom_formatter(move |x, _| words[((x * (n - 1) as f64).round() as usize).min(n - 1)].clone())
                                         .custom_parser(move |t| word_part(&typed, t))
                                 }
-                                None => egui::Slider::new(&mut f, 0.0..=1.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).custom_parser(|s| {
-                                    s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0)
-                                }),
+                                None => egui::Slider::new(&mut f, 0.0..=1.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).custom_parser(|s| menu::typed_percent(s).map(f64::from)),
                             };
                             ui.add_sized([control_w, 20.0], s).changed().then(|| part_text(f))
                         }
@@ -4019,6 +4049,27 @@ impl App {
 
     fn current(&self, key: &str) -> Option<String> {
         self.edits.get(key).or_else(|| self.stored.get(key)).cloned()
+    }
+
+    /// The enabled plugins that overlap one of NVForever's own features while it is on
+    /// (nvf_settings_layout `mod_overlap`, #8682), from the plugin list and the values on the
+    /// Settings page now ([`Self::row_on`]).
+    fn mod_overlaps(&self) -> Vec<nvf_settings_layout::mod_overlap::Found> {
+        let Some(list) = &self.mods else { return Vec::new() };
+        nvf_settings_layout::mod_overlap::find(list.entries.iter().filter(|e| e.active).map(|e| e.name.as_str()), |key| self.row_on(key))
+    }
+
+    /// The lines under row `key` for the overlaps found on it (`overlaps`: [`Self::mod_overlaps`]).
+    fn mod_overlap_hints(overlaps: &[nvf_settings_layout::mod_overlap::Found], key: &str) -> Vec<String> {
+        overlaps.iter().filter(|f| f.rows_on.contains(&key)).map(|f| f.row_hint()).collect()
+    }
+
+    /// Whether switch `key` is on as the page stands: its value now, else the game's default
+    /// for it (its menu file). Not known: on, so an overlap is shown rather than missed (a
+    /// line of advice, nothing is changed).
+    fn row_on(&self, key: &str) -> bool {
+        let default = || self.rows.iter().find(|r| r.key == key).and_then(|r| r.default.clone());
+        self.current(key).or_else(default).as_deref().and_then(nvf_settings_layout::parse_switch).unwrap_or(true)
     }
 
     /// Whether the game's rule `rule` holds for the values on the page now (the INI's, or the
@@ -4426,6 +4477,7 @@ impl App {
         }
         self.mods_toolbar(ui);
         self.install_warn_row(ui);
+        self.mod_overlap_row(ui);
         self.root_ask_row(ui);
         self.mod_note_row(ui);
         self.mod_tags_row(ui);
@@ -7054,17 +7106,7 @@ impl App {
     }
 
     fn shared_paths(&self, name: &str) -> String {
-        let Some(notes) = self.clashes.get(name) else { return String::new() };
-        let mut lines = Vec::new();
-        for note in notes {
-            let which = if note.wins { "used" } else { "skipped" };
-            for file in &note.files {
-                lines.push(format!("{file}\t{which}\t{}", note.other));
-            }
-        }
-        lines.sort();
-        lines.dedup();
-        lines.join("\n")
+        shared_paths_text(&self.clashes, name)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8368,6 +8410,19 @@ impl App {
                 self.message = Some(("Install cancelled. Nothing was copied.".into(), false));
             }
         });
+    }
+
+    /// Above the lists: each enabled plugin that does what an NVForever feature that is on does
+    /// (#8682). A warning only: nothing is turned off.
+    fn mod_overlap_row(&mut self, ui: &mut egui::Ui) {
+        let found = self.mod_overlaps();
+        if found.is_empty() {
+            return;
+        }
+        let tip = "A mod for the original that does what one of NVForever's own features does. Both stay on; keeping only one avoids the two showing or acting at once. Report another on NVForever's GitHub (Issues, \"Mod overlaps a built-in feature\").";
+        for f in &found {
+            ui.add(egui::Label::new(RichText::new(f.line()).small().color(theme::p().bad)).wrap()).on_hover_text(tip);
+        }
     }
 
     fn root_ask_row(&mut self, ui: &mut egui::Ui) {
@@ -10007,12 +10062,19 @@ impl App {
             self.message = Some((e.to_string(), true));
             return;
         }
+        // The DLSS files the stable game may use from the nightly's folder stay (#8793).
+        if let Some(stable) = dir.parent() {
+            if let Err(e) = nvf_dlss_files::keep_before_removing_nightly(stable) {
+                self.message = Some((format!("The nightly's DLSS files could not be moved to Stable's dlss folder ({e}); nothing removed."), true));
+                return;
+            }
+        }
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             self.message = Some((format!("{}: {e}", dir.display()), true));
             return;
         }
         if let Some(h) = &self.home {
-            let _ = std::fs::remove_dir_all(h.for_channel(true).cache());
+            let _ = std::fs::remove_dir_all(h.for_channel(nvf_build::Channel::Nightly).cache());
         }
         let r = self.write_ini(|t| ini_set(&t, LAUNCHER, chan::KEY, Channel::Stable.ini_value()));
         self.after_write(r, Some("Nightly removed. Its saves are still in the saves folder's Nightly folder."));
@@ -10026,7 +10088,7 @@ impl App {
     fn start_update(&mut self, ctx: &egui::Context) {
         // The first nightly downloads into the nightly's cache (§6), from the nightly repository.
         let latest = if self.upd_new_nightly { self.nightly_latest.clone() } else { self.upd_pick.clone().or_else(|| self.latest.clone()) };
-        let home = self.home.as_ref().map(|h| if self.upd_new_nightly { h.for_channel(true) } else { h.clone() });
+        let home = self.home.as_ref().map(|h| if self.upd_new_nightly { h.for_channel(nvf_build::Channel::Nightly) } else { h.clone() });
         let (Some(latest), Some(home)) = (latest, home) else { return };
         let game = self.game();
         let (tx, rx) = channel();
@@ -10057,7 +10119,7 @@ impl App {
         let c = ctx.clone();
         if self.upd_new_nightly {
             // The first nightly: into `<install>/nightly`, then the saves copied if asked (§5, §6).
-            let copy = self.switch_copy_saves.then(|| self.home.as_ref().map(|h| (h.for_channel(false).saves(), h.for_channel(true).saves()))).flatten();
+            let copy = self.switch_copy_saves.then(|| self.home.as_ref().map(|h| (h.for_channel(nvf_build::Channel::Stable).saves(), h.for_channel(nvf_build::Channel::Nightly).saves()))).flatten();
             std::thread::spawn(move || {
                 let r = update::install_new(&chan::nightly_dir(&dir), &ready, game.as_ref()).and_then(|v| match &copy {
                     Some((from, to)) => chan::copy_saves(from, to).map(|_| v).map_err(|e| format!("the nightly is installed, but the saves could not be copied: {e}")),
@@ -10965,6 +11027,11 @@ mod tests {
         let words: Vec<String> = ["Low", "Medium", "High"].map(String::from).to_vec();
         assert_eq!((word_part(&words, " high "), word_part(&words, "medium"), word_part(&words, "0.25")), (Some(1.0), Some(0.5), Some(0.25)));
         assert_eq!((word_part(&words, "Ultra"), word_part(&["Only".to_string()], "only")), (None, Some(0.0)));
+        // Issue #6632: a number typed where the words show numbers is the word showing the
+        // nearest, held to the ends; a percentage slider takes "75" or "75%".
+        let grid: Vec<String> = ["Off", "5 x 5", "7 x 7", "9 x 9"].map(String::from).to_vec();
+        assert_eq!((word_part(&grid, "6"), word_part(&grid, "20"), word_part(&grid, "off")), (Some(f64::from(1.0f32 / 3.0)), Some(1.0), Some(0.0)));
+        assert_eq!((menu::typed_percent("75"), menu::typed_percent(" 75 % "), menu::typed_percent("lots")), (Some(0.75), Some(0.75), None));
     }
 
     #[test]
@@ -11580,35 +11647,18 @@ fn backup_stamp() -> String {
     format!("{y:04}-{m:02}-{d:02}-{h:02}{min:02}{sec:02}")
 }
 
-/// Opt-in gate for the Code Mods launcher tab until M2 enables code-mod execution (#5957).
-const CODEMODS_UI_ENV: &str = "NVF_LAUNCHER_CODEMODS_UI";
-
-fn code_mods_tab_enabled_from(value: Option<&str>) -> bool {
-    matches!(
-        value.map(str::trim),
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true")
-    )
-}
-
-fn code_mods_tab_enabled() -> bool {
-    code_mods_tab_enabled_from(std::env::var(CODEMODS_UI_ENV).ok().as_deref())
-}
-
-fn nav_pages(show_code_mods: bool) -> Vec<(Page, &'static str)> {
-    let mut pages = vec![
+/// The left column's pages, in order. The CODE MODS page shows for everyone since #8194
+/// (it was behind `NVF_LAUNCHER_CODEMODS_UI` until code mods ran in the game, #5957).
+fn nav_pages() -> Vec<(Page, &'static str)> {
+    vec![
         (Page::Home, "HOME"),
         (Page::Settings, "SETTINGS"),
         (Page::Mods, "MODS"),
-    ];
-    if show_code_mods {
-        pages.push((Page::CodeMods, "CODE MODS"));
-    }
-    pages.extend([
+        (Page::CodeMods, "CODE MODS"),
         (Page::Game, "GAME FOLDER"),
         (Page::Coop, "CO-OP"),
         (Page::Benchmark, "BENCHMARK"),
-    ]);
-    pages
+    ]
 }
 
 #[cfg(test)]
@@ -11616,18 +11666,10 @@ mod codemods_gate_tests {
     use super::*;
 
     #[test]
-    fn code_mods_tab_is_hidden_by_default_and_opt_in_gated() {
-        for off in [None, Some(""), Some("0"), Some("false"), Some("no")] {
-            assert!(!code_mods_tab_enabled_from(off), "expected off for {off:?}");
-        }
-        for on in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE")] {
-            assert!(code_mods_tab_enabled_from(on), "expected on for {on:?}");
-        }
-        let default_nav = nav_pages(false);
-        assert!(!default_nav.iter().any(|(page, _)| *page == Page::CodeMods));
-        assert!(!default_nav.iter().any(|(_, label)| *label == "CODE MODS"));
-
-        let gated_nav = nav_pages(true);
-        assert!(gated_nav.contains(&(Page::CodeMods, "CODE MODS")));
+    fn code_mods_page_is_in_the_left_column_for_everyone() {
+        let nav = nav_pages();
+        assert!(nav.contains(&(Page::CodeMods, "CODE MODS")), "no environment switch hides it (#8194)");
+        let at = |p: Page| nav.iter().position(|(page, _)| *page == p).unwrap();
+        assert_eq!(at(Page::CodeMods), at(Page::Mods) + 1, "CODE MODS follows MODS");
     }
 }
