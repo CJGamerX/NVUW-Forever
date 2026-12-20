@@ -3984,3 +3984,49 @@ fn momentum_feedback_loop_stays_bounded_at_60hz_and_144hz() {
         }
     }
 }
+
+/// #8370: a vertical override moves a swimmer for its step only, up or down, over the
+/// stroke's own speed; without one a vertical speed set on the swimmer (SetVel's way)
+/// still gives way to the swimming rule, and out of the water it is not read. Made-up
+/// speeds.
+#[test]
+fn override_vertical_moves_a_swimmer_for_its_step_only() {
+    let mut w = lake();
+    let dt = w.params.dt;
+    let mut c = w.add_character(1, CharacterParams::default(), [0.0, 0.0, 300.0]);
+    swim(&mut w, &mut c, [0.0, 0.0], 0.0, false, 10);
+    assert!(c.swimming);
+    for vz in [90.0f32, -90.0] {
+        // Over a stroke the other way.
+        let z = c.feet[2];
+        w.move_character(&mut c, CharacterInput { vertical: -vz, override_vertical: Some(vz), ..Default::default() });
+        w.step();
+        assert!((c.feet[2] - z - vz * dt).abs() < 0.01, "{vz}: rose {}", c.feet[2] - z);
+        assert_eq!(c.vertical_speed, vz);
+        assert!(c.swimming);
+        // The next step is the swimming rule's again: at its depth it stays.
+        let z = c.feet[2];
+        swim(&mut w, &mut c, [0.0, 0.0], 0.0, false, 5);
+        assert!((c.feet[2] - z).abs() < 0.01, "{vz}: went on {}", c.feet[2] - z);
+    }
+    // Clamped; a value that is not finite leaves the stroke's speed.
+    w.move_character(&mut c, CharacterInput { override_vertical: Some(-90_000.0), ..Default::default() });
+    w.step();
+    assert_eq!(c.vertical_speed, -MAX_CHAR_SPEED);
+    w.place_character(&mut c, [0.0, 0.0, 300.0]);
+    w.move_character(&mut c, CharacterInput { vertical: -40.0, override_vertical: Some(f32::NAN), ..Default::default() });
+    w.step();
+    assert!(c.swimming);
+    assert_eq!(c.vertical_speed, -40.0);
+    // A speed set on the character alone (SetVel, SetVelEx): the swimming rule's, as before.
+    c.vertical_speed = 90.0;
+    swim(&mut w, &mut c, [0.0, 0.0], 0.0, false, 1);
+    assert_eq!(c.vertical_speed, 0.0);
+
+    // In the air the field is not read: gravity alone.
+    let mut w = ground();
+    let mut c = w.add_character(1, CharacterParams::default(), [0.0, 0.0, 300.0]);
+    w.move_character(&mut c, CharacterInput { override_vertical: Some(90.0), ..Default::default() });
+    w.step();
+    assert!(!c.swimming && c.vertical_speed < 0.0, "{}", c.vertical_speed);
+}

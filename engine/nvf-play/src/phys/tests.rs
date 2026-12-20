@@ -1855,9 +1855,13 @@ fn script_velocity_merges_axes_clamps_overlays_and_ignores_non_finite() {
 
     // Overlay preserves unset axes from base and overrides set axes (0-step visibility).
     assert_eq!(sv.overlay([10.0, 20.0, 30.0]), [210.0, -140.0, 320.0]);
-    assert_eq!(sv.take_vertical(), Some(320.0));
-    assert_eq!(sv.take_vertical(), None);
-    assert_eq!(sv.overlay([10.0, 20.0, 30.0]), [210.0, -140.0, 30.0]);
+    assert_eq!(sv.vertical(), Some(320.0));
+
+    // Dropping the horizontal axes (VATS holds the player) keeps the vertical one.
+    let mut held = sv;
+    assert!(held.drop_horizontal());
+    assert_eq!(held.axes, [None, None, Some(320.0)]);
+    assert!(!held.drop_horizontal(), "none left to drop");
 
     // Clamping: single axis clamps to MAX_CHAR_SPEED, diagonal overlay clamps hypot.
     assert!(sv.merge([Some(90_000.0), Some(4000.0), Some(-90_000.0)]));

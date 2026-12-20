@@ -199,6 +199,12 @@ pub struct CharacterInput {
     /// rules). Replaces the computed horizontal velocity on that axis for this step rather
     /// than adding to movement keys (e.g. script `SetActorVelocity`) [design].
     pub override_velocity: [Option<f32>; 2],
+    /// Vertical velocity override while swimming, units/s (positive up): replaces
+    /// [`swim_vertical`]'s speed for this step, which otherwise replaces any speed set on
+    /// the character before it. Not read out of the water, where the caller sets
+    /// [`Character::vertical_speed`] once and gravity takes it from there. What the game
+    /// does with a script's `SetActorVelocity` on a swimmer is not known [design].
+    pub override_vertical: Option<f32>,
     pub jump: bool,
     /// Desired vertical velocity while swimming, units/s (positive up), e.g. the forward
     /// speed times the sine of the view pitch: the game swims along the view [observed,
@@ -1228,7 +1234,10 @@ impl PhysWorld {
                 c.vertical_speed = (2.0 * g * (c.params.jump_height * c.params.swim_jump_mult).max(0.0)).sqrt();
                 jump_started = c.vertical_speed > 0.0;
             } else if !explicit_motion && pending_imp.is_none() {
-                c.vertical_speed = swim_vertical(&c.params, c.feet[2], s, input.vertical, dt);
+                c.vertical_speed = input
+                    .override_vertical
+                    .and_then(crate::movement_mod::clamp_char_axis)
+                    .unwrap_or_else(|| swim_vertical(&c.params, c.feet[2], s, input.vertical, dt));
             }
         }
         let jumping = !c.swimming && input.jump && c.grounded && !launched_up;

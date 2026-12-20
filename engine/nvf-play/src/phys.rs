@@ -451,9 +451,9 @@ impl ScriptVelocity {
         [self.axes[0], self.axes[1]]
     }
 
-    /// Take and clear the pending vertical override (`vz`).
-    pub fn take_vertical(&mut self) -> Option<f32> {
-        self.axes[2].take()
+    /// The pending vertical override (`vz`).
+    pub fn vertical(&self) -> Option<f32> {
+        self.axes[2]
     }
 
     /// Drop the pending horizontal overrides, keeping the vertical one; whether there were

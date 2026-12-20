@@ -2274,12 +2274,14 @@ fn step(
         }
     }
     // One-frame script velocity overrides (`SetActorVelocity`): apply vertical
-    // once before the substeps and pass horizontal overrides into each substep so they
-    // replace rather than add to movement keys; leave untouched on 0-substep frames (#8370).
+    // once before the substeps (gravity takes it from there) and pass horizontal overrides
+    // into each substep so they replace rather than add to movement keys; the vertical one
+    // too, read only while swimming, where no gravity acts and each substep would set the
+    // stroke's speed over it; leave untouched on 0-substep frames (#8370).
     let player_vel = if playing && n > 0 { p.player_script_vel } else { crate::phys::ScriptVelocity::default() };
     if n > 0 {
         if playing {
-            if let Some(vz) = p.player_script_vel.take_vertical() {
+            if let Some(vz) = player_vel.vertical() {
                 c.vertical_speed = vz;
                 if vz > 0.0 {
                     c.grounded = false;
@@ -2492,7 +2494,7 @@ fn step(
         }
         let s = move_player_with_tracking(
             &mut p.world, c,
-            CharacterInput { velocity: go, override_velocity: player_ov, jump: intent.jump && i == 0, vertical: vz, view },
+            CharacterInput { velocity: go, override_velocity: player_ov, override_vertical: player_vel.vertical(), jump: intent.jump && i == 0, vertical: vz, view },
             p2b_hooks.as_deref(),
         );
         jump_events.record(FormId::PLAYER_REF, &s);
@@ -2594,9 +2596,11 @@ fn step(
     }
 }
 
+/// Set the actors' pending vertical overrides, once before a frame's substeps; they stay
+/// pending until [`clear_npc_script_vel`] for [`move_npcs`], which passes them to swimmers.
 fn apply_npc_script_z(npcs: &mut std::collections::BTreeMap<u32, crate::phys::NpcBody>) {
     for b in npcs.values_mut() {
-        if let Some(vz) = b.script_vel.take_vertical() {
+        if let Some(vz) = b.script_vel.vertical() {
             b.ch.vertical_speed = vz;
             if vz > 0.0 {
                 b.ch.grounded = false;
@@ -2644,7 +2648,13 @@ fn move_npcs(
         let was_footing = crate::phys::step_lift::footing(&m.body.ch);
         let (s, push) = reader.plan_move(
             &mut m.body.ch,
-            CharacterInput { velocity: m.velocity, override_velocity: m.override_velocity, jump: std::mem::take(&mut m.body.jump), ..Default::default() },
+            CharacterInput {
+                velocity: m.velocity,
+                override_velocity: m.override_velocity,
+                override_vertical: m.body.script_vel.vertical(),
+                jump: std::mem::take(&mut m.body.jump),
+                ..Default::default()
+            },
         );
         (was_footing, s, push)
     };
@@ -3525,6 +3535,36 @@ mod tests {
         assert!(p.player_script_vel.is_empty());
         assert!(p.npcs[&npc_id].script_vel.is_empty());
         assert_eq!(p.player.as_ref().unwrap().vertical_speed, 0.0, "nothing applied");
+    }
+
+    /// #8370: a vertical override reaches a swimmer, the player and an actor, for the one
+    /// stepped frame; the swimming rule would set its own speed over the character's.
+    #[test]
+    fn a_vertical_script_velocity_moves_swimmers_for_one_frame() {
+        let (mut phys, npc_id) = phys_with_script_overrides();
+        phys.space = crate::phys::cells::Space::Interior(7);
+        phys.cells.insert(crate::phys::cells::PhysCell::Interior(7), crate::phys::LoadedCell::default());
+        phys.world.set_water(fnv_phys::WaterArea::Interior, Some(500.0));
+        phys.player.as_mut().unwrap().swimming = true;
+        phys.npcs.get_mut(&npc_id).unwrap().ch.swimming = true;
+        assert!(phys.apply_script_velocity(npc_id, [None, None, Some(-70.0)]));
+        let dt = phys.world.params.dt;
+        let mut app = step_app(PlayState::Playing, phys);
+        let mut tick = || {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(dt));
+            app.update();
+            let p = app.world().resource::<PhysState>();
+            let (c, n) = (p.player.as_ref().unwrap(), &p.npcs[&npc_id].ch);
+            assert!(c.swimming && n.swimming);
+            [(c.feet[2], c.vertical_speed), (n.feet[2], n.vertical_speed)]
+        };
+        let [player, npc] = tick();
+        assert_eq!((player.1, npc.1), (130.0, -70.0));
+        assert!((player.0 - 10.0 - 130.0 * dt).abs() < 0.01 && (npc.0 - 10.0 + 70.0 * dt).abs() < 0.01, "{player:?} {npc:?}");
+        // The next frame has no override: both stay at their depth.
+        let [player2, npc2] = tick();
+        assert_eq!((player2.1, npc2.1), (0.0, 0.0));
+        assert!((player2.0 - player.0).abs() < 0.01 && (npc2.0 - npc.0).abs() < 0.01, "{player2:?} {npc2:?}");
     }
 
     /// #8370: in its own menu while another co-op player keeps the world going, the player
