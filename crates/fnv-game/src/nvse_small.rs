@@ -116,8 +116,8 @@ pub struct SmallState {
     /// SetFOVRatio's `current fov` and `strength`, read by the engine's aiming field of
     /// view (`Combat::sight_fov_with`; #9194).
     pub fov_ratio: Option<(f64, f64)>,
-    /// Command Extender's switches, for the engine's menus and muzzle flashes
-    /// (follow-up: the engine does not read them yet).
+    /// Command Extender's switches, for the engine's menus and muzzle flashes. The
+    /// menus read the first two (nvf-play `crate::menu::sync_ext_switches`, #9207).
     pub container_transfer_off: bool,
     pub quantity_suffix_off: bool,
     pub muzzle_lights_off: bool,
