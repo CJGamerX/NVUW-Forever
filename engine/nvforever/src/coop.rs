@@ -5123,6 +5123,13 @@ fn downed(
 
 /// [`downed`]'s work once the game runs in a session.
 #[allow(clippy::too_many_arguments)]
+/// Whether the Activate press respawns a downed player now: not on the frame they went down
+/// (the downed screen has not been up yet, so the press was for something else, and with a
+/// respawn wait of 0 it would take the respawn at once) [design].
+fn respawn_taken(just_downed: bool, pressed: bool) -> bool {
+    pressed && !just_downed
+}
+
 fn downed_body(
     coop: &mut Coop,
     g: &mut fnv_game::Game<'static>,
@@ -5217,6 +5224,10 @@ fn downed_body(
             coop.alone_down = alone;
             info!("co-op: down {}", if alone { "with no other player near enough to revive" } else { "with another player near enough to revive" });
         }
+        // The frame this player went down: an Activate pressed on it (looting, a door, a
+        // revive) was meant for something else, so it cannot take the respawn when the
+        // wait is 0 ([`respawn_taken`]).
+        let just_downed = coop.downed_at.is_none();
         let since = *coop.downed_at.get_or_insert_with(|| {
             info!("co-op: you are down: another player can revive you with a Stimpak; in {wait:.0} seconds you can respawn");
             now
@@ -5238,7 +5249,7 @@ fn downed_body(
             info!("co-op: you can respawn{}", target.as_ref().map_or(String::new(), |(n, _)| format!(" by {n}")));
         }
         *shown = Some(nvf_play::coop_downed::Downed::Ready { by: target.as_ref().map(|(n, _)| n.clone()) });
-        if pressed {
+        if respawn_taken(just_downed, pressed) {
             g.resurrect(FormId::PLAYER_REF, false);
             if let Some((name, q)) = target {
                 let (world, interior) = match q.place {
@@ -5424,6 +5435,16 @@ fn state_line(id: u8, s: &PlayerState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An Activate pressed on the frame a player goes down (with a respawn wait of 0) must
+    /// not respawn them before the downed screen has been up; a later press does.
+    #[test]
+    fn a_press_on_the_frame_a_player_goes_down_does_not_respawn_them() {
+        assert!(!respawn_taken(true, true));
+        assert!(!respawn_taken(true, false));
+        assert!(!respawn_taken(false, false));
+        assert!(respawn_taken(false, true));
+    }
 
     /// #6070: one body per other player. A rig of `reference`, as `actors::spawn_body`
     /// puts on a body's root.
