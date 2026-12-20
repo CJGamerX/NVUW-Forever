@@ -410,12 +410,16 @@ fn sky_with(fog: [f32; 6], hour: f32) -> SkyState {
 }
 
 /// `from` fading to `to`, halfway. The fade is started as a script starts one
-/// (`SkyState::script_weather`); the caller checks that the halfway curve is neither end's.
+/// (`SkyState::script_weather`); the caller checks that the halfway curve is neither end's. The
+/// drawn fade (`SkyState::look`, #5492), which `SkyState::fog` and `fog_power` read, starts with
+/// the game's, not stretched, and both are put at halfway together, as the two stand with the
+/// row off.
 fn fading(from: [f32; 6], to: [f32; 6], hour: f32) -> SkyState {
     let mut sky = sky_with(from, hour);
     sky.script_weather(weather(2, to), Default::default(), false, false);
     assert!(sky.prev.is_some() && sky.fade == 0.0, "the fade has started");
-    sky.fade = 0.5;
+    assert!(sky.look.prev == sky.prev && sky.look.fade == 0.0 && !sky.look.stretched, "the drawn fade started with the game's");
+    sky.set_fade_both(sky.prev.clone(), 0.5);
     sky
 }
 
