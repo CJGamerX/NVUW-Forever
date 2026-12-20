@@ -52,6 +52,7 @@ fn write(state: &mut ScriptState, shown: bool) {
             sneak: None,
             prompt_key: None,
             prompt_verb: None,
+            target_crime: false,
             frame: ui_hud::Frame {
                 ammo: "17/51".into(),
                 ..Default::default()
