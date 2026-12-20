@@ -786,8 +786,9 @@ impl Mover for PhysMover<'_> {
             }
             // Standing and facing away from the way to go: it turns on the spot first, as
             // the walker does (not counted as being stuck).
+            // (Not a sidestep, which keeps its heading: `fnv_nav::Walker::sidestep`.)
             Steer::Walk { dir, .. }
-                if dir != [0.0, 0.0] && (walker.turning || (!walker.moving && heading_delta(walker.heading, heading_of(dir)).abs() > walker.spot_turn_start)) =>
+                if !walker.sidestep && dir != [0.0, 0.0] && (walker.turning || (!walker.moving && heading_delta(walker.heading, heading_of(dir)).abs() > walker.spot_turn_start)) =>
             {
                 walker.turning = !walker.face(heading_of(dir), dt);
                 (WalkEvent::Turned, [0.0, 0.0])
@@ -797,8 +798,13 @@ impl Mover for PhysMover<'_> {
                     // The heading turns at the walking rate and the actor walks along it
                     // (an arc round a corner), slowing while it is off the way to go
                     // (fnv_nav::follow::arc_step).
-                    walker.heading = turn_towards(walker.heading, heading_of(h), walker.turn_rate * dt);
-                    let (along, slow) = arc_step(walker.heading, h);
+                    // A sidestep goes straight along its way, its heading kept.
+                    let (along, slow) = if walker.sidestep {
+                        (h, 1.0)
+                    } else {
+                        walker.heading = turn_towards(walker.heading, heading_of(h), walker.turn_rate * dt);
+                        arc_step(walker.heading, h)
+                    };
                     let speed = walker.moving_speed().min(remaining / dt.max(1e-3)) * slow;
                     let want = [along[0] * speed, along[1] * speed];
                     // Over a ledge link, or jumping what it walks into.
@@ -1568,7 +1574,7 @@ struct Core {
     /// Knockbacks begun and their distance in all (asked), for the summary.
     knocked: (usize, f32),
     /// Load doors used since the last frame: actor, door, the door it leads to.
-    door_uses: Vec<(FormId, u32, u32)>,
+    door_uses: Vec<LoadDoorUse>,
     /// People in Combat (standing, closing in, going to a flank or a step back, in and
     /// out of their cover, and on their way to new cover; not fleeing): where their target is. They are drawn facing it
     /// and step sideways or back as they go, so they can fire on the move (owner's
@@ -1812,6 +1818,11 @@ impl Residents {
         if streamer.coop_areas.is_empty() {
             return Vec::new();
         }
+        self.simulated_poses(world, streamer, |_, space, feet| !in_cells(world, streamer, space, feet))
+    }
+
+    /// Walkers in high process whose poses the caller needs.
+    pub fn simulated_poses(&self, world: &WorldData, streamer: &Streamer, keep: impl Fn(u32, Space, [f32; 3]) -> bool) -> Vec<(u32, u32, Space, [f32; 3], f32, bool)> {
         self.core
             .list
             .iter()
@@ -1820,7 +1831,7 @@ impl Residents {
                 let a = self.core.ai.agents.get(&r.actor)?;
                 let w = &a.walker;
                 // Co-op keeps classic doors: nothing is staged (#5771).
-                (drawn_in(world, streamer, None, w.space, w.feet).is_none() && streamer.coop_areas.iter().any(|c| c.holds(w.space, w.feet))).then(|| {
+                (keep(r.actor.0, w.space, w.feet) && simulated(world, streamer, None, w.space, w.feet)).then(|| {
                     // Not under the land (`actor_feet::on_the_land`).
                     let land = match w.space {
                         Space::World(ws) => crate::actor_feet::land_height_in(world, ws, w.feet[0], w.feet[1]),
@@ -1998,6 +2009,17 @@ impl Residents {
     /// Give `actor` speeds of its own (`creature_pace.rs`).
     pub fn set_speeds(&mut self, actor: FormId, speeds: fnv_ai::ActorSpeeds) {
         self.core.ai.set_speeds(actor, speeds);
+    }
+
+    /// Say whether the creature `actor`'s dodges are sidesteps (`creature_pace`: the
+    /// Ghost People, whose clips step sideways and back; `fnv_ai::Ai::sidesteps`).
+    pub fn set_sidesteps(&mut self, actor: FormId, on: bool) {
+        self.core.ai.set_sidesteps(actor, on);
+    }
+
+    /// Whether `actor` dodges with a sidestep, facing its target (`fnv_ai::Ai::sidesteps`).
+    pub fn sidesteps(&self, actor: FormId) -> bool {
+        self.core.ai.sidesteps(actor)
     }
 
     /// Whether actors standing or walking inside each other are moved apart
@@ -3823,7 +3845,7 @@ impl Core {
         }
         // The events told, the fighters' aims, and the notes (to the end).
         let _tell_span = info_span!("ai::tell_note").entered();
-        self.tell(game, world);
+        self.tell(game, world, false);
         // Fighters face their target, on the move as well as standing: they strafe and
         // back away instead of turning to where they go (owner 2026-10-16: NCR troopers
         // fighting Fiends turned between their way and their target, as if they could
@@ -3929,7 +3951,7 @@ impl Core {
             self.waited[0] += 1;
             self.waited[1] += walked;
             info!("ai [{}] an hour passed in the wait menu: {walked} of {} residents walked", clock_text(game), self.ai.agents.len());
-            self.tell(game, world);
+            self.tell(game, world, true);
         }
         if let Some(p) = phys {
             let ids: Vec<u32> = p.npcs.keys().copied().collect();
@@ -3945,7 +3967,7 @@ impl Core {
     }
 
     /// Count and log what the AI did since the last call.
-    fn tell(&mut self, game: &Game, world: &WorldData) {
+    fn tell(&mut self, game: &Game, world: &WorldData, quiet: bool) {
         let hour = clock_text(game);
         for e in &self.ai.events {
             // For anyone, not only those told in full; once per actor and piece.
@@ -3963,7 +3985,7 @@ impl Core {
                 AiEvent::Chat { .. } => self.social[1] += 1,
                 AiEvent::ChatApproach { .. } => self.social[2] += 1,
                 AiEvent::ChatGaveUp { .. } => self.social[3] += 1,
-                AiEvent::Door { door, to_door } => self.door_uses.push((e.actor, door.0, to_door.0)),
+                AiEvent::Door { door, to_door } => self.door_uses.push(LoadDoorUse { actor: e.actor, door: door.0, to_door: to_door.0, quiet }),
                 AiEvent::Sandbox { doing, .. } => {
                     self.sandbox[match doing {
                         Doing::Standing => 0,
@@ -4076,10 +4098,23 @@ impl Core {
     /// GetDistance) is measured from where it is drawn [observed: buckallobill, in game,
     /// FNV 1.4.0.525: with only the body moved, a guest heard the host's NPCs from where
     /// its own game last had them].
-    fn follow(&mut self, game: &mut Game, remote: &HashMap<u32, RemotePose>, mut phys: Option<&mut PhysState>, blocks: Option<&mut ActorBlocks>, now: f32) {
+    fn follow(&mut self, game: &mut Game, remote: Option<&HashMap<u32, RemotePose>>, mut phys: Option<&mut PhysState>, blocks: Option<&mut ActorBlocks>, now: f32) {
         self.join(game, None);
-        for (&id, pose) in remote {
-            let Some(a) = self.ai.agents.get_mut(&FormId(id)) else { continue };
+        for r in &mut self.list {
+            let id = r.actor.0;
+            let Some(a) = self.ai.agents.get_mut(&r.actor) else { continue };
+            if let Some(p) = phys.as_deref_mut() {
+                p.remove_npc(id);
+            }
+            let Some(pose) = remote.and_then(|m| m.get(&id)) else {
+                a.walker.moving = false;
+                a.walker.turning = false;
+                a.walker.air = None;
+                if a.activity == Activity::Travelling {
+                    a.activity = Activity::There;
+                }
+                continue;
+            };
             if pose.space != 0 {
                 let space = if game.world.placed.world_grid.contains_key(&FormId(pose.space)) { Space::World(pose.space) } else { Space::Interior(pose.space) };
                 if a.walker.space != space {
@@ -4101,13 +4136,10 @@ impl Core {
             // On the furniture the host has it on: the drawing sits it there
             // ([`Core::note`] makes it the one it wants), at once when it is on already.
             a.using = pose.furniture.map(|(f, _)| FormId(f));
-            if let (Some((f, on)), Some(r)) = (pose.furniture, self.list.iter_mut().find(|r| r.actor.0 == id)) {
+            if let Some((f, on)) = pose.furniture {
                 if r.seat == Seat::None {
                     r.seat = Seat::Wanted(f, on);
                 }
-            }
-            if let Some(p) = phys.as_deref_mut() {
-                p.remove_npc(id);
             }
         }
         self.note(game, blocks, &HashSet::new(), now);
@@ -4541,6 +4573,10 @@ fn simulated(world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, 
     drawn_in(world, streamer, staged, space, feet).is_some() || streamer.coop_areas.iter().any(|a| a.holds(space, feet))
 }
 
+fn follows_host(world_logic_off: bool, has_remote_stream: bool) -> bool {
+    world_logic_off || has_remote_stream
+}
+
 /// Whether a place is in the cells drawn now, and under which root: the current place's
 /// cells, else the staged place's (`staged`: `None`, or empty, while nothing is staged).
 fn drawn_in(world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, space: Space, feet: [f32; 3]) -> Option<Root> {
@@ -4571,8 +4607,31 @@ type PlayState<'w> = (
     Option<ResMut<'w, ActorBlocks>>,
 );
 
-/// Who is on furniture, the hours passed in the Wait menu, who plays a hit reaction, and
-/// who is locked on its target (`npc_combat`).
+/// A resident's load-door crossing and whether it should play door sounds.
+struct LoadDoorUse {
+    actor: FormId,
+    door: u32,
+    to_door: u32,
+    quiet: bool,
+}
+
+impl LoadDoorUse {
+    fn sounds(
+        &self,
+        writer: &mut MessageWriter<nvf_play::world_sounds::DoorPassed>,
+        mut audible_at: impl FnMut(usize, u32) -> Option<[f32; 3]>,
+    ) {
+        if self.quiet {
+            return;
+        }
+        for (side, door) in [self.door, self.to_door].into_iter().enumerate() {
+            if let Some(at) = audible_at(side, door) {
+                writer.write(nvf_play::world_sounds::DoorPassed { door, at });
+            }
+        }
+    }
+}
+
 /// What moves actors besides their walk, and the doors they pass: [`drive`]'s.
 type Moves<'w, 's> = (
     ResMut<'w, crate::door_fade::DoorFades>,
@@ -4585,6 +4644,8 @@ type Moves<'w, 's> = (
     Option<MessageReader<'w, 's, nvf_play::loading::TravelRequest>>,
 );
 
+/// Who is on furniture, the hours passed in the Wait menu, who plays a hit reaction, and
+/// who is locked on its target (`npc_combat`).
 type Held<'w, 's> = (
     Query<'w, 's, &'static RefVisual, With<OnFurniture>>,
     Option<MessageReader<'w, 's, nvf_play::wait::HourPassed>>,
@@ -4804,12 +4865,25 @@ pub fn drive(
                 let span = info_span!("ai::take_moved").entered();
                 core.take_moved(&mut rt.game, all, &nav.graph, phys.as_deref_mut());
                 drop(span);
+                let follow = follows_host(rt.game.world_logic_off, remote.is_some());
                 if all {
-                    core.take_other_placements(&mut rt.game);
-                    if let Some(p) = phys.as_deref_mut() {
-                        core.spread_created(&mut rt.game, p);
+                    if follow {
+                        core.take_placed_elsewhere(&rt.game);
+                    } else {
+                        core.take_other_placements(&mut rt.game);
+                        if let Some(p) = phys.as_deref_mut() {
+                            core.spread_created(&mut rt.game, p);
+                        }
                     }
                     core.take_created(&rt.game);
+                }
+                // Joining, between poses, or following: local arrivals and package
+                // placement would move the host's actors even without a think step.
+                if follow {
+                    core.trip = None;
+                    let _ = rt.game.take_hour_jump();
+                    core.follow(&mut rt.game, remote, phys, blocks, now);
+                    return starting.then(|| core.start_bodies(&rt.game));
                 }
                 let span = info_span!("ai::process_levels").entered();
                 core.process_levels(&rt.game, world_ref, streamer_ref, staged);
@@ -4817,12 +4891,7 @@ pub fn drive(
                 core.process_arrivals(&mut rt.game, &mut nav, world_ref, streamer_ref, staged, staged_render, phys.as_deref_mut());
                 let span = info_span!("ai::think").entered();
                 let restored = rt.restored_from_save;
-                // A co-op guest: the host thinks for every actor (`Residents::remote`, None
-                // outside co-op).
-                match remote {
-                    Some(remote) => core.follow(&mut rt.game, remote, phys.as_deref_mut(), blocks, now),
-                    None => core.think(&mut rt.game, false, restored, &nav, &world, &streamer, &mut doors, phys.as_deref_mut(), blocks, dt, now, waited, picture),
-                }
+                core.think(&mut rt.game, false, restored, &nav, &world, &streamer, &mut doors, phys.as_deref_mut(), blocks, dt, now, waited, picture);
                 core.place_scripted(phys);
                 drop(span);
                 starting.then(|| core.start_bodies(&rt.game))
@@ -4842,18 +4911,17 @@ pub fn drive(
     let core = &mut res.core;
     // Load doors used: the doors' sounds where the listener is, the body left at the door
     // fades out, the one drawn at the other side fades in (`door_fade.rs`).
-    for (actor, door, to_door) in std::mem::take(&mut core.door_uses) {
+    for passage in std::mem::take(&mut core.door_uses) {
+        let actor = passage.actor;
         let Some(r) = core.list.iter_mut().find(|r| r.actor == actor) else { continue };
         let now_space = core.ai.agents.get(&actor).map(|a| a.walker.space);
-        let at = |d: u32| fnv_world::placed::placement(world.lo, world.schema, d).map(|p| p.position);
-        for (space, d) in [(r.last_space, door), (now_space, to_door)] {
-            if let (Some(space), Some(p)) = (space, at(d)) {
-                // Where the listener is: the current place's doors, not the staged place's.
-                if drawn_in(&world, &streamer, None, space, p).is_some() {
-                    door_sounds.write(nvf_play::world_sounds::DoorPassed { door: d, at: p });
-                }
-            }
-        }
+        let spaces = [r.last_space, now_space];
+        passage.sounds(&mut door_sounds, |side, door| {
+            let space = spaces[side]?;
+            let at = fnv_world::placed::placement(world.lo, world.schema, door)?.position;
+            // Where the listener is: the current place's doors, not the staged place's.
+            drawn_in(&world, &streamer, None, space, at).is_some().then_some(at)
+        });
         let was_spawned = r.spawned;
         if hand_off_body(&mut commands, (&mut r.spawned, &mut r.root), now).is_some() {
             door_fades.outs += 1;
@@ -5402,6 +5470,14 @@ mod start_clock_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_guest_holds_its_actors_even_before_the_first_host_pose() {
+        assert!(super::follows_host(true, false));
+        assert!(super::follows_host(true, true));
+        assert!(super::follows_host(false, true));
+        assert!(!super::follows_host(false, false));
+    }
+
     pub(crate) fn with_test_walker(world: &crate::world::WorldData, game: &fnv_game::Game<'_>, actor: fnv_sim::FormId) -> super::Residents {
         use super::{Clock, Residents};
         let mut residents = Residents::build(world, &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
@@ -6767,3 +6843,7 @@ pub(crate) mod tests {
         assert_eq!(residents.core.ai.agents[&sammy].walker.space, Space::World(w_waste), "child-worldspace Sammy arrives at persistent exterior marker");
     }
 }
+
+#[cfg(test)]
+#[path = "residents/wait_door_tests.rs"]
+mod wait_door_tests;
