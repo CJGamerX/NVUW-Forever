@@ -141,20 +141,25 @@ fn held_here(bits: u8, with_host: bool) -> [bool; 7] {
     if with_host { locks_of(bits) } else { [false; 7] }
 }
 
-/// The longest a modifier may play and still count as a flash that a guest shows while the
-/// host holds nothing [design]: Dead Money's FadeToBlackPermanent is animated too, but plays
-/// for 16 s and its script puts it back, which would keep a guest's screen black.
-const FLASH_SECONDS: f32 = 5.0;
+/// The longest a modifier may play and still be a brief effect that a guest shows while the
+/// host holds nothing [observed: the game's script-applied IMADs, scanned 2026-12-20 across
+/// FalloutNV.esm and the DLCs: the animated ones end 0.2 to 9.0 s (GetHit 0x162 0.4 s,
+/// ExplosionInFace 0x166 4 s, FadeToBlackISFX 0x269C4 4 s, Addiction01ISFX 0x58677 6 s,
+/// CGCameraFlashISFX 0xBB288 8 s, FadeToBlack9sISFX 0x173904 9 s) and the next ones are 10 s
+/// and over: the lingering states scripts put back or remove (VCG01PlayerStrainISFX
+/// 0x120E96 10 s, HeliosLightFX 0xA0E58 15 s, FadeToBlackPermanent 0x174411 16 s,
+/// PoisonLoopISFX 0x64EF2 20 s, MegatonNukeISFX 0x20A14 30 s). Nothing lies between 9 and 10 s].
+const BRIEF_SECONDS: f32 = 10.0;
 
-/// Whether a modifier is a flash: it plays out and ends by itself within [`FLASH_SECONDS`].
-fn is_flash(animatable: bool, duration: f32) -> bool {
-    animatable && duration <= FLASH_SECONDS
+/// Whether a modifier is brief: it plays out and ends by itself in under [`BRIEF_SECONDS`].
+fn is_brief(animatable: bool, duration: f32) -> bool {
+    animatable && duration < BRIEF_SECONDS
 }
 
 /// The image space modifiers a host's scene sends, `(IMAD, seconds elapsed)`, at most
 /// [`net::SCENE_MODS_MAX`]. `active` is the host's screen, `script` the ones its scripts put
-/// there, `animated` whether a modifier is a flash ([`is_flash`]). Outside a hold only a script's
-/// flashes go: a long fade (Dead Money's FadeToBlackPermanent) would leave the guest's
+/// there, `animated` whether a modifier is brief ([`is_brief`]). Outside a hold only a script's
+/// brief ones go: a lingering fade (Dead Money's FadeToBlackPermanent) would leave the guest's
 /// screen black for as long as the host's script puts it back.
 fn shared_modifiers(held: bool, active: &[(FormId, f64)], script: &std::collections::BTreeSet<FormId>, animated: impl Fn(FormId) -> bool) -> Vec<(u32, f32)> {
     active.iter().filter(|(m, _)| held || (script.contains(m) && animated(*m))).map(|(m, t)| (m.0, *t as f32)).take(net::SCENE_MODS_MAX).collect()
@@ -170,7 +175,7 @@ pub(super) fn scene_view(g: &fnv_game::Game) -> SceneView {
     // themselves (the REPCONN launch's RepconLaunch, RepRocketLaunch and RepconSwoop
     // flashes, with the players free), which the guests in the host's place show.
     let active: Vec<(FormId, f64)> = g.image_modifiers.iter().map(|m| (m.modifier, m.elapsed)).collect();
-    let animated = |m: FormId| g.data.image_modifiers.get(&m).is_some_and(|d| is_flash(d.animatable, d.duration));
+    let animated = |m: FormId| g.data.image_modifiers.get(&m).is_some_and(|d| is_brief(d.animatable, d.duration));
     let mods = shared_modifiers(locks != 0, &active, &g.script_image_modifiers, animated);
     // Story gear is the progress side's (piece 3): none sent.
     let worn = Vec::new();
@@ -671,9 +676,9 @@ mod tests {
         let active = [(flash, 0.5), (fade, 2.0), (own, 1.0)];
         let script: BTreeSet<FormId> = [flash, fade].into();
         let animated = |m: FormId| m == flash;
-        // A flash ends by itself soon; a fade that plays long, or never ends, is not one.
-        assert!(is_flash(true, 0.4) && is_flash(true, 5.0));
-        assert!(!is_flash(true, 16.0) && !is_flash(false, 0.4));
+        // A brief effect ends by itself soon; one that lingers 10 s or more, or never ends, is not.
+        assert!(is_brief(true, 0.4) && is_brief(true, 9.0));
+        assert!(!is_brief(true, 10.0) && !is_brief(true, 16.0) && !is_brief(false, 0.4));
         // Nothing held: the animated script flash only; the permanent fade stays the host's.
         assert_eq!(shared_modifiers(false, &active, &script, animated), vec![(flash.0, 0.5)]);
         // Held: every modifier on the host's screen.
