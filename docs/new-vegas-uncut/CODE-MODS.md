@@ -103,8 +103,9 @@ again. Each could become a code mod (route 3) where the API can express it.
 | Oven Cooker (loose `NVSE` files, with KEYWORDS) | 1 | Works headless: Z at an oven tagged by KEYWORDS gives the mod's repair message, and a repaired oven opens the campfire recipes. Animated Workbench is not in the list, so no idle plays | |
 | Desert Ranger Interface | 2 | Its interface sheet and HUD pictures show: with them, the HUD, menus and minigames keep the game's look under Menu Font Sharp. Not yet played | 34 |
 | Stimpak Hotcontrol (loose `NVSE` files and its INI) | 2 | Its key (Q in the owner's INI) finds the player's stimpaks: it counts a cloned list built from its INI, which read 0 before. It uses one with `EquipItem2`, which B42 Inject animates. Checked headless, not yet played | 41 |
-| B42 Inject 0.15b and its item add-ons (loose `NVSE` files, animations) | 2 | Its script's steps work headless: the item list from its animation folders, the use-item handler filtered by that list, the consume sound and the animation path set on cloned forms, and the path built from the item's EditorID. The play build applies a cloned idle's path and a cloned sound's file, and runs the animations' `ScriptLine:` keys. Not yet seen played | 41 |
-| Ingestible Queue (loose `NVSE` file) | 1 | Its Pip-Boy hook is filtered by an array it frees right after, and the filter still matches (the array is kept). Not yet played | |
+| B42 Inject 0.15b and its item add-ons (loose `NVSE` files, animations; Hit's packs among them) | 2 | Its script's steps work headless: the item list from its animation folders, the use-item handler filtered by that list, the consume sound and the animation path set on cloned forms, and the path built from the item's EditorID. The play build applies a cloned idle's path and a cloned sound's file, and runs the animations' `ScriptLine:` keys. Over the list, all 130 items the packs name that a plugin has are used and animated headless, from the Pip-Boy (with Ingestible Queue or without) and as a hotkey uses them; the other 35 name items of mods not in the list. All 223 of the packs' animations run their keys to the end headless. A key of an animation still playing after the view is turned to third person now runs. Not yet seen played | 41, 42, 44 |
+| Hit - B42 Interact Skinning (animations for B42 Interact) | 2 | Its 40 skinning animations' keys join two lines with `%r`, which kNVSE reads as a line break: they compile and run now (118 keys, five different lines; before, none ran). With a reference in B42 Interact's store, the four that cut off a limb or push it act on that reference. Headless; B42 Interact itself not looked at; not yet played | 43 |
+| Ingestible Queue (loose `NVSE` file) | 2 | Its Pip-Boy hook is filtered by an array it frees right after, and the filter still matches (the array is kept). The item it holds is given back and used once the Pip-Boy closes: its event's handler runs on the player, where it keeps the item (before, the item was lost). Checked headless with B42 Inject's items, not yet played | 42 |
 | Helmet Overlay 1.10 (`Helmet Overlay.esm`) | 1 | Its config is read from its mod folder under Mod Organizer 2, and the overlay it picks for each headwear lasts over the load. Its installer (a C# script) had not run; the files it places were copied in with the owner's leave. Not yet played | 33 |
 | Vendor stock that mods place: Another Kick in the Head, Ammo Crafting Schematics, Cowboy Coffee, Classic Fallout Weapons Remastered, Dragonskin Tactical Outfit, Cyberware, AQS Sackful of Hats | 2 | Each puts a container its vendor owns in the vendor's cell (72 containers at 31 vanilla vendors, with Um Mounts III's); the vendors sell from them | 26 |
 | NVU-F Core | 3 | Not yet checked; `build.sh` runs `fnvtool codemod check` on it | `nvuf-core` |
@@ -408,3 +409,50 @@ none.
 - Stimpak Hotkey ESPLess is on too, on H (`iStimpakHotKey=35`). It finds stimpaks by JIP
   keyword (`GetKeywordForms` of `Stimpak` and three more). [observed: a search of the 769
   active mod folders] No mod assigns those keywords, so H finds none; not looked at further.
+
+Asked on 2026-12-20, later: Q uses a stimpak now, but the scripts that make every aid item
+usable with B42 Inject (Hit's packs) still did nothing.
+
+- [observed: a headless probe over the owner's load order, each item in a fresh game]
+  Hit's packs and the other add-ons are B42 Inject item folders: an animation for each
+  item, whose `ScriptLine:` text keys set what B42 Inject shows and plays. B42 Inject's
+  own steps worked for them. The item was lost before it got there. Ingestible Queue, also
+  on, holds an item picked in the Pip-Boy and uses it once the Pip-Boy closes, but its
+  handler read its own store on no reference and never gave the item back (change 42).
+  The owner's play log shows the same: the queue's message, one fewer Sunset Sarsaparilla,
+  nothing used.
+- With change 42, all 130 items the packs name that the list has are used and animated:
+  from the Pip-Boy with Ingestible Queue or without it, and as a hotkey uses them.
+- Not fixable in the engine, and the same in the original game:
+  - 35 item folders name items from mods not in the list: Marijuana - B42 Inject's 24
+    cannabis items (the marijuana mod it is made for is missing), eight Fallout 3 or TTW
+    items, JSawyer Ultimate Edition's two stimpaks, and `HitWeaponBinding`.
+  - 43 sounds the packs' text keys play, and eight models, are in no mod folder or archive.
+
+Asked on 2026-12-20, later still: make all of B42 Inject work as it comes, with every
+animation it plays understood and played.
+
+- [observed: a headless probe over the owner's load order] All 223 B42 Inject animations
+  of the list (222 first person, one third person, none for power armour), played through
+  B42 Inject's own script: each is set, starts on the next frame, and runs every key to
+  its end, with no engine error. The keys set the model to show and its parts, the sounds,
+  and the screen effects B42 Inject asks for.
+- Over the 8,223 animation files of the profile: 846 have `ScriptLine:` keys, 397
+  different lines. All 397 were run:
+  - Hit - B42 Interact Skinning writes two lines in one key with `%r`, which kNVSE reads
+    as a line break. NVForever did not, and none of those keys ran (change 43).
+  - Keys in the player's hidden view now run when the shown view's animation has none
+    (change 44). B42 Inject's animations are first person, and their keys ran only while
+    first person was shown.
+  - The rest compile and run, but four, for reasons of the mods, the same in the original
+    game: `imod MoonshineIS` (Hit - B42 Inject - Liquid Courage) names an image space
+    modifier that no plugin has; `imod Hit` (Hit - Explosives) names a dialogue topic;
+    `SetRumble 0.5. 0.6 0.1` (Hit - Explosives) has a number with two dots;
+    `SetWeaponHealthPerc 0` needs a weapon in hand.
+- Mod content, not the engine:
+  - Hit's `Stimpak01.nif` names `textures\b42inject\effects\metalbrushed01cube_e.dds`, which
+    no mod ships (Stinger NV and Liquid Courage have it in other folders). The owner's log
+    warns of it.
+  - In third person only the stimpak has an animation, and in power armour none has one.
+- Not read yet: kNVSE's `Script:` keys (a user function called by editor ID). NPCs Use
+  Chems in Combat has them in 12 animations; B42 Inject has none.

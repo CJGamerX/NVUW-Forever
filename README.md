@@ -1,6 +1,6 @@
 # NVUW-Forever: Uncut Wastelands Forever
 
-This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its `main` at `35e88d78f` (2026-12-18, version 0.10.0; branch `new-vegas-uncut-nightly`). It adds 41 engine changes so that the code mods of a 400-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
+This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its `main` at `35e88d78f` (2026-12-18, version 0.10.0; branch `new-vegas-uncut-nightly`). It adds 44 engine changes so that the code mods of a 400-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
 
 Until 2026-12-18 the fork was called NVU-F (New Vegas Uncut Forever). The build scripts, the dist folders (`NVU-F-<version>-…`), `nvu-f/` and the `NVU-F local change N` tags in the code keep that name.
 
@@ -24,7 +24,7 @@ The Linux build script:
 
 The Windows script does the same, cross-compiled, but leaves the code mod check to the Linux build. It also strips debug info from the programs and zips the folder.
 
-The result is NVForever with the 41 changes, for one job: running the New Vegas Uncut mod list.
+The result is NVForever with the 44 changes, for one job: running the New Vegas Uncut mod list.
 - It plays Fallout: New Vegas from your own game folder. It only reads `Data` and never writes into the game folder or `Documents\My Games\FalloutNV`.
 - Started on the list's Mod Organizer 2 instance (`--mo2`, see [docs/mod-organizer-2.md](docs/mod-organizer-2.md)), it loads all 400 plugins of the list in its order; upstream stops at 255.
 - It compiles 2,336 of the list's 2,338 script units that use the script extenders from their source. Then it runs them, with the fixes below: the mounts of Um Mounts III and Illyism's rideable creatures, the giant cazador's flight, the NV Animated Portable Bed, climbing, B42 Melee Bash, the FO4 Power Armor Features menu, Live Dismemberment and Critical Damage Overhaul's hit and effect scripts, Desert Ranger Interface, Bottle the Water, Stealth Takedown Framework's slow motion, and the other mods named in the changes.
@@ -48,6 +48,7 @@ To play, unpack the Windows zip, or use the Linux folder, outside the game folde
 - **37.** A `Let` that calls a function on an empty reference is skipped, and the script goes on, as other errors in a `Let` are; any other statement still stops (Critical Damage Overhaul's melee branches never ran).
 - **38.** `Flee` is read as ForceFlee, as the GECK read it (Agonize and HumanizeBrutalize ran from their compiled bytes, where extender expressions can't be read).
 - **39.** `Console "format" values` runs the line the format string makes with the values; they were dropped (Stealth Takedown Framework's slow motion).
+- **42.** `DispatchEventAlt` written without a reference passes the calling script's own reference on to the handlers, as a call with no reference goes to the calling reference. Before, they ran on no reference: Ingestible Queue never gave back the aid item it held from the Pip-Boy, so no such item was used, and B42 Inject and Hit's packs animated none.
 
 ### Script functions and plugin answers (`fnv-game`)
 - **6.** VATS area queries for Back and Front, and the four `GetVATS…TargetVisible`, callable from scripts. Before, they read 0 (the Climbing mod's wall test, AKH).
@@ -59,6 +60,10 @@ To play, unpack the Windows zip, or use the Linux folder, outside the game folde
 - **36.** An effect script's `GameMode` block runs each frame of the effect, after its `ScriptEffectUpdate` (Critical Damage Overhaul, Live Dismemberment and Legendary NPCs keep their per-frame work there).
 - **40.** A calling reference stands for the activator, placeable water or base container a function otherwise takes: `rRef.GetActivatorWaterType` and the sound getters, `SetActivatorWaterType`, `BaseAddItem` and `BaseRemoveItem`. A placeable water's water is read too (Bottle the Water found no water). A sweep of all 200 catalogue functions of that shape found no other.
 - **41.** A `TempCloneForm` copy of a form list is a form list to every function that takes an item or a list: `GetItemCount`, `AddItem`, `RemoveItem`, `ListGetCount`, `ForEach`, `ListToArray`, `AddFormToFormList` and 13 more. Before, a clone read as one item (Stimpak Hotcontrol's Q key, which B42 Inject animates, always found no stimpaks).
+
+### Animation text keys: kNVSE's `ScriptLine:` (`fnv-game`, `nvforever`)
+- **43.** A KF `ScriptLine:` key reads `%r` as a line break and `%q` as a double quote, as kNVSE's text key reference says, so one key can hold several lines. Before, such a key failed to compile: none of Hit - B42 Interact Skinning's 118 such keys ran, among them those that cut off a limb of the skinned creature or push it.
+- **44.** A `ScriptLine:` key of the player's hidden view (the first-person rig in third person, the body in first person) runs when nothing the shown view plays has such a key of its own, as the same reference says. Before, only the shown view's keys ran: a weapon whose keys are in its first-person animation only ran none in third person, and a B42 Inject animation's keys stopped if the view was turned while it played.
 
 ### Player movement, furniture, inventory, menus (`nvf-play`, `nvforever`)
 - **8.** A recipe menu a script opens while the Pip-Boy inventory is up replaces the inventory, instead of opening blank (Psyker's Psionic Research).
@@ -95,18 +100,18 @@ B42 fires a fan of short "rays" with FireWeapon from a hidden marker at the play
 ## Checks
 
 On 0.10.0 (upstream `main` `35e88d78f` merged in), 2026-12-20, on Linux, in release as upstream's CI runs the tests:
-- Root workspace: all 175 test programs pass (140 test binaries and 35 doc-test runs), 7,003 tests (28 ignored), among them `fnv-game` 3,410, `fnv-script` 340 and `fnv-ui` 196.
-- `nvf-play`'s library, 4,787 tests, and `nvforever`'s, 5,370, pass.
+- Root workspace: all 176 test programs pass (141 test binaries and 35 doc-test runs), 7,010 tests (28 ignored), among them `fnv-game` 3,417, `fnv-script` 340 and `fnv-ui` 196.
+- `nvf-play`'s library, 4,787 tests, and `nvforever`'s, 5,372, pass.
 - Clippy is clean at the root and in `engine/`, apart from the vendored `gilrs`'s two deprecation warnings.
 - Over the list's profile as it is today (400 plugins, 769 active mod folders), `fnvtool`: all 400 plugins load, 2,336 of 2,338 script units compile from source (Charisma Plus and ICE keep their bytes), all 209 Script Runner files compile and the 204 that run at a restart, a new game or the exit run, and all 139 UDF files compile.
-- Mutation checks: with each new fix taken out, its test fails (11 checks for change 34, 13 for changes 35 to 40, 12 for change 41). Change 29 has no test of its own; see LOCAL-CHANGES.md.
-- Played on Windows under Proton: changes 1 to 31, on 0.9.2. Changes 32 to 41, and the 0.10.0 build, haven't been played yet. Not every change has been put to its test in play: B42 Melee Bash (20–23) and Fallout 4 Power Armor Features' uNPCPerks (24) are still open, see CODE-MODS.md. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The giant cazador flies: it climbs as it runs, glides down and lands alive (change 31).
+- Mutation checks: with each new fix taken out, its test fails (11 checks for change 34, 13 for changes 35 to 40, 12 for change 41, one each for changes 42 and 43, and two for change 44). Change 29 has no test of its own; see LOCAL-CHANGES.md.
+- Played on Windows under Proton: changes 1 to 31, on 0.9.2. On Linux, the 0.10.0 dist since 2026-12-20: change 41's Q uses a stimpak. Changes 32 to 40 and 42 to 44 haven't been checked in play yet. Not every change has been put to its test in play: B42 Melee Bash (20–23) and Fallout 4 Power Armor Features' uNPCPerks (24) are still open, see CODE-MODS.md. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The giant cazador flies: it climbs as it runs, glides down and lands alive (change 31).
 
 ## Clean-room
-No xNVSE, JIP LN or JohnnyGuitar source was used, and no game executable was read. Mod behaviour comes from `fnvtool` decompiles of the plugins and from NVForever's own play logs.
+No xNVSE, JIP LN, JohnnyGuitar or kNVSE source was used, and no game executable was read. Mod behaviour comes from `fnvtool` decompiles of the plugins, the mods' own script files and animations, and NVForever's own play logs. kNVSE's text keys (changes 43 and 44) follow its public text key reference.
 
 ## Still open
-- Not yet played: changes 32 to 41 and the 0.10.0 build as a whole (1,434 upstream commits merged in).
+- Not yet checked in play: changes 32 to 40 and 42 to 44, and the 0.10.0 build as a whole (1,434 upstream commits merged in).
 - Two script units keep their compiled bytes instead of running from source: Charisma Plus (a syntax error) and ICE (an unresolved name); ICE's hit handler is refused as "not a function script". Companion Command calls `ClearModNVSEVars`, which NVForever doesn't know yet. B42 Melee Bash's `DynamicIdle` is known since upstream `35e88d78f`, and Agonize and HumanizeBrutalize run from source since change 38.
 - Bottle the Water at open water: the engine finds only an activator's water.
 - The giant cazador loses far more health than the hits the log shows, and after the first hit its maximum reads 59 where its record says 800.

@@ -2248,7 +2248,8 @@ count was 0 and the key always said there were no stimpaks. `ListGetCount` of a 
 
 **Known limits.**
 
-- Not yet played.
+- Played on 2026-12-20, on the Linux dist: Q uses a stimpak (the owner's report). Items
+  picked in the Pip-Boy were still lost, to Ingestible Queue (change 42).
 - A fresh clone of a list starts empty here. In the original it may start with the
   original's entries (separate work, see `docs/spec-notes/jip-cloned-list-wildcard.md`).
   Stimpak Hotcontrol and B42 Inject clear their clones first, so it does not matter to them.
@@ -2260,6 +2261,207 @@ count was 0 and the key always said there were no stimpaks. `ListGetCount` of a 
   - None was wrong. The play build already applies a cloned idle's path and a cloned
     sound's file, and runs the animations' `ScriptLine:` text keys.
   - The animation, the attached model and the sounds have not been seen played.
+
+### 42. `DispatchEventAlt` passes on the script's own reference when none is written
+
+**What.**
+
+- `crates/fnv-script/src/vm.rs`: `DispatchEventAlt` written without a reference passes the
+  calling script's own reference (the one `GetSelf` returns) on to the handlers. Before, it
+  passed on only a reference written before the call. The handlers run on that reference,
+  and a `0::` filter is matched against it, as with a written one. A script with no
+  reference of its own still passes none.
+- Left as they were:
+  - `SetGameMainLoopCallback` with no reference: its callback runs on the player, as its
+    row says. A callback is also known by its function and that reference when it is
+    removed, so taking the script's own could stop a removal from another script.
+  - `DispatchEvent`, the older call: its row gives it no calling reference.
+
+**Why.** Ingestible Queue holds an aid item picked in the Pip-Boy until the Pip-Boy
+closes. It takes the item out of the inventory and keeps it in a store on the player. Its
+main-loop callback, which runs on the player, then sends an event of its own with no
+reference written, and the handler reads the store with no reference either. NVForever ran
+the handler on no reference, so the read found nothing: the item was taken and never given
+back or used. In play: the mod's message that the item will be used, one fewer in the
+inventory, and no use. B42 Inject animates a use, so no item picked in the Pip-Boy played
+its animation, Hit's packs' included.
+
+**Evidence.**
+
+- [documented: script-language.md, "Calling reference"] When a script runs with a calling
+  reference, every call written without a reference goes to it, and `GetSelf` returns it.
+- [documented: ext-events.md, `DispatchEventAlt`] Its reference is optional, and is the
+  calling reference passed on to the handlers.
+- [observed: the mod's files in the owner's MO2 profile, 2026-12-20] Ingestible Queue's
+  Script Runner file: the Pip-Boy hook, the store on the player, the main-loop callback and
+  the event, as above.
+- [observed: a search of the profile's 769 active mod folders and 400 plugins] None of the
+  list's `DispatchEventAlt` calls writes a reference: 361 in 18 loose script files, and SD
+  Radiant Infinium's and FO4 Power Armor Features' in their plugins. No handler of a mod's
+  own event reads `GetSelf` or has a `0::` filter, and the two plugins' handlers call only
+  on references they name. The queue's is the only store read that names no owner.
+- [observed: a headless probe over the owner's load order, before the change] The owner's
+  play log of 2026-12-20 comes out step for step: the message, one fewer, the event
+  handled, no use, no animation set.
+- [observed in this code] The `CallAfter` family already ran its function on the script's
+  own reference when none was written (`delayed.rs`), and `Call` keeps the caller's.
+- [hypothesis, fit to the mod] The original passes the calling reference on: the published
+  mod works there, and it has no other way to find what it queued.
+
+**Checked.**
+
+- `fnv-game`, new test target `event_calling_reference` (3 tests, on a plugin of its own):
+  - a handler runs on the sender's reference when none is written, a written one wins, and
+    a script with no reference of its own passes none;
+  - a `0::` filter on the player hears an event sent from a script on the player, and not
+    one sent on no reference;
+  - the queue, in our own words: an item kept waiting in a store on the player, a main-loop
+    callback that sends the event, a handler that gives the item back and uses it. A
+    use-item handler hears the use, and the queue is left empty.
+- Mutation check: with the old `None` put back, all three fail. See "Changes 42 to 44,
+  checked".
+- A headless probe over the owner's load order (all 400 plugins, with the 20 mod folders
+  that carry B42 Inject and its animations, and Ingestible Queue's), each item used in a
+  fresh game:
+  - B42 Inject's item list gets 130 entries from the packs' 165 item folders (the other 35
+    below);
+  - from the Pip-Boy with Ingestible Queue: all 130 are held, given back, used, and their
+    animation is set and playing;
+  - from the Pip-Boy without Ingestible Queue, and outside it as a hotkey's `EquipItem`
+    does: all 130 are used and animated;
+  - the NCR Emergency Radio stays at its count after a use: its own effect script in
+    FalloutNV.esm gives it back.
+
+**Known limits.**
+
+- Not yet played.
+- 35 item folders name items that no plugin in the list has: 24 `Cannabis` items (Marijuana
+  - B42 Inject; the marijuana mod it is made for is not in the list), eight from Fallout 3
+  or TTW (`DLC03AquaPura`, `TTWAntNog` and others), JSawyer Ultimate Edition's two
+  stimpaks, and `HitWeaponBinding`. B42 Inject leaves out a name that finds no item.
+- 43 sound files that Hit's packs' text keys play (`fx\hit\bite1.wav` and others), and
+  eight models (seven `B42Inject\` meshes, such as `Stimpak02.nif`, and an `xxx.nif`), are
+  in no mod folder or archive of the profile. Those sounds stay silent. For a missing
+  model, B42 Inject reports it and shows the item's own.
+- The older lines in Hit's text keys (events such as `B42IA`, and a quest's variables) have
+  no handler in B42 Inject 0.15b. They do nothing.
+
+### 43. A KF `ScriptLine:` key reads `%r` as a line break and `%q` as a double quote
+
+**What.**
+
+- `crates/fnv-game/src/game.rs`: before a KF `ScriptLine:` key is compiled, each `%r` in
+  it becomes a line break and each `%q` a double quote (`script_line_text`). One key can
+  then hold several statements, a block among them, and strings written with `%q`. The
+  compiled key is still cached under its own text, and the 16 KiB check is unchanged.
+
+**Why.** Hit - B42 Interact Skinning (Nexus mod 83161) has 40 first-person skinning
+animations, one for each item a body gives: meats, hides, glands, and robots' parts. Its
+keys join two statements with `%r`, 118 keys in all, five different lines. One stores a
+node and an amount for B42 Interact. The other four take the creature B42 Interact holds as
+the one being skinned, and cut off one of its limbs or push it upward. NVForever compiled
+each key as one statement; the compiler stopped at the name `%r` runs into, so none of
+them ran.
+
+**Evidence.**
+
+- [documented: kNVSE Text keys reference, `scriptLine:`] `scriptLine:` compiles and runs
+  inline script code on the actor at the key's time, and "Use `%r` for a line break and
+  `%q` for a double quote". Its examples write an `if` block over three lines with `%r`,
+  and a string with a `%q` at each end.
+- [documented: the same section] Local variable declarations cannot be used in
+  `scriptLine:`, a key should stay under 260 characters, and compile errors go to
+  `kNVSE.log`.
+- [observed: a search of the 8,223 KF files of the profile's 769 active mod folders,
+  2026-12-20] 846 have `ScriptLine:` keys, 397 different lines. Only Hit - B42 Interact
+  Skinning's use `%r`; none uses `%q`.
+- [observed: a headless probe over the owner's load order] Before the change the five
+  lines failed to compile. After it they compile, and with a reference in B42 Interact's
+  store the four calls act on that reference.
+
+**Checked.**
+
+- `fnv-game`, test file `anim_script_line` (4 new tests, in our own words):
+  - `%r` splits a key into two statements;
+  - an `if` and `else` block written across `%r`, run twice from the cache, takes each
+    branch;
+  - `%q` writes a string, and a `%` with something else after it stays as it is;
+  - a reference declared and set by the first line of a key is used by the next (see
+    Known limits).
+- Mutation check: with the key compiled as written, the four fail and the old test
+  passes. See "Changes 42 to 44, checked".
+- The probe ran all 397 lines on the player, each in the headless game with the list's
+  scripts loaded and run:
+  - 391 compile and run. In two of them a call fails, for reasons of the mods: `imod Hit`
+    (Hit - Explosives) names a dialogue topic, not an image space modifier, and
+    `SetWeaponHealthPerc 0` (New Vegas Animation Overhaul - Guns) needs a weapon in hand,
+    which the probe's player does not have.
+  - The four lines that take B42 Interact's creature compile; they run once its store
+    holds a reference.
+  - Two do not compile. One is `SetRumble 0.5. 0.6 0.1` (Hit - Explosives), a number
+    written with two dots; what the original makes of it is not known. The other is
+    `imod MoonshineIS` (Hit - B42 Inject - Liquid Courage): no plugin in the profile, on
+    or off, has that image space modifier.
+
+**Known limits.**
+
+- [design] A key that declares a local variable is compiled as a mod's runtime text, as
+  any other key here, so it runs. The reference says such declarations cannot be used, and
+  does not say what the original does with one. Hit - B42 Interact Skinning's four lines
+  declare one.
+- [design] The reference does not say whether `%r` and `%q` are read inside a quoted
+  string. They are read everywhere, as its own example writes both quotes of a string with
+  `%q`.
+- Not yet played.
+
+### 44. A `ScriptLine:` key of the player's hidden view runs when the shown view has none
+
+**What.**
+
+- `engine/nvforever/src/anim_sounds.rs` `player_script_lines`: the `ScriptLine:` keys
+  that the hidden rig's animations pass now run when nothing the shown rig plays has a
+  `ScriptLine:` key of its own. Before, only the shown rig's keys ran. Both rigs' clocks
+  are kept as before, so a key that has passed is not run again after a change of view.
+
+**Why.** For the player, the first-person rig and the third-person body each play their
+own animation, in either view. A mod's keys are often in one view's animation only:
+
+- B42 Inject's animations are first person, and it picks one while the view is first
+  person. With the view turned to third person while one played, its keys did not run,
+  the one that takes the item's model off the hand among them.
+- Of the 723 animations on the list with `ScriptLine:` keys (by path), 622 are first
+  person: B42 Inject's, B42 Interact's, and 164 in weapons' `_1stperson` folders, Hit's
+  among them. 101 are third person. A weapon whose keys are in its first-person animation
+  only ran none of them in third person.
+
+**Evidence.**
+
+- [documented: kNVSE Text keys reference, `Script:`] For the player, keys in the hidden
+  view only fire if the currently visible view's animation has no keys of that kind of its
+  own; this keeps a key from running twice, and still lets a view's own animation run its
+  keys.
+- [documented: the same, `scriptLine:`] `scriptLine:` uses the same rule, tracked apart
+  from `Script:`.
+- [design] The shown view's "animation" is read as any layer of the shown rig.
+
+**Checked.**
+
+- `nvforever`, two new tests in `anim_sounds`:
+  - a key of the first-person rig runs while third person is shown and the body's
+    animation has no `ScriptLine:` key, and is not run again on going back to first
+    person;
+  - while the shown rig has keys of its own, the hidden rig's do not run, in either view.
+- The test that was there (one clip on both rigs runs once, and not again after a change
+  of view) passes unchanged.
+- Mutation checks: with the hidden rig's keys dropped again, the first new test fails;
+  with them run always, the second and the test that was there fail. See "Changes 42 to
+  44, checked".
+
+**Known limits.**
+
+- Not yet played.
+- `Script:` keys (kNVSE calls a user function by its editor ID) are not read at all yet.
+  NPCs Use Chems in Combat has them in 12 animations.
 
 ## Moved to the nightly (2026-12-13)
 
@@ -2527,6 +2729,52 @@ runs the tests:
     and the TTW functions' forms;
   - `is_form_list` without `unclone`.
   - Each of the 12 makes a test fail. With the files put back, the tests pass.
+- Over the list's profile as it is today (400 plugins on, 769 active mod folders), with
+  this tree's `fnvtool`, the same as on 2026-12-18 [observed]:
+  - `ext report`: all 400 plugins load; 2,336 of 2,338 script units compile from source
+    (Charisma Plus and ICE keep their bytes), with the same nine unknown function names
+    and no unknown enumeration name.
+  - `ext script-runner --run --udf`: 209 of 209 Script Runner files compile, and the
+    restart (160), new game (43) and exit (1) files run, none stopping; 139 of 139 UDF
+    files compile, none calling a function that nothing knows.
+- The Linux and Windows dists `NVU-F-0.10.0` were built from this tree with
+  `tools/new-vegas-uncut/`.
+- Not done: playing. Nothing above starts the game with the list's data.
+
+## Changes 42 to 44, checked (2026-12-20, Linux)
+
+With changes 1 to 44 in place on upstream `main` `35e88d78f`, in release, as upstream's CI
+runs the tests:
+
+- The root workspace, `cargo test --workspace --release --no-fail-fast`: all 176 test
+  programs pass (141 test binaries and 35 doc-test runs), 7,010 tests (28 ignored), counted
+  as for change 41. Among them `fnv-game` 3,417 (5 ignored), with change 42's new test
+  target `event_calling_reference` (3 tests) and change 43's four tests; `fnv-script` 340
+  and `fnv-ui` 196 (1 ignored).
+- `nvforever`'s library: 5,372 passed (3 ignored), with change 44's two tests.
+  `nvf-play`'s library, with its test features: 4,787 passed (9 ignored), as before.
+- `cargo clippy --workspace --all-targets`, at the root and in `engine/`: clean, but for
+  upstream's vendored `gilrs` (two warnings).
+- Mutation checks, each run as its own build with the file put back byte for byte
+  afterwards (and touched, so the next build is not the mutant's):
+  - change 42: the old `None` put back; the three new tests fail;
+  - change 43: the key compiled as written; the four new tests fail, the old one passes;
+  - change 44: the hidden rig's keys dropped again; the first new test fails. The hidden
+    rig's keys run always; the second new test and the test that was there (one clip on
+    both rigs runs once) fail.
+  - With the files put back, the tests pass.
+- A headless probe over the owner's load order (all 400 plugins, the 769 active mod
+  folders), a test file of its own that is not kept in the tree:
+  - B42 Inject's 130 items, on each path (change 42, above);
+  - all 223 B42 Inject animations of the list, played through B42 Inject's own script:
+    each is set, starts on the next frame and runs every key to its end, with no engine
+    error;
+  - all 397 different `ScriptLine:` lines of the list, run on the player (change 43,
+    above).
+- [observed: the probe's animations and the models they name, read as data] Of the 81
+  B42 Inject animations that move parts of a model (a cap, a needle), 80 find every part
+  in the model their keys name; the other names a model no mod ships (one of the eight
+  under change 42's known limits).
 - Over the list's profile as it is today (400 plugins on, 769 active mod folders), with
   this tree's `fnvtool`, the same as on 2026-12-18 [observed]:
   - `ext report`: all 400 plugins load; 2,336 of 2,338 script units compile from source

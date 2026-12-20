@@ -134,6 +134,10 @@ name = "cloned_form_lists"
 path = "tests/cloned_form_lists.rs"
 
 [[test]]
+name = "event_calling_reference"
+path = "tests/event_calling_reference.rs"
+
+[[test]]
 name = "jip_required_animation_codes"
 path = "tests/jip_required_animation_codes.rs"
 
