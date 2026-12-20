@@ -143,10 +143,11 @@ fn held_here(bits: u8, with_host: bool) -> [bool; 7] {
 
 /// The image space modifiers a host's scene sends, `(IMAD, seconds elapsed)`, at most
 /// [`net::SCENE_MODS_MAX`]. `active` is the host's screen, `script` the ones its scripts put
-/// there, `animated` whether a modifier plays out and ends by itself.
+/// there, `animated` whether a modifier plays out and ends by itself. Outside a hold only a
+/// script's animated ones go: a permanent one (Dead Money's FadeToBlackPermanent) would
+/// leave the guest's screen black with nothing to end it.
 fn shared_modifiers(held: bool, active: &[(FormId, f64)], script: &std::collections::BTreeSet<FormId>, animated: impl Fn(FormId) -> bool) -> Vec<(u32, f32)> {
-    let _ = animated;
-    active.iter().filter(|(m, _)| held || script.contains(m)).map(|(m, t)| (m.0, *t as f32)).take(net::SCENE_MODS_MAX).collect()
+    active.iter().filter(|(m, _)| held || (script.contains(m) && animated(*m))).map(|(m, t)| (m.0, *t as f32)).take(net::SCENE_MODS_MAX).collect()
 }
 
 /// A host's scene now: its scripts' locks, and its screen's modifiers while one is held.
@@ -155,9 +156,9 @@ pub(super) fn scene_view(g: &fnv_game::Game) -> SceneView {
     // Its scripts' locks only [design]: the host's own menus and the things it uses hold
     // the host alone. (On a host `coop_host_locks` is clear, so these are its own.)
     let locks = lock_bits(g.controls_locked());
-    // Held: every modifier on its screen; else those its scripts put there (the
-    // REPCONN launch's RepconLaunch, RepRocketLaunch and RepconSwoop flashes, with the
-    // players free), which the guests in the host's place show.
+    // Held: every modifier on its screen; else those its scripts put there that end by
+    // themselves (the REPCONN launch's RepconLaunch, RepRocketLaunch and RepconSwoop
+    // flashes, with the players free), which the guests in the host's place show.
     let active: Vec<(FormId, f64)> = g.image_modifiers.iter().map(|m| (m.modifier, m.elapsed)).collect();
     let animated = |m: FormId| g.data.image_modifiers.get(&m).is_some_and(|d| d.animatable);
     let mods = shared_modifiers(locks != 0, &active, &g.script_image_modifiers, animated);
