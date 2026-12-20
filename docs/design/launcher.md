@@ -441,9 +441,8 @@ the current user in the background. Windows uses the URL Protocol marker under
 the XDG user applications directory and asks xdg-mime to select it. Matching
 values and files stay untouched. Registration failure never blocks startup.
 
-[design] Channel switches preserve `--add-source`. With the Code Mods UI enabled,
-the first launcher holds a file lock in the home and checks its inbox once a
-second. Other invocations atomically queue validated repository names. The
+[design] Channel switches preserve `--add-source`. The first launcher holds a
+file lock in the home and checks its inbox once a second. Other invocations atomically queue validated repository names. The
 receiver validates again and requests focus for one confirmation at a time.
 A link alone neither saves a source nor fetches its catalog. The OS releases
 the lock on exit, including after a crash.
