@@ -257,6 +257,9 @@ impl ResourceLimiter for Limits {
     }
 }
 
+/// The bytes a mod's gameplay tier hands its visual tier (`visual-share`).
+type VisualShare = Arc<Mutex<Option<Vec<u8>>>>;
+
 struct Data {
     id: String,
     time: GameTime,
@@ -267,6 +270,9 @@ struct Data {
     wasi: wasi::State,
     visual_log: Option<SharedLog>,
     visual_state: Option<visual::State>,
+    /// What the gameplay tier last handed the visual tier (`visual-share`), shared
+    /// by both instances of one mod.
+    visual_share: VisualShare,
     /// The 0.4 motion instance: no game access, epoch-budgeted.
     motion: bool,
     bridge: Bridge,
@@ -510,6 +516,8 @@ pub struct Host {
     audio_epoch_gate: Option<Arc<AtomicBool>>,
     ticker: Option<TickerLease<'static>>,
     visual_host: Option<Arc<dyn VisualHost>>,
+    /// Each mod's `visual-share` bytes, by id.
+    visual_shares: BTreeMap<String, VisualShare>,
     scope: ownership::SharedScope,
     session: SessionEpoch,
     generations: BTreeMap<String, InstanceGeneration>,
@@ -697,6 +705,7 @@ impl Host {
             audio_epoch_gate: None,
             ticker: None,
             visual_host: None,
+            visual_shares: BTreeMap::new(),
             scope: Arc::default(),
             session: SessionEpoch::FIRST,
             generations: BTreeMap::new(),
@@ -1638,6 +1647,11 @@ impl Host {
         );
         let bridge = Bridge::default();
         let saved = if side { None } else { self.saved.get(id) };
+        let visual_share = Arc::clone(self.visual_shares.entry(id.clone()).or_default());
+        if !side {
+            // A new gameplay instance starts with nothing handed over.
+            *visual_share.lock().unwrap() = None;
+        }
         let storage = match saved {
             Some(saved) => {
                 *rng.lock().unwrap() = persistence::restore_rng(&saved.rng)?;
@@ -1660,6 +1674,7 @@ impl Host {
                 visual_log,
                 visual_state: visual
                     .then(|| visual::State::new(self.visual_host.clone(), id.clone())),
+                visual_share,
                 motion: tier == TierKind::Motion,
                 kernels: Default::default(),
                 keys: None,
@@ -2097,6 +2112,7 @@ impl Host {
                 wasi,
                 visual_log: None,
                 visual_state: None,
+                visual_share: VisualShare::default(),
                 motion: false,
                 kernels: Default::default(),
                 keys: None,
@@ -2228,7 +2244,37 @@ impl Host {
         let added: Vec<_> = plan.order.iter().filter(|id| !self.gameplay_active(id)).cloned().collect();
         let selected = Plan { order: added.clone(), disabled: BTreeMap::new(), warnings: Vec::new() };
         let failed = self.load_plan_in_game(discovery, &selected, vfs, game);
-        for id in added.iter().filter(|id| !failed.contains_key(*id)) {
+        self.deliver_late_game_loaded(&added, &failed, game);
+        Some(failed)
+    }
+
+    /// Stop every guest and load `plan` from `discovery` again, in the plan's own order
+    /// (developer mode's refresh, #8186): changes of order, replaced packages and new ones
+    /// apply. Saved storage and each mod's instance generation carry on. Returns the mods
+    /// that failed to load; the others run.
+    pub fn restart_plan_in_game(
+        &mut self,
+        discovery: &Discovery,
+        plan: &Plan,
+        vfs: Option<&Vfs>,
+        game: &mut Game<'_>,
+    ) -> BTreeMap<String, String> {
+        self.saved = self.retire_all_in_game(game);
+        self.mods.clear();
+        self.registry = Registry::default();
+        let failed = self.load_plan_in_game(discovery, plan, vfs, game);
+        self.deliver_late_game_loaded(&plan.order, &failed, game);
+        failed
+    }
+
+    /// The game-loaded notification for mods that started during a running game.
+    fn deliver_late_game_loaded(
+        &mut self,
+        ids: &[String],
+        failed: &BTreeMap<String, String>,
+        game: &mut Game<'_>,
+    ) {
+        for id in ids.iter().filter(|id| !failed.contains_key(*id)) {
             if self.mods.iter().find(|m| m.id == *id).and_then(|m| m.gameplay.as_ref())
                 .is_some_and(|tier| GuestCall::GameLoaded.is_exported(tier))
             {
@@ -2236,7 +2282,6 @@ impl Host {
             }
             self.deliver_game_loaded_to(game, id);
         }
-        Some(failed)
     }
 
     /// Deliver the restored game's lifecycle notification in load order.
