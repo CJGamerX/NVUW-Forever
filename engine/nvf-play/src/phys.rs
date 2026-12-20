@@ -456,6 +456,14 @@ impl ScriptVelocity {
         self.axes[2].take()
     }
 
+    /// Drop the pending horizontal overrides, keeping the vertical one; whether there were
+    /// any.
+    pub fn drop_horizontal(&mut self) -> bool {
+        let any = self.horizontal().iter().any(Option::is_some);
+        (self.axes[0], self.axes[1]) = (None, None);
+        any
+    }
+
     /// Overlay pending axes onto `base`, returning the velocity scripts should see even on
     /// a 0-substep frame before physics consumes the override.
     pub fn overlay(&self, mut base: [f32; 3]) -> [f32; 3] {

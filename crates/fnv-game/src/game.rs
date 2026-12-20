@@ -3147,6 +3147,9 @@ pub struct Game<'a> {
     pub door_heard: std::collections::HashMap<(FormId, FormId), f64>,
     /// The door block being run for an NPC walking through it (`Game::npc_door`).
     pub npc_door_run: Option<crate::npc_doors::DoorRun>,
+    /// By door (or any form): the placed references whose OnTriggerEnter blocks unlock it
+    /// or set it open, read once from the scripts (`crate::npc_doors`, doors.md §5.5).
+    pub(crate) door_openers: std::sync::OnceLock<std::collections::HashMap<FormId, Vec<FormId>>>,
     /// Reference events the engine reported outside a script run (a container menu
     /// opened or closed: OnOpen, OnClose), run at the start of the next frame with the
     /// world in place ([`Game::queue_ref_event`]).
@@ -4483,6 +4486,7 @@ impl<'a> Game<'a> {
             scripts_held: BTreeSet::new(),
             door_gates: Default::default(),
             door_heard: Default::default(),
+            door_openers: std::sync::OnceLock::new(),
             npc_door_run: None,
             queued_ref_events: Vec::new(),
             action_refs: Default::default(),
@@ -4782,7 +4786,17 @@ impl<'a> Game<'a> {
     ///   script immediately, nested in the caller [documented: wiki, "resolves any of the
     ///   attached stage items that pass their conditions"], then applies its Complete /
     ///   Fail flag [hypothesis on the order]. Completing does not stop the quest
-    ///   [observed: VMS22 ran on after its complete stage].
+    ///   [observed: VMS22 ran on after its complete stage];
+    /// - a Fail Quest stage set on a quest that was already completed (and not failed)
+    ///   when the call came does not make it failed: it stays completed, and no failure
+    ///   is told [observed: a player's account of the original, #8576: Bighorners of the
+    ///   Eastern Virgin, turned in, stays completed when Crush the White Legs begins;
+    ///   hypothesis that the fail flag is what the original leaves out: its complete
+    ///   stage 100 has no StopQuest, GetQuestRunning reads 1 on such a quest (VMS22,
+    ///   layer5-captures.md §5.3), so the `if GetQuestRunning … SetStage … 255` of
+    ///   NVDLC02MQ04's stage 10 does reach the fail stage; the same shape fails the
+    ///   finished House quests at VMQHouse's 200; docs/spec-notes/scripts.md §5,
+    ///   observer check 8576-fail-stage-after-complete].
     pub fn set_stage(&mut self, q: FormId, stage: i32) -> bool {
         let data = self.data;
         let Some(def) = data.quests.get(&q) else { return false };
@@ -4794,6 +4808,9 @@ impl<'a> Game<'a> {
             self.emit(EventKind::StageIgnored { quest: q, stage, reason: "already_done" });
             return false;
         }
+        // Completed before this call, and not by a fail: a Fail Quest flag of this stage
+        // leaves it so (above, #8576).
+        let was_completed = self.quests.get(&q).is_some_and(|s| s.completed && !s.failed);
         if !self.quest(q).completed {
             self.start_quest(q);
         }
@@ -4848,7 +4865,9 @@ impl<'a> Game<'a> {
                     self.refresh_current_objective();
                 }
             }
-            if e.flags & STAGE_FAIL != 0 {
+            if e.flags & STAGE_FAIL != 0 && was_completed {
+                tracing::info!("quest: {q} stage {stage} has the Fail Quest flag, but the quest was already completed: it stays completed");
+            } else if e.flags & STAGE_FAIL != 0 {
                 // A Fail Quest stage also reads as completed (GetQuestCompleted 1)
                 // [observed: VMS16's fail stage 110, `L5.quest.stage_order`].
                 let s = self.quest(q);
@@ -10008,12 +10027,48 @@ impl<'a> Game<'a> {
         brought
     }
 
-    /// The water an activator gives to drink (ACTI WNAM), when it names one.
+    /// The water drunk from `target`: an activator's (ACTI WNAM), a placed water's (PWAT
+    /// DNAM), or `target` itself when it is a water type (WATR), which stands for the cell
+    /// water the crosshair is on (it has no reference: GetCrosshairRefEx is "an invalid
+    /// reference if the crosshair ref is Cell Water" [documented: GECK wiki
+    /// GetCrosshairRefEx]) [design, #8372]. Water types "are used with Cells and
+    /// Activators as drinkable water sources" [documented: GECK wiki WaterType].
     pub fn drink_water(&self, target: FormId) -> Option<FormId> {
-        functions::base_of(self, target).and_then(|b| self.data.drink_waters.get(&b)).copied()
+        if let Some(b) = functions::base_of(self, target) {
+            return self.data.drink_waters.get(&b).or_else(|| self.data.placed_waters.get(&b)).copied();
+        }
+        (self.data.sig(target) == Some(*b"WATR")).then_some(target)
     }
 
-    /// `actor` drank from the activator `target`: its water's actor effect (WATR XNAM:
+    /// Whether `target` is water drunk without an activation: a placed water (PWAT) or
+    /// cell water (its water type, [`Game::drink_water`]), not an activator. Drink is
+    /// offered on it only when its water names an actor effect [design, #8372: a water
+    /// with none would offer a drink that does nothing].
+    pub fn open_water(&self, target: FormId) -> bool {
+        let activator = functions::base_of(self, target).is_some_and(|b| self.data.drink_waters.contains_key(&b));
+        !activator && self.drink_water(target).and_then(|w| self.water_effect(w)).is_some()
+    }
+
+    /// `actor` drinks from open water ([`Game::open_water`]: a placed water or cell water),
+    /// which has no activation of its own: it counts as what the actor is activating
+    /// (IsWaterObject, so the drinking idle is chosen as at a sink, #2349) and the drink
+    /// applies as from a water activator ([`Game::drink_from`]) [hypothesis: drinking
+    /// from a lake is the same act as from a sink; GECK wiki IsWaterObject names
+    /// "Placeable Water"]. Returns whether it was open water.
+    pub fn drink_open_water(&mut self, actor: FormId, target: FormId) -> bool {
+        if !self.open_water(target) {
+            return false;
+        }
+        self.note_activating(actor, target);
+        if actor == FormId::PLAYER_REF && !self.activate_idles.contains(&actor) {
+            self.activate_idles.push(actor);
+        }
+        self.drink_from(actor, target);
+        true
+    }
+
+    /// `actor` drank from the activator, placed water or cell water `target`
+    /// ([`Game::drink_water`]): its water's actor effect (WATR XNAM:
     /// the healing and the rads) applies to the drinker, as from the water itself
     /// [hypothesis: drinking applies the effect the water names; activators.md §9].
     /// Whether the activator's script ran too is the activation's business.
