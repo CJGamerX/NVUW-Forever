@@ -44,7 +44,7 @@ behind the screen).
    past 1 s from when all else was in (`CLOUDS_HOLD_SECS`, the settle time counted) [design]:
    volumetric-medium.md "Under a loading screen". With Texture streaming on, the textures in
    view are reloaded sharper as the screen's last wait, once it waits for nothing else
-   (`Loading::textures_turn`; the world's shapes are hidden behind a screen until then), and
+   (`Loading::textures_turn`; never under a cover; before it the world's shapes were measured hidden), and
    the screen waits for them (`Loading::textures_busy`, "textures to sharpen"), 3 s at most (nvforever
    `texture_streaming.rs` `TEXTURES_HOLD_SECS`, #9020) [design]. `PlayState` returns to `Playing`, the clock
    runs again.

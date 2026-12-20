@@ -882,19 +882,26 @@ loading screen (or a seamless door's black) the sharpening is done before the sc
 down (#9020), as the screen's last wait: once it waits for nothing else
 (`Loading::textures_turn`, set by the screen itself: the travel gone out, the cells drawn and in
 physics, the actors in view drawn, the start's residents placed, the scripts made, the
-pipelines ready or capped), the place settled and a primary view there to size from, a hold
-begins (the world's shapes are hidden behind a screen until its other waits are over, so a
-hold begun earlier had nothing to size; a sweep that sizes no shape never ends it); while it is held every shape shown counts as seen, whatever the
-view drew (while memory is tight, only what a view drew, as in play), a sweep takes one
-frame, a promotion does not wait its 0.5 s, up to 16 reloads run and 16 start a frame (the
-read pool, 1 to 4 threads, bounds the reads), and nothing is demoted. The screen waits
-("textures to sharpen" in its phases line) until a sweep made behind it leaves nothing below
+pipelines ready or capped; a travel under the start's screen also waits for the start's own
+residents and scripts, so its one hold comes at the true end; never under a cover; cleared
+as a screen begins or comes down), the place settled and a primary view there to size from,
+a hold begins. In a measured Goodsprings start no swept shape was shown until about 20
+frames before the screen came down (cells are spawned hidden and shown when their last
+reference has spawned, world.rs `finish_cell`, which does not explain the whole wait), so a
+hold begun earlier had nothing to size; a sweep that sizes no shape never ends it. While
+it is held every shape shown counts as seen, whatever the view drew (while memory is tight,
+only what a view drew, as in play, and nothing on the hold's first frame, whose view was
+still the pipeline prewarm's unculled one), a sweep takes one frame, a promotion waits
+neither its 0.5 s nor the 2 s since the texture's last reload (a refused ask and a failed
+read still wait), up to 16 reloads run and 16 start a frame (the read pool, 1 to 4 threads,
+bounds the reads), and nothing is demoted. The screen waits ("textures to sharpen" in its
+phases line) until a sweep made behind it leaves nothing below
 its target and nothing in flight, or for 3 s at most from the hold's first frame, frames
 not ready in between included; once a screen and once a travel gone out under it. No
 reload starts behind a screen before the hold begins; after it, while the screen stays for
 other waits, the streamer runs as in play. It logs `texture streaming: N textures sharpened
-behind the loading screen in M ms, B still below target (S shapes sized)` (a warning at the
-cap), and the exit how many promotions landed behind loading screens and how many in play. A
+behind the loading screen in M ms, B still below target (S shapes sized)` (B as the hold
+counts, those after a failed read said apart; a warning at the cap), and the exit how many promotions landed behind loading screens and how many in play. A
 seamless door's staged place, which has no screen, still sharpens in play. First-person,
 Pip-Boy, landscape and interface textures, clamped copies, and anything asked for outside a
 world model's preparation load at the floor as before and are never reloaded. Measured
