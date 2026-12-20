@@ -410,6 +410,8 @@ pub struct ControlLocks {
 pub struct FrozenState {
     /// Whether the weapon was out when the drink began.
     pub weapon_out: bool,
+    /// Whether the drawn weapon was lowered when the drink began (`PlayerControl::lowered`).
+    pub lowered: bool,
     /// First- or third-person view when the drink began.
     pub pov: Pov,
     /// Whether the player was sneaking when the drink began: the toggle (`PlayerControl::sneak`).
@@ -432,7 +434,13 @@ impl FrozenState {
     /// Snapshot the player's weapon, view and stance as they stand now; without the frame's
     /// intent the stance is the toggle's.
     pub fn from_control(control: &PlayerControl, intent: Option<&MoveIntent>) -> FrozenState {
-        FrozenState { weapon_out: control.weapon_out, pov: control.pov, sneak: control.sneak, intent_sneak: intent.map_or(control.sneak, |i| i.sneak) }
+        FrozenState {
+            weapon_out: control.weapon_out,
+            lowered: control.lowered,
+            pov: control.pov,
+            sneak: control.sneak,
+            intent_sneak: intent.map_or(control.sneak, |i| i.sneak),
+        }
     }
 
     /// Hold weapon, view and stance at their captured values and strike the frame's
@@ -441,16 +449,22 @@ impl FrozenState {
     /// sneaking]` ([`frozen_kind`]) for what was reverted or struck this frame.
     pub fn apply(&self, intent: &mut MoveIntent, control: &mut PlayerControl, locks: &ControlLocks) -> [bool; 3] {
         let mut struck = [false; 3];
+        // A double-tap reload pending from before the drink or a script's lock never fires
+        // after it, whoever holds the weapon [design, #8933].
+        let reload_pending = control.reload_wait.take().is_some();
         if !locks.fighting {
             let had_aim = control.aiming || control.aim_latched;
             let weapon_changed = control.weapon_out != self.weapon_out
+                || control.lowered != self.lowered
                 || control.trigger
                 || had_aim
                 || control.reload
+                || reload_pending
                 || control.ammo_swap
                 || control.ready_held.is_some()
                 || control.holstered_by_input;
             control.weapon_out = self.weapon_out;
+            control.lowered = self.lowered;
             control.holstered_by_input = false;
             control.ready_held = None;
             (control.trigger, control.aiming, control.aim_latched, control.reload, control.ammo_swap) = (false, false, false, false, false);
@@ -490,6 +504,11 @@ impl FrozenState {
 pub struct IdleHold {
     pub added: Option<ControlLocks>,
     pub frozen: Option<FrozenState>,
+}
+
+/// Whether the player's drink currently freezes weapon, view and stance (`IdleHold::frozen`).
+pub fn drink_frozen(hold: Option<&IdleHold>) -> bool {
+    hold.is_some_and(|h| h.frozen.is_some())
 }
 
 /// The groups' places in the functions' parameter lists (and in [`LockStats::held`]).
@@ -2932,22 +2951,36 @@ mod tests {
         assert_eq!(LockStats::default().summary(), "nothing");
     }
 
-    /// #8933: while a drink freezes weapon, view and stance, drawn stays drawn, third person
-    /// stays third person, crouched stays crouched (and vice versa), while fire/aim/reload/
-    /// ammo-swap/ready-hold/holster and view-switch requests are struck; a script's own lock
-    /// still takes precedence.
+    /// #8933: a double-tap reload pending when a drink begins is cleared even while a script's
+    /// fighting lock holds the weapon group, so it cannot fire once both have let go.
+    #[test]
+    fn a_drink_clears_a_pending_reload_under_a_scripts_fighting_lock() {
+        let fighting = ControlLocks { fighting: true, ..ControlLocks::default() };
+        let frozen = FrozenState { weapon_out: true, lowered: false, pov: Pov::First, sneak: false, intent_sneak: false };
+        let mut intent = MoveIntent::default();
+        let mut c = PlayerControl { weapon_out: true, reload_wait: Some(0.05), ..default() };
+        assert_eq!(frozen.apply(&mut intent, &mut c, &fighting), [false, false, false], "the weapon group stays the script's");
+        assert!(c.reload_wait.is_none(), "the pending reload is gone");
+    }
+
+    /// #8933: while a drink freezes weapon, view and stance, drawn stays drawn (and lowered
+    /// stays lowered), third person stays third person, crouched stays crouched (and vice
+    /// versa), while fire/aim/reload/pending-double-tap-reload/ammo-swap/ready-hold/holster
+    /// and view-switch requests are struck; a script's own lock still takes precedence.
     #[test]
     fn a_drink_freezes_weapon_view_and_stance_without_holstering_or_standing() {
         let none = ControlLocks::default();
-        let frozen = FrozenState { weapon_out: true, pov: Pov::Third, sneak: true, intent_sneak: true };
+        let frozen = FrozenState { weapon_out: true, lowered: true, pov: Pov::Third, sneak: true, intent_sneak: true };
         let mut intent = MoveIntent { sneak: false, ..default() };
         let mut c = PlayerControl {
             weapon_out: false,
+            lowered: false,
             holstered_by_input: true,
             trigger: true,
             aiming: true,
             aim_latched: true,
             reload: true,
+            reload_wait: Some(0.1),
             ammo_swap: true,
             ready_held: Some(0.2),
             pov: Pov::First,
@@ -2956,21 +2989,29 @@ mod tests {
             ..default()
         };
         assert_eq!(frozen.apply(&mut intent, &mut c, &none), [true, true, true]);
-        assert!(c.weapon_out && c.pov == Pov::Third && c.sneak && intent.sneak);
-        assert!(!c.trigger && !c.aiming && !c.aim_latched && c.aim_held && !c.reload && !c.ammo_swap && c.ready_held.is_none() && !c.holstered_by_input);
+        assert!(c.weapon_out && c.lowered && c.pov == Pov::Third && c.sneak && intent.sneak);
+        assert!(!c.trigger && !c.aiming && !c.aim_latched && c.aim_held && !c.reload && c.reload_wait.is_none() && !c.ammo_swap && c.ready_held.is_none() && !c.holstered_by_input);
         assert!(!c.orbit.held && !c.orbit.moved && !c.orbit.zooming && c.orbit.free && (c.orbit.yaw - 0.8).abs() < 1e-6);
         assert_eq!(frozen.apply(&mut intent, &mut c, &none), [false, false, false], "nothing left to strike");
 
-        // Holstered, first person, standing: drawing, switching to third or crouching are reverted.
-        let frozen_away = FrozenState { weapon_out: false, pov: Pov::First, sneak: false, intent_sneak: false };
+        // Lowered toggled or a pending double-tap reload alone counts as a struck weapon request.
+        c.lowered = false;
+        assert_eq!(frozen.apply(&mut intent, &mut c, &none), [true, false, false]);
+        assert!(c.lowered, "lowered restored");
+        c.reload_wait = Some(0.05);
+        assert_eq!(frozen.apply(&mut intent, &mut c, &none), [true, false, false]);
+        assert!(c.reload_wait.is_none(), "pending double-tap reload cleared");
+
+        // Holstered, first person, standing: drawing, lowering, switching to third or crouching are reverted.
+        let frozen_away = FrozenState { weapon_out: false, lowered: false, pov: Pov::First, sneak: false, intent_sneak: false };
         let mut intent = MoveIntent { sneak: true, ..default() };
-        let mut c = PlayerControl { weapon_out: true, pov: Pov::Third, sneak: true, ..default() };
+        let mut c = PlayerControl { weapon_out: true, lowered: true, pov: Pov::Third, sneak: true, ..default() };
         assert_eq!(frozen_away.apply(&mut intent, &mut c, &none), [true, true, true]);
-        assert!(!c.weapon_out && c.pov == Pov::First && !c.sneak && !intent.sneak);
+        assert!(!c.weapon_out && !c.lowered && c.pov == Pov::First && !c.sneak && !intent.sneak);
 
         // Sneak on hold: crouched by the held key over a standing toggle, the player stays
         // crouched when the key is let go, and the toggle stays standing for after the drink.
-        let held = FrozenState { weapon_out: false, pov: Pov::First, sneak: false, intent_sneak: true };
+        let held = FrozenState { weapon_out: false, lowered: false, pov: Pov::First, sneak: false, intent_sneak: true };
         let mut intent = MoveIntent { sneak: false, ..default() };
         let mut c = PlayerControl { sneak: false, ..default() };
         assert!(held.apply(&mut intent, &mut c, &none)[frozen_kind::SNEAKING]);
@@ -2979,10 +3020,15 @@ mod tests {
         // A script's own fighting/POV/sneaking locks still win over the drink's frozen snapshot.
         let script = ControlLocks { fighting: true, pov: true, sneaking: true, ..default() };
         let mut intent = MoveIntent { sneak: true, ..default() };
-        let mut c = PlayerControl { weapon_out: true, pov: Pov::Third, sneak: true, ..default() };
+        let mut c = PlayerControl { weapon_out: true, lowered: true, pov: Pov::Third, sneak: true, ..default() };
         script.apply(&mut intent, &mut c);
         assert_eq!(frozen.apply(&mut intent, &mut c, &script), [false, false, false]);
         assert!(!c.weapon_out && c.pov == Pov::First && !c.sneak && !intent.sneak);
+
+        // `drink_frozen` keys on `frozen`, not `added`.
+        assert!(!drink_frozen(None));
+        assert!(!drink_frozen(Some(&IdleHold { added: Some(ControlLocks::ALL), frozen: None })));
+        assert!(drink_frozen(Some(&IdleHold { added: None, frozen: Some(frozen) })));
     }
 
     /// #8933: real key input through `read_controls` + `enforce_locks` during a drink cannot

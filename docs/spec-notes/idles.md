@@ -1171,14 +1171,22 @@ the original plays one. The tree holds it under a root of its own that nothing a
     `control::LockStats::held` does not count what the drink added [design, #8933].
   - Weapon, view and stance are NOT locked through `ControlLocks::fighting`, `pov` or
     `sneaking`, because `ControlLocks::apply` holsters the weapon, forces first person and
-    stands the player up. Instead `hold_activate_idle` captures `weapon_out`, `pov` and
-    `sneak` when the drink begins (`control::FrozenState` in `IdleHold::frozen`), and
-    `control::enforce_locks` holds those values (`PlayerControl.weapon_out`, `.pov`,
-    `.sneak` and `MoveIntent.sneak`) while striking fire, aim, reload, ammo-swap,
-    ready-hold, holster and view-switch requests (`trigger`, `aiming`, `aim_latched`,
-    `reload`, `ammo_swap`, `ready_held`, `holstered_by_input`, `orbit.held`/`zooming`),
-    logging once per edge as `controls: <weapon|view|sneaking> turned down, the player is
-    drinking` [design, #8933]. A script's own fighting/POV/sneaking lock still wins.
+    stands the player up. Instead `hold_activate_idle` captures `weapon_out`, `lowered`,
+    `pov` and `sneak` when the drink begins (`control::FrozenState` in `IdleHold::frozen`),
+    and `control::enforce_locks` holds those values (`PlayerControl.weapon_out`, `.lowered`,
+    `.pov`, `.sneak` and `MoveIntent.sneak`) while striking fire, aim, reload, pending
+    double-tap reload, ammo-swap, ready-hold, holster and view-switch requests (`trigger`,
+    `aiming`, `aim_latched`, `reload`, `reload_wait`, `ammo_swap`, `ready_held`,
+    `holstered_by_input`, `orbit.held`/`zooming`), logging once per edge as `controls:
+    <weapon|view|sneaking> turned down, the player is drinking` [design, #8933]. A script's
+    own fighting/POV/sneaking lock still wins.
+  - VATS, the hotkeys and weapon wheel (cancelling any pending weapon swap), Last Weapon
+    and Drop Weapon are turned down too [hypothesis: the owner's test covered firing,
+    aiming, drawing, holstering, Pip-Boy, view and crouch; these are the same weapon
+    actions], and the drink's hold nests inside a seamless crossing's (`fade::CrossingLocks`),
+    so the crossing's snapshot holds the drink's bits, `release_ended` keeps them while the
+    drink goes on, and `lock_holder` still names the crossing first for overlapping groups
+    [design].
   - The log says `idle: the player's drink holds controls until it ends (Activate)` and
     `idle: the player's drink lets go of controls`. Unlike a scripted idle that drives the
     camera node (§4), it does not hold the position (`PlayerIdles::held` stays empty): the

@@ -1084,13 +1084,29 @@ pub(crate) struct ActivateIdleHold {
 
 /// Install the activation idle's hold (#8582, #8933): the groups held beside the scripts'
 /// own after the scripts' frame, and taken off again before the next one compares its locks
-/// with `ControlLocks`, as a seamless door's crossing does (`nvf_play::seamless::fade`), so
-/// the scripts' locks and their log stay as without it.
+/// with `ControlLocks`. Ordered inside a seamless crossing's bracket
+/// (`nvf_play::seamless::fade::CrossingLocks`): `release_activate_idle` after
+/// `CrossingLocks::Release` and `hold_activate_idle` before `CrossingLocks::Hold`, so the
+/// crossing's snapshot holds the drink's bits and `fade::release_ended` keeps them while
+/// the drink goes on [design, #8933].
 pub(crate) fn install_activate_idle_hold(app: &mut App) {
+    use nvf_play::seamless::fade::CrossingLocks;
     app.init_resource::<ActivateIdleHold>()
         .init_resource::<nvf_play::control::IdleHold>()
-        .add_systems(Update, release_activate_idle.after(nvf_play::PlaySet::Activation).before(nvf_play::PlaySet::Scripts))
-        .add_systems(Update, hold_activate_idle.after(nvf_play::PlaySet::Scripts).before(nvf_play::PlaySet::Ui));
+        .add_systems(
+            Update,
+            release_activate_idle
+                .after(nvf_play::PlaySet::Activation)
+                .after(CrossingLocks::Release)
+                .before(nvf_play::PlaySet::Scripts),
+        )
+        .add_systems(
+            Update,
+            hold_activate_idle
+                .after(nvf_play::PlaySet::Scripts)
+                .before(CrossingLocks::Hold)
+                .before(nvf_play::PlaySet::Ui),
+        );
 }
 
 /// The player's activation idle plays and has not begun to end, on either rig.
@@ -3153,7 +3169,7 @@ mod tests {
         // A script holds the Pip-Boy throughout; the player starts drawn, third person, crouched.
         let scripts = ControlLocks { pipboy: true, ..ControlLocks::default() };
         let initial = PlayerControl { weapon_out: true, pov: Pov::Third, sneak: true, ..PlayerControl::default() };
-        let expected_frozen = FrozenState { weapon_out: true, pov: Pov::Third, sneak: true, intent_sneak: true };
+        let expected_frozen = FrozenState { weapon_out: true, lowered: false, pov: Pov::Third, sneak: true, intent_sneak: true };
         app.insert_resource(p)
             .insert_resource(scripts)
             .insert_resource(initial)
@@ -3201,13 +3217,138 @@ mod tests {
             *app2.world().resource::<IdleHold>(),
             IdleHold {
                 added: Some(ControlLocks { pipboy: true, looking: true, ..ControlLocks::default() }),
-                frozen: Some(FrozenState { weapon_out: false, pov: Pov::First, sneak: false, intent_sneak: false }),
+                frozen: Some(FrozenState { weapon_out: false, lowered: false, pov: Pov::First, sneak: false, intent_sneak: false }),
             }
         );
         app2.world_mut().resource_mut::<PlayerIdles>().first.cur.as_mut().unwrap().play.stop();
         app2.update();
         assert_eq!(*app2.world().resource::<ControlLocks>(), moving_locked, "the script's movement lock stays");
         assert_eq!(*app2.world().resource::<IdleHold>(), IdleHold::default());
+    }
+
+    /// #8933: the drink's hold nests inside a seamless crossing's (`CrossingLocks`), in both
+    /// nestings and with or without script-owned bits: before `PlaySet::Scripts` the locks are
+    /// always exactly the script's own, and on the crossing's final frame (`release_ended`
+    /// while the drink goes on) movement stays locked through `PlaySet::Activation`.
+    #[test]
+    fn overlapping_drink_and_crossing_holds_keep_exact_script_locks() {
+        use nvf_play::control::{group, ControlLocks, IdleHold};
+        use nvf_play::seamless::fade::{
+            hold_controls, lock_holder, release_controls, release_ended, CrossingLocks, Held as CrossingHeld, LockHolder,
+        };
+        use fnv_sim::refs::LinkKind;
+        use nvf_play::seamless::{DoorLink, Staged};
+        use nvf_play::{Location, PlaySet};
+
+        #[derive(Resource, Default)]
+        struct Seen {
+            activation: ControlLocks,
+            scripts: ControlLocks,
+        }
+
+        let clip = Arc::new(Clip {
+            name: "Drink".into(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0,
+            tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None,
+            text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(),
+            free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+        });
+        let door_frame = fnv_world::doorway::DoorFrame { origin: [0.0; 3], n: [0.0, 1.0], half_width: 45.0, height: 140.0 };
+        let link = DoorLink {
+            door: 1,
+            partner: 2,
+            kind: LinkKind::ExteriorInterior,
+            near: door_frame,
+            far: door_frame,
+            dest: Location { world: 0xA, interior: Some(0xB) },
+            cell: 0xB,
+            arrival: ([0.0; 3], 0.0),
+        };
+        let make_app = |script_locks: ControlLocks| {
+            let mut app = App::new();
+            app.init_resource::<PlayerIdles>()
+                .insert_resource(script_locks)
+                .insert_resource(PlayerControl::default())
+                .init_resource::<Staged>()
+                .init_resource::<CrossingHeld>()
+                .init_resource::<Seen>()
+                .configure_sets(Update, (PlaySet::Physics, PlaySet::Activation, PlaySet::Scripts, PlaySet::Ui).chain())
+                .add_systems(Update, release_ended.in_set(PlaySet::Physics))
+                .add_systems(Update, (|l: Res<ControlLocks>, mut s: ResMut<Seen>| s.activation = *l).in_set(PlaySet::Activation))
+                .add_systems(Update, release_controls.in_set(CrossingLocks::Release).after(PlaySet::Activation).before(PlaySet::Scripts))
+                .add_systems(Update, (|l: Res<ControlLocks>, mut s: ResMut<Seen>| s.scripts = *l).in_set(PlaySet::Scripts))
+                .add_systems(Update, hold_controls.in_set(CrossingLocks::Hold).after(PlaySet::Scripts).before(PlaySet::Ui));
+            install_activate_idle_hold(&mut app);
+            app
+        };
+
+        for script_locks in [ControlLocks::default(), ControlLocks { pipboy: true, ..ControlLocks::default() }] {
+            let expected_pipboy_holder = if script_locks.pipboy { LockHolder::Script } else { LockHolder::Crossing };
+
+            // Nesting 1: crossing starts first, drink starts inside it, drink ends, then crossing ends.
+            let mut app = make_app(script_locks);
+            app.world_mut().resource_mut::<Staged>().cross(link, 0.0);
+            app.update();
+            assert_eq!(app.world().resource::<Seen>().scripts, script_locks);
+
+            app.world_mut().resource_mut::<PlayerIdles>().third.start(1, IdleSource::Activate, None, clip.clone(), play(1.0, 0.0, None));
+            app.update();
+            assert_eq!(app.world().resource::<Seen>().scripts, script_locks, "scripts see own locks when drink joins crossing");
+            assert_eq!(
+                lock_holder(Some(app.world().resource::<CrossingHeld>()), Some(app.world().resource::<IdleHold>()), group::MOVEMENT),
+                LockHolder::Crossing
+            );
+            assert_eq!(
+                lock_holder(Some(app.world().resource::<CrossingHeld>()), Some(app.world().resource::<IdleHold>()), group::PIPBOY),
+                expected_pipboy_holder
+            );
+
+            app.world_mut().resource_mut::<PlayerIdles>().third.cur.as_mut().unwrap().play.stop();
+            app.update();
+            assert_eq!(app.world().resource::<Seen>().scripts, script_locks, "scripts see own locks when drink ends inside crossing");
+            assert!(app.world().resource::<ControlLocks>().movement && app.world().resource::<ControlLocks>().rollover);
+
+            app.world_mut().resource_mut::<Staged>().crossing = None;
+            app.update();
+            assert_eq!(app.world().resource::<Seen>().activation, script_locks);
+            assert_eq!(app.world().resource::<Seen>().scripts, script_locks);
+            assert_eq!(*app.world().resource::<ControlLocks>(), script_locks);
+
+            // Nesting 2: drink starts first, crossing starts inside it, crossing ends while drink goes on, then drink ends.
+            let mut app = make_app(script_locks);
+            app.world_mut().resource_mut::<PlayerIdles>().third.start(2, IdleSource::Activate, None, clip.clone(), play(1.0, 0.0, None));
+            app.update();
+            assert_eq!(app.world().resource::<Seen>().scripts, script_locks);
+
+            app.world_mut().resource_mut::<Staged>().cross(link, 0.0);
+            app.update();
+            assert_eq!(app.world().resource::<Seen>().scripts, script_locks, "scripts see own locks when crossing joins drink");
+            assert_eq!(
+                lock_holder(Some(app.world().resource::<CrossingHeld>()), Some(app.world().resource::<IdleHold>()), group::MOVEMENT),
+                LockHolder::Crossing
+            );
+            assert_eq!(
+                lock_holder(Some(app.world().resource::<CrossingHeld>()), Some(app.world().resource::<IdleHold>()), group::PIPBOY),
+                expected_pipboy_holder
+            );
+
+            // Crossing ends while the drink goes on: release_ended keeps the drink's bits through Activation.
+            app.world_mut().resource_mut::<Staged>().crossing = None;
+            app.update();
+            let act = app.world().resource::<Seen>().activation;
+            assert!(act.movement && act.looking && act.pipboy && !act.rollover, "crossing final frame keeps drink's locks ({act:?})");
+            assert_eq!(app.world().resource::<Seen>().scripts, script_locks, "scripts see own locks on crossing final frame");
+            assert_eq!(
+                lock_holder(Some(app.world().resource::<CrossingHeld>()), Some(app.world().resource::<IdleHold>()), group::MOVEMENT),
+                LockHolder::Drink
+            );
+
+            // Drink ends: exact script locks restored.
+            app.world_mut().resource_mut::<PlayerIdles>().third.cur.as_mut().unwrap().play.stop();
+            app.update();
+            assert_eq!(app.world().resource::<Seen>().scripts, script_locks);
+            assert_eq!(*app.world().resource::<ControlLocks>(), script_locks);
+            assert_eq!(*app.world().resource::<IdleHold>(), IdleHold::default());
+        }
     }
 
     #[test]
