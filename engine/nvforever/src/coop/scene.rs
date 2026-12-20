@@ -141,11 +141,21 @@ fn held_here(bits: u8, with_host: bool) -> [bool; 7] {
     if with_host { locks_of(bits) } else { [false; 7] }
 }
 
+/// The longest a modifier may play and still count as a flash that a guest shows while the
+/// host holds nothing [design]: Dead Money's FadeToBlackPermanent is animated too, but plays
+/// for 16 s and its script puts it back, which would keep a guest's screen black.
+const FLASH_SECONDS: f32 = 5.0;
+
+/// Whether a modifier is a flash: it plays out and ends by itself within [`FLASH_SECONDS`].
+fn is_flash(animatable: bool, duration: f32) -> bool {
+    animatable && duration <= FLASH_SECONDS
+}
+
 /// The image space modifiers a host's scene sends, `(IMAD, seconds elapsed)`, at most
 /// [`net::SCENE_MODS_MAX`]. `active` is the host's screen, `script` the ones its scripts put
-/// there, `animated` whether a modifier plays out and ends by itself. Outside a hold only a
-/// script's animated ones go: a permanent one (Dead Money's FadeToBlackPermanent) would
-/// leave the guest's screen black with nothing to end it.
+/// there, `animated` whether a modifier is a flash ([`is_flash`]). Outside a hold only a script's
+/// flashes go: a long fade (Dead Money's FadeToBlackPermanent) would leave the guest's
+/// screen black for as long as the host's script puts it back.
 fn shared_modifiers(held: bool, active: &[(FormId, f64)], script: &std::collections::BTreeSet<FormId>, animated: impl Fn(FormId) -> bool) -> Vec<(u32, f32)> {
     active.iter().filter(|(m, _)| held || (script.contains(m) && animated(*m))).map(|(m, t)| (m.0, *t as f32)).take(net::SCENE_MODS_MAX).collect()
 }
@@ -160,7 +170,7 @@ pub(super) fn scene_view(g: &fnv_game::Game) -> SceneView {
     // themselves (the REPCONN launch's RepconLaunch, RepRocketLaunch and RepconSwoop
     // flashes, with the players free), which the guests in the host's place show.
     let active: Vec<(FormId, f64)> = g.image_modifiers.iter().map(|m| (m.modifier, m.elapsed)).collect();
-    let animated = |m: FormId| g.data.image_modifiers.get(&m).is_some_and(|d| d.animatable);
+    let animated = |m: FormId| g.data.image_modifiers.get(&m).is_some_and(|d| is_flash(d.animatable, d.duration));
     let mods = shared_modifiers(locks != 0, &active, &g.script_image_modifiers, animated);
     // Story gear is the progress side's (piece 3): none sent.
     let worn = Vec::new();
@@ -661,6 +671,9 @@ mod tests {
         let active = [(flash, 0.5), (fade, 2.0), (own, 1.0)];
         let script: BTreeSet<FormId> = [flash, fade].into();
         let animated = |m: FormId| m == flash;
+        // A flash ends by itself soon; a fade that plays long, or never ends, is not one.
+        assert!(is_flash(true, 0.4) && is_flash(true, 5.0));
+        assert!(!is_flash(true, 16.0) && !is_flash(false, 0.4));
         // Nothing held: the animated script flash only; the permanent fade stays the host's.
         assert_eq!(shared_modifiers(false, &active, &script, animated), vec![(flash.0, 0.5)]);
         // Held: every modifier on the host's screen.
