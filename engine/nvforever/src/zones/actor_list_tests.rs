@@ -297,3 +297,92 @@ fn editing_list_after_actor_is_drawn_keeps_body_name_and_stats_consistent() {
         assert!(aw.pinned_picks.lock().unwrap().is_empty(), "renderer pins resynced on epoch change");
     }
 }
+
+/// A save restored while `ActorWorld` still holds the previous session's pins: a body drawn
+/// on the load frame draws from the new session, and no previous-session pick reaches the
+/// restored game, whether `ingest_drawn_picks` or `sync_actor_picks` sees the new epoch
+/// first (#8384, the maintainer's review of 2026-12-20).
+#[test]
+fn a_body_drawn_on_the_load_frame_feeds_no_previous_session_picks_back() {
+    use super::{ingest_drawn_picks_for, ActorPicksSync};
+    use crate::actors::ActorWorld;
+
+    const ALPHA_CITIZEN: FormId = FormId(0x801);
+    const BETA_CITIZEN: FormId = FormId(0x802);
+    const ALPHA_CRITTER: FormId = FormId(0x811);
+    const BETA_CRITTER: FormId = FormId(0x812);
+    const CITIZEN_POOL: u32 = 0x821;
+    const CRITTER_POOL: u32 = 0x831;
+    const LOADED_CRITTER: u32 = 0xA11;
+    const LOADED_CITIZEN: u32 = 0xA21;
+
+    let bytes = pinned_fixture();
+    let plugins = [Plugin::parse(&bytes, "PinnedModels.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = Schema::load_dir(root.join("fnv")).unwrap();
+    let path = root.join("script/functions.json");
+    let catalogue = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&path).unwrap(), &catalogue, &refs);
+    let new_game = || Game::new(&data, World::new(&forms, &refs, Default::default()), GameConfig { strict: true, ..Default::default() });
+    let replace_both = "LeveledListReplaceForm CritterPool AlphaCritter BetaCritter\nLeveledListReplaceForm CitizenPool AlphaCitizen BetaCitizen\n";
+    let pick = |g: &Game<'_>, seed: u32, list: u32| g.pinned_actor_picks().get(&FormId(seed)).and_then(|p| p.get(&FormId(list)).copied());
+
+    // `ingest_first`: the epoch moved before `ingest_drawn_picks` ran (the maintainer's
+    // order); otherwise the load ran inside the scripts, between the two systems.
+    for ingest_first in [true, false] {
+        let mut aw = ActorWorld::build(&lo, &schema);
+        let mut list_sync = ActorListSync::default();
+        let mut picks_sync = ActorPicksSync::default();
+
+        // The previous session (epoch 0) drew both actors from the stock lists and pinned them.
+        let mut old = new_game();
+        assert_eq!(aw.resolve_creature_drawn(CRITTER_POOL, LOADED_CRITTER).unwrap().creature, ALPHA_CRITTER);
+        assert_eq!(aw.resolve_drawn(CITIZEN_POOL, LOADED_CITIZEN).unwrap().npc, ALPHA_CITIZEN);
+        ingest_drawn_picks_for(0, &mut old, &aw);
+        picks_sync.accept(0, &old, &aw);
+        assert_eq!(pick(&old, LOADED_CRITTER, CRITTER_POOL), Some(Some(ALPHA_CRITTER)));
+        assert!(aw.pinned_picks.lock().unwrap().contains_key(&FormId(LOADED_CRITTER)));
+
+        // The restored session (epoch 1) never drew them and edited both lists to Beta.
+        let mut restored = new_game();
+        source(&mut restored, replace_both);
+        assert!(restored.pinned_actor_picks().is_empty());
+
+        if ingest_first {
+            // The load frame: ingest sees epoch 1, then the lists sync and a body is drawn
+            // before `sync_actor_picks`. It must draw from the restored session, not the
+            // previous one's pins.
+            ingest_drawn_picks_for(1, &mut restored, &aw);
+            list_sync.accept(&restored, &mut aw.actors);
+            assert_eq!(aw.resolve_creature_drawn(CRITTER_POOL, LOADED_CRITTER).unwrap().creature, BETA_CRITTER, "drawn from the previous session's pin");
+            assert_eq!(aw.resolve_drawn(CITIZEN_POOL, LOADED_CITIZEN).unwrap().npc, BETA_CITIZEN, "drawn from the previous session's pin");
+            picks_sync.accept(1, &restored, &aw);
+            // The next frame pins what was drawn under the restored session.
+            ingest_drawn_picks_for(1, &mut restored, &aw);
+            assert_eq!(pick(&restored, LOADED_CRITTER, CRITTER_POOL), Some(Some(BETA_CRITTER)));
+            assert_eq!(pick(&restored, LOADED_CITIZEN, CITIZEN_POOL), Some(Some(BETA_CITIZEN)));
+        } else {
+            // Ingest ran at epoch 0 before the load; a body drawn after the load but before
+            // `sync_actor_picks` still drew from the previous session's pins.
+            ingest_drawn_picks_for(0, &mut old, &aw);
+            assert_eq!(aw.resolve_creature_drawn(CRITTER_POOL, LOADED_CRITTER).unwrap().creature, ALPHA_CRITTER);
+            list_sync.accept(&restored, &mut aw.actors);
+            picks_sync.accept(1, &restored, &aw);
+            assert!(aw.drawn_picks.lock().unwrap().is_empty(), "picks drawn under the previous session dropped");
+            ingest_drawn_picks_for(1, &mut restored, &aw);
+            assert!(restored.pinned_actor_picks().is_empty(), "no previous-session pick reached the restored game");
+            // Drawn again under the restored session, the actor takes its edited list.
+            assert_eq!(aw.resolve_creature_drawn(CRITTER_POOL, LOADED_CRITTER).unwrap().creature, BETA_CRITTER);
+        }
+        assert_eq!(restored.display_base(FormId(CRITTER_POOL), FormId(LOADED_CRITTER)), BETA_CRITTER);
+        assert_eq!(restored.display_base(FormId(CITIZEN_POOL), FormId(LOADED_CITIZEN)), BETA_CITIZEN);
+        assert!(
+            !aw.pinned_picks.lock().unwrap().values().flat_map(|p| p.values()).any(|&p| p == Some(ALPHA_CRITTER) || p == Some(ALPHA_CITIZEN)),
+            "the previous session's pins left the renderer ({})",
+            if ingest_first { "ingest first" } else { "sync first" }
+        );
+    }
+}

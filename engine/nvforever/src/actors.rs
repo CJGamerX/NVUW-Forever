@@ -110,8 +110,10 @@ pub struct ActorWorld {
     /// `zones::ingest_drawn_picks` before scripts run. Never written by read-ahead or
     /// `cannot_walk`.
     pub drawn_picks: Mutex<HashMap<FormId, fnv_actor::resolve::ActorPicks>>,
-    /// Session epoch of `drawn_picks`, guarded against `Runtime::session_epoch()` so
-    /// pre-load entries are discarded on save restore.
+    /// The session (`Runtime::session_epoch()`) whose picks `pinned_picks` and
+    /// `drawn_picks` hold: when a save restore moves the epoch on, the first of
+    /// `zones::ingest_drawn_picks` and `zones::sync_actor_picks` to see it replaces the
+    /// pins with the new session's and drops the drawn picks (`zones::adopt_session_picks`).
     pub(crate) picks_epoch: std::sync::atomic::AtomicU64,
     /// The skeletons and model lists scripts gave creature bases (SetCRESkeletonModel,
     /// ToggleCreatureModel; `fnv_game::Game::creature_model_changes`, told by

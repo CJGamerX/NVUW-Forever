@@ -28,18 +28,45 @@ impl Plugin for ZonesPlugin {
     }
 }
 
+/// Hand `ActorWorld`'s picks over to the session `epoch` names, if they belong to another
+/// (a save was restored since): the previous session's renderer pins are replaced by this
+/// session's (`Game::pinned_actor_picks`) and the picks drawn under them are dropped.
+/// Returns whether it handed them over.
+///
+/// `ActorWorld::picks_epoch` is the one marker of whose picks `ActorWorld` holds, and
+/// whichever of [`ingest_drawn_picks`] (before the scripts) and [`sync_actor_picks`]
+/// (after them) first sees a new epoch does the whole hand-over, so the other finding the
+/// marker already moved is right, whichever order the load and the two systems come in
+/// [design]. A body drawn between the load and the hand-over drew from the previous
+/// session's pins; its picks are dropped here, never fed into the new session. A body
+/// drawn after it draws from this session's pins, and its picks are kept (#8384).
+fn adopt_session_picks(epoch: u64, g: &fnv_game::Game<'_>, aw: &ActorWorld) -> bool {
+    if aw.picks_epoch.swap(epoch, std::sync::atomic::Ordering::AcqRel) == epoch {
+        return false;
+    }
+    if let Ok(mut drawn) = aw.drawn_picks.lock() {
+        drawn.clear();
+    }
+    if let Ok(mut pinned) = aw.pinned_picks.lock() {
+        pinned.clone_from(g.pinned_actor_picks());
+    }
+    true
+}
+
 /// Merge leveled picks recorded during actual body spawns into `Game::pinned_actor_picks`
-/// before scripts run, discarding stale pre-load entries when `session_epoch` advances.
+/// before scripts run; when `session_epoch` advanced, hand `ActorWorld` over to the new
+/// session first, dropping the picks drawn under the previous one
+/// ([`adopt_session_picks`]).
 fn ingest_drawn_picks_for(epoch: u64, g: &mut fnv_game::Game<'_>, aw: &ActorWorld) {
-    let prev = aw.picks_epoch.swap(epoch, std::sync::atomic::Ordering::AcqRel);
+    if adopt_session_picks(epoch, g, aw) {
+        return;
+    }
     let drained = match aw.drawn_picks.lock() {
         Ok(mut m) if !m.is_empty() => std::mem::take(&mut *m),
         _ => return,
     };
-    if prev == epoch {
-        for (seed, picks) in drained {
-            g.pin_drawn_actor_picks(seed, picks);
-        }
+    for (seed, picks) in drained {
+        g.pin_drawn_actor_picks(seed, picks);
     }
 }
 
@@ -64,27 +91,24 @@ impl ActorPicksSync {
         if self.last == Some(key) {
             return;
         }
-        let epoch_changed = aw.picks_epoch.swap(epoch, std::sync::atomic::Ordering::AcqRel) != epoch;
-        let extra_drawn = if epoch_changed {
-            if let Ok(mut drawn) = aw.drawn_picks.lock() {
-                drawn.clear();
-            }
-            None
-        } else {
-            aw.drawn_picks.lock().ok().and_then(|d| (!d.is_empty()).then(|| d.clone()))
-        };
+        self.last = Some(key);
+        // A new session: the hand-over set this session's pins and dropped the old drawn picks.
+        if adopt_session_picks(epoch, g, aw) {
+            return;
+        }
+        // Same session (or `ingest_drawn_picks` handed it over already this frame): the
+        // picks still waiting in `drawn_picks` were drawn under this session's pins, so
+        // they stay until `ingest_drawn_picks` pins them in `Game`.
+        let extra_drawn = aw.drawn_picks.lock().ok().and_then(|d| (!d.is_empty()).then(|| d.clone()));
         if let Ok(mut pinned) = aw.pinned_picks.lock() {
-            *pinned = g.pinned_actor_picks().clone();
-            if let Some(drawn) = extra_drawn {
-                for (seed, picks) in drawn {
-                    let entry = pinned.entry(seed).or_default();
-                    for (list, pick) in picks {
-                        entry.entry(list).or_insert(pick);
-                    }
+            pinned.clone_from(g.pinned_actor_picks());
+            for (seed, picks) in extra_drawn.into_iter().flatten() {
+                let entry = pinned.entry(seed).or_default();
+                for (list, pick) in picks {
+                    entry.entry(list).or_insert(pick);
                 }
             }
         }
-        self.last = Some(key);
     }
 }
 
