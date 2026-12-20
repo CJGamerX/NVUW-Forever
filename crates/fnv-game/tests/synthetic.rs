@@ -1524,6 +1524,24 @@ fn a_disabled_actor_runs_no_onload_at_the_cell_load() {
     assert_eq!(on_loads(&g, FormId(VET_REF)), 1.0, "Enable runs the missed OnLoad");
 }
 
+/// #6018: an actor disabled through its enable parent runs no `OnLoad` at the cell
+/// load; enabling the parent queues the missed `OnLoad` for the child.
+#[test]
+fn a_disabled_actor_under_an_enable_parent_runs_onload_when_the_parent_enables() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.world.set_enabled(FormId(PATROL_REF), false).unwrap();
+    g.world.set_enable_parent(FormId(VET_REF), Some(FormId(PATROL_REF)));
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    assert_eq!(on_loads(&g, FormId(NPC_REF)), 1.0);
+    assert_eq!(on_loads(&g, FormId(VET_REF)), 0.0, "disabled through its parent at the load");
+    g.run_source("TestPatrolPointREF.Enable 0\n", Default::default()).unwrap();
+    assert_eq!(on_loads(&g, FormId(VET_REF)), 0.0, "not inside Enable");
+    g.tick();
+    assert_eq!(on_loads(&g, FormId(VET_REF)), 1.0, "the parent's Enable queues the child's OnLoad");
+}
+
 /// How many times `r`'s OnLoad block has run (the fixture scripts' nOnLoad).
 fn on_loads(g: &Game, r: FormId) -> f64 {
     match g.var(InstKey::Ref { reference: r }, 7) {

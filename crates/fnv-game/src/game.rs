@@ -9427,6 +9427,33 @@ impl<'a> Game<'a> {
         is_actor && !self.world.is_enabled(r).unwrap_or(true)
     }
 
+    /// `r` and every reference below it through enable parents, with whether each is
+    /// effectively enabled now, in a stable order. Captured before toggling `r` so that
+    /// descendants whose effective state turns enabled get their queued OnLoad (#6018).
+    pub(crate) fn enable_descendants(&self, r: FormId) -> Vec<(FormId, bool)> {
+        let mut seen = BTreeSet::from([r]);
+        let mut stack = self.world.enable_children(r);
+        let mut out = Vec::new();
+        while let Some(c) = stack.pop() {
+            if !seen.insert(c) {
+                continue;
+            }
+            out.push((c, self.world.is_enabled(c).unwrap_or(false)));
+            stack.extend(self.world.enable_children(c));
+        }
+        out
+    }
+
+    /// Queue the missed OnLoad of each descendant that was disabled in `before` and is
+    /// enabled now (through an enable parent's toggle, #6018).
+    pub(crate) fn note_newly_enabled(&mut self, before: &[(FormId, bool)]) {
+        for &(r, was) in before {
+            if !was && self.world.is_enabled(r).unwrap_or(false) {
+                self.note_enabled(r);
+            }
+        }
+    }
+
     /// End the `Disable 1` hold of `r` (`functions::refs::disable`): it is disabled now,
     /// with the extender's OnDisable, and left for the engine to take
     /// (`ScriptLooks::disabled_after_fade`).
@@ -9545,6 +9572,11 @@ impl<'a> Game<'a> {
                 }
             }
             for r in others {
+                // A disabled actor's 3D is not loaded, so its extender OnLoad handlers
+                // wait for Enable too (#6018).
+                if self.is_disabled_actor(r) {
+                    continue;
+                }
                 if self.world.peek(r).is_none_or(|s| !s.deleted()) {
                     self.ext_event(event::ON_LOAD, r, None);
                 }
