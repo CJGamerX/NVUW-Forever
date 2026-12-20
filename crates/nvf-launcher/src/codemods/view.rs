@@ -251,11 +251,19 @@ impl Browser {
     }
 
     pub(crate) fn can_receive_cli(&self) -> bool {
-        self.confirmation.is_none() && self.operation.is_none() && self.enter_source.is_none()
+        self.confirmation.is_none()
+            && self.operation.is_none()
+            && self.panel.is_none()
+            && self.removal.is_none()
     }
 
     pub(crate) fn receive_cli(&mut self, repo: String) {
-        self.confirmation = Self::from_cli(Ok(repo)).confirmation;
+        let next = Self::from_cli(Ok(repo));
+        if next.panel.is_some() {
+            self.panel = next.panel;
+        } else {
+            self.note = next.note;
+        }
     }
 
     pub(crate) fn open(&mut self) {
