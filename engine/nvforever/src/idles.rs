@@ -220,6 +220,11 @@ pub struct Playing<C> {
     fresh: bool,
     /// Holds its actor in place until it ends ([`holds_in_place`]).
     pub holds: bool,
+    /// Its actor broke out of it ([`hold_break`]).
+    broke_out: bool,
+    /// A script asked for it again after its actor broke out of it: the actor stays in
+    /// it, and breaks out no more ([`IdleSlot::start_file`]).
+    kept: bool,
     /// Whether a weapon action interrupts this first-person inspection.
     inspect: bool,
     /// A first-person gameplay overlay keeps the player's look when its camera track ends.
@@ -265,6 +270,13 @@ impl<C> IdleSlot<C> {
     /// newcomer goes [design: #1355, the opening's mirror hand-over, where Doc's chair
     /// fidget started in the step the scripted idle ended and the next line's speaker
     /// idle, asked for a frame later, handed the mirror over a second time].
+    ///
+    /// A script that asks again for the idle its actor broke out of ([`hold_break`])
+    /// keeps the actor in it: it breaks out of it no more (`Playing::kept`). Live
+    /// Dismemberment asks for its crawl again whenever the crawl is not playing, so
+    /// breaking out each frame showed the crawl at part weight over the standing pose
+    /// [observed: Windows play log 2026-12-19, an Omerta thug with both legs gone broke
+    /// out 34 times in 2 s; design: NVU-F local change 45].
     fn start(&mut self, idle: u32, source: IdleSource, owner: Option<FormId>, clip: C, play: IdlePlay) -> bool {
         self.start_file(idle, source, owner, clip, play, None)
     }
@@ -277,6 +289,7 @@ impl<C> IdleSlot<C> {
             self.cur = self.prev.take();
         }
         if let Some(c) = self.cur.as_mut().filter(|c| asked && same(c)) {
+            c.kept |= c.broke_out && source == IdleSource::Script;
             c.play.again();
             (c.source, c.owner) = (source, owner);
             return false;
@@ -285,7 +298,7 @@ impl<C> IdleSlot<C> {
             self.prev = Some(old);
         }
         self.serial = self.serial.wrapping_add(1);
-        self.cur = Some(Playing { idle, group: None, source, owner, clip, play, serial: self.serial, fresh: true, holds: false, inspect: false, gameplay_overlay: false, seated: false, file });
+        self.cur = Some(Playing { idle, group: None, source, owner, clip, play, serial: self.serial, fresh: true, holds: false, broke_out: false, kept: false, inspect: false, gameplay_overlay: false, seated: false, file });
         true
     }
 
@@ -476,6 +489,20 @@ fn hold_break(walk: bool, combat: bool, restrained: bool) -> Option<&'static str
     } else {
         None
     }
+}
+
+/// Whether its actor may still break out of `c` ([`hold_break`]): an idle that holds
+/// its actor, not ended, and not kept by its script (`Playing::kept`, NVU-F local change
+/// 45).
+fn may_break_out<C>(c: &Playing<C>) -> bool {
+    c.holds && !c.kept && !c.play.ended()
+}
+
+/// An NPC's idle clip bound to its skeleton. A looping idle's root travel comes out by
+/// stretches (`nvf_assets::anim_play::RootLoop`), so it shows no jump where its loop
+/// starts over (NVU-F local change 45).
+fn bind_idle(skel: &nvf_assets::actor::PreparedSkeleton, clip: Arc<Clip>, keys: &IdleKeys) -> BoundClip {
+    bind_clip(skel, clip).looped(keys.loop_range)
 }
 
 /// The clip an actor walks on: its stance's forward walk, else its run.
@@ -1404,11 +1431,13 @@ pub fn drive(
         // An idle that poses its actor's legs ends when the actor has somewhere to go
         // (`residents.rs`), or goes into combat (alerted, fighting or searching): it
         // breaks out of it [design: owner 2026-10-31, idles.md §15]; not when restrained
-        // ([`hold_break`]).
-        if let Some(c) = idle.0.cur.as_mut().filter(|c| c.holds && !c.play.ended()) {
+        // ([`hold_break`]), nor from one its script asked for again after it broke out
+        // (`Playing::kept`, NVU-F local change 45).
+        if let Some(c) = idle.0.cur.as_mut().filter(|c| may_break_out(c)) {
             let restrained = game.extra.get(&FormId(v.0)).is_some_and(|e| e.restrained);
             if let Some(why) = hold_break(holds.breaking.contains(&v.0), game.awareness.state(FormId(v.0)).in_combat(), restrained) {
                 info!("idle hold: {} ({:08X}) breaks out of its idle {why}", game.data.name(FormId(v.0)), v.0);
+                c.broke_out = true;
                 c.play.stop();
             }
         }
@@ -1985,7 +2014,7 @@ pub fn drive(
             }
             let section = game.idle_def(idle).map_or(0, |d| d.section);
             let holds = holds_in_place(source, section, &clip, lo.and_then(walk_clip));
-            let bound = bind_clip(&rig.skel, clip);
+            let bound = bind_idle(&rig.skel, clip, &play.keys);
             // A stimpak plays on the upper body only (`npc_stimpaks.rs`).
             let bound = if source == IdleSource::Stimpak { crate::npc_stimpaks::upper_body(bound, &rig.skel.names) } else { bound };
             if bound.tracks.is_empty() {
@@ -1997,11 +2026,15 @@ pub fn drive(
             let seated = on_furniture(game, actor.0);
             let started = match slot {
                 Some(mut s) => {
+                    let kept = s.0.cur.as_ref().is_some_and(|c| c.kept);
                     let started = s.0.start_file(idle.0, source, owner, bound, play, file);
                     if let Some(c) = s.0.cur.as_mut() {
                         c.holds = holds;
                         if started {
                             c.seated = seated;
+                        }
+                        if c.kept && !kept {
+                            info!("idle hold: {name} ({:08X}) stays in its idle: its script asked for it again", actor.0);
                         }
                     }
                     started
@@ -2372,6 +2405,63 @@ mod tests {
         assert_eq!(hold_break(false, true, true), None);
         assert_eq!(hold_break(false, false, false), None);
         assert_eq!(hold_break(false, false, true), None);
+    }
+
+    /// NVU-F local change 45: a script that asks again for the idle its actor broke out
+    /// of keeps the actor in it (a crawl asked for again whenever it is not playing). A
+    /// script asking before any break-out, or a line asking after one, keeps nothing.
+    #[test]
+    fn a_script_asking_again_for_the_idle_its_actor_broke_out_of_keeps_it() {
+        let held = |s: &mut IdleSlot<u8>, source| {
+            assert!(s.start(7, source, None, 1, play(6.8, 0.0, None)));
+            s.cur.as_mut().unwrap().holds = true;
+        };
+        let break_out = |s: &mut IdleSlot<u8>| {
+            let c = s.cur.as_mut().unwrap();
+            assert!(may_break_out(c));
+            c.broke_out = true;
+            c.play.stop();
+            assert!(!may_break_out(c));
+        };
+        let mut s: IdleSlot<u8> = IdleSlot::default();
+        held(&mut s, IdleSource::Script);
+        assert!(!s.start(7, IdleSource::Script, None, 1, play(6.8, 0.0, None)));
+        assert!(may_break_out(s.cur.as_ref().unwrap()), "asked again before any break-out");
+        break_out(&mut s);
+        s.advance(0.05);
+        assert!(s.playing().is_none());
+        // The script asks again: the idle shows in full again and holds its actor.
+        assert!(!s.start(7, IdleSource::Script, None, 1, play(6.8, 0.0, None)));
+        let c = s.playing().expect("plays on");
+        assert!(c.kept && !may_break_out(c));
+        s.advance(0.05);
+        assert_eq!(s.playing().map(|c| c.play.weight()), Some(1.0));
+        // A line asking for it again after a break-out keeps nothing.
+        let mut s: IdleSlot<u8> = IdleSlot::default();
+        held(&mut s, IdleSource::Script);
+        break_out(&mut s);
+        assert!(!s.start(7, IdleSource::Speaker, None, 1, play(6.8, 0.0, None)));
+        assert!(may_break_out(s.cur.as_ref().unwrap()));
+    }
+
+    /// NVU-F local change 45: an NPC's idle that loops is bound with its loop's root
+    /// stretches (`RootLoop`); one without a loop as before.
+    #[test]
+    fn an_npc_idle_that_loops_takes_its_root_travel_out_by_stretches() {
+        use fnv_nif::anim::{Channel, TransformTrack};
+        let names = ["Scene Root", "Bip01", "Bip01 NonAccum"].map(|s| Some(s.to_string())).to_vec();
+        let by_name = names.iter().enumerate().map(|(i, n)| (n.clone().unwrap(), i)).collect();
+        let skel = nvf_assets::actor::PreparedSkeleton { names, parents: vec![None, Some(0), Some(1)], by_name, ..Default::default() };
+        let root = Arc::new(TransformTrack { translation: Channel::Static(Some([0.0, 0.0, 0.0])), rotation: Channel::Static(None), euler: None, scale: Channel::Static(None), per_cycle: None });
+        let clip = Arc::new(Clip {
+            name: String::new(), start: 0.0, stop: 6.8, frequency: 1.0, cycle_type: 2,
+            tracks: vec![("Bip01".into(), root)],
+            priorities: vec![99], skipped: 0, accum_root: Some("Bip01".into()), text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+        });
+        let keys = |loop_range| IdleKeys { length: 6.8, loop_range, blend_in: 0.03, blend_out: 0.2 };
+        let looped = bind_idle(&skel, clip.clone(), &keys(Some((4.33, 6.77))));
+        assert_eq!(looped.root_track.and_then(|r| r.4).map(|l| (l.from, l.to)), Some((4.33, 6.77)));
+        assert_eq!(bind_idle(&skel, clip, &keys(None)).root_track.map(|r| r.4), Some(None));
     }
 
     /// A corpse's or a knocked-out actor's idles stop, but those a script asked for

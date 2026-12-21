@@ -1101,14 +1101,29 @@ searching: it breaks out at once); `StopIdle` / `ForceStopIdle`; another idle as
 (it replaces it); a stagger (the hit reaction plays over it and holds the actor anyway).
 A conversation that does not move holds the actor anyway, and its dialogue idles play.
 
+**A script that asks for it again** [design]: when a script asks again for the idle its
+actor has just broken out of (the same idle, still showing as it fades out), the idle
+shows in full again (§3, asked again) and the actor stays in it: it breaks out of it no
+more, to walk or for combat. It ends as any idle ends: its last pass, `StopIdle`, another
+idle. Dialogue lines asking for it again keep nothing. The case [observed: a Windows play
+log of 2026-12-19; the plugin's script, read 2026-12-20]: Live Dismemberment 1.9.5
+(Nexus 90181) plays its crawl `SpecialIdleFallingCrawling` (a fall, then a loop) on an
+actor with both legs shot off, and plays it again whenever the crawl is not playing or
+`GetAnimAction` reads −1. The actor's AI still had somewhere to go, so it broke out at
+once; the script asked again in the next frame, which brought the crawl back. An Omerta
+thug in Gomorrah broke out 34 times in 2 s, the crawl showing at part weight over the
+standing pose. The crawl's root travel is taken out by stretches (actors.md §8.2,
+looping idles).
+
 [design] The script catalogue accepts `ref.StopIdle [idleForm:form]` for the call shape
 reported in #3580. With or without the optional form, NVForever queues an actor-wide
 stop using the existing idle stop path.
 
 **Log**: `idle: <name> plays <idle> (...) (<source>), its legs held`, then `idle hold:
 <name> (<ref>) stands while its idle shows`, `idle hold: <name> (<ref>) breaks out of its
-idle to walk` (or `for combat`) and `idle hold: <name> (<ref>) may walk again: its idle
-has gone`. Smoke `idle-hold-oliver`.
+idle to walk` (or `for combat`), `idle hold: <name> (<ref>) stays in its idle: its
+script asked for it again` and `idle hold: <name> (<ref>) may walk again: its idle has
+gone`. Smoke `idle-hold-oliver`.
 
 ## 16. Activating: the drinking idles (issue #2349, 2026-11-14)
 

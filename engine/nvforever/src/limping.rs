@@ -37,6 +37,13 @@
 //!   them the aim clip held the legs still. The player's body follows the same rule.
 //!   This departs from the original, which limps with a pistol out [observed: first
 //!   person, 2.01-2.12 steps a second walking, animation.md §9.5].
+//! - **A leg gone** (severed or exploded on a living actor, as Live Dismemberment's
+//!   `DismemberLimb` does: `IsLimbGone` 7 to 12): the actor limps whatever the leg's
+//!   condition (a stimpak heals the condition, not the leg), and with a weapon drawn
+//!   too, on the unarmed limping walks and runs cut to the hips and legs under the
+//!   weapon's aim (`Locomotion::set_leg_gone`) [design: owner 2026-12-20; NVU-F local
+//!   change 46]. Live Dismemberment only slows an actor that lost one leg [observed:
+//!   the plugin's script, read 2026-12-20]: the limp is the engine's.
 //!
 //! The player limps too: `player_body.rs` plays the same folder's clips (and the
 //! first-person folder's) while `nvf_play::combat::PlayerLimbs` says a leg is crippled.
@@ -53,6 +60,10 @@ use nvf_play::sim::SimState;
 /// Left and Right Mobility Condition, the legs' place among the limb conditions 25–31
 /// (`fnv_game::actor_values::LIMB_CONDITIONS`, the order of `nvf_play::combat::PlayerLimbs`).
 const LEGS: [u16; 2] = [29, 30];
+
+/// The legs' hit locations (GetHitLocation's numbering: Left Leg 1 to 3, Right Leg 1
+/// to 3), for `IsLimbGone` [documented: GECK wiki GetHitLocation].
+const LEG_LOCATIONS: std::ops::RangeInclusive<i32> = 7..=12;
 
 /// How often the conditions are read, in seconds [design: a limb is crippled by a hit,
 /// and a quarter second is quick enough to see].
@@ -86,6 +97,8 @@ struct LimpStats {
     /// Times an actor was slowed by its reload; those slowed by one now.
     reloads: usize,
     reloading: std::collections::BTreeSet<u32>,
+    /// Actors seen with a leg gone (counted once each).
+    legs_gone: std::collections::BTreeSet<u32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -154,9 +167,11 @@ fn limp(
             if game.is_dead(id) {
                 continue;
             }
-            // No limp under Ignore Crippled Limbs (72) [documented: GECK wiki Stats List,
-            // "movement animations and speed are unaffected by having crippled legs"].
-            let want = !game.ignores_crippled_limbs(id) && LEGS.iter().any(|&c| game.is_crippled(id, c));
+            let gone = LEG_LOCATIONS.into_iter().any(|l| game.limb_gone(id, l));
+            if lo.set_leg_gone(gone) && gone && stats.legs_gone.insert(rig.reference) {
+                info!("limping: {} {id} has a leg gone: it limps with a weapon drawn too", game.data.name(id));
+            }
+            let want = limps(gone, LEGS.iter().any(|&c| game.is_crippled(id, c)), game.ignores_crippled_limbs(id));
             // Slower on crippled legs, limping clips or not; given next frame.
             let pace = game.leg_speed_mult(id) as f32;
             if stats.legs.get(&rig.reference).copied().unwrap_or(1.0) != pace {
@@ -176,7 +191,12 @@ fn limp(
                 } else {
                     stats.stopped += 1;
                 }
-                info!("limping: {} {id} {}", game.data.name(id), if want { "limps on a crippled leg" } else { "walks normally again" });
+                let how = match (want, gone) {
+                    (true, true) => "limps on a leg gone",
+                    (true, false) => "limps on a crippled leg",
+                    (false, _) => "walks normally again",
+                };
+                info!("limping: {} {id} {how}", game.data.name(id));
             } else if want && stats.no_clips.insert(rig.reference) {
                 info!("limping: {} {id} has a crippled leg but no limping clips", game.data.name(id));
             }
@@ -184,15 +204,42 @@ fn limp(
     });
 }
 
+/// Whether an actor limps: a leg gone, whatever its condition and under Ignore Crippled
+/// Limbs too, as it is not only crippled (module notes) [design]; else a crippled leg,
+/// but not under Ignore Crippled Limbs (72) [documented: GECK wiki Stats List,
+/// "movement animations and speed are unaffected by having crippled legs"].
+fn limps(gone: bool, crippled: bool, ignores_crippled: bool) -> bool {
+    gone || (crippled && !ignores_crippled)
+}
+
 fn report(mut exit: MessageReader<AppExit>, stats: Res<LimpStats>) {
     if exit.read().next().is_some() {
         info!(
-            "limping summary: actors started limping {} times and walked normally again {} times; {} crippled without limping clips; slowed by their legs {} times, by a reload {} times",
+            "limping summary: actors started limping {} times and walked normally again {} times; {} crippled without limping clips; slowed by their legs {} times, by a reload {} times; {} with a leg gone",
             stats.started,
             stats.stopped,
             stats.no_clips.len(),
             stats.slowed,
-            stats.reloads
+            stats.reloads,
+            stats.legs_gone.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A leg gone limps whatever its condition, under Ignore Crippled Limbs too; a
+    /// crippled leg limps but under it (NVU-F local change 46).
+    #[test]
+    fn a_leg_gone_limps_whatever_its_condition() {
+        for ignores in [false, true] {
+            assert!(limps(true, false, ignores), "gone, healed, ignores {ignores}");
+            assert!(limps(true, true, ignores), "gone, crippled, ignores {ignores}");
+            assert!(!limps(false, false, ignores), "whole, ignores {ignores}");
+        }
+        assert!(limps(false, true, false));
+        assert!(!limps(false, true, true));
     }
 }

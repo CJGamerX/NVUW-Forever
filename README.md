@@ -1,6 +1,6 @@
 # NVUW-Forever: Uncut Wastelands Forever
 
-This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its `main` at `20e437a6d` (2026-12-20, version 0.10.1; branch `new-vegas-uncut-nightly`). It adds 44 engine changes so that the code mods of a 400-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
+This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its `main` at `20e437a6d` (2026-12-20, version 0.10.1; branch `new-vegas-uncut-nightly`). It adds 46 engine changes so that the code mods of a 400-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182) and, as its review asked, one topic per pull request: so far [#9342](https://github.com/LootJunkieAzza/NVForever/pull/9342) (change 42), [#9346](https://github.com/LootJunkieAzza/NVForever/pull/9346) (41), [#9347](https://github.com/LootJunkieAzza/NVForever/pull/9347) (40) and [#9348](https://github.com/LootJunkieAzza/NVForever/pull/9348) (32).
 
 Until 2026-12-18 the fork was called NVU-F (New Vegas Uncut Forever). The build scripts, the dist folders (`NVU-F-<version>-…`), `nvu-f/` and the `NVU-F local change N` tags in the code keep that name.
 
@@ -24,7 +24,7 @@ The Linux build script:
 
 The Windows script does the same, cross-compiled, but leaves the code mod check to the Linux build. It also strips debug info from the programs and zips the folder.
 
-The result is NVForever with the 44 changes, for one job: running the New Vegas Uncut mod list.
+The result is NVForever with the 46 changes, for one job: running the New Vegas Uncut mod list.
 - It plays Fallout: New Vegas from your own game folder. It only reads `Data` and never writes into the game folder or `Documents\My Games\FalloutNV`.
 - Started on the list's Mod Organizer 2 instance (`--mo2`, see [docs/mod-organizer-2.md](docs/mod-organizer-2.md)), it loads all 400 plugins of the list in its order; upstream stops at 255.
 - It compiles 2,273 of the list's 2,275 script units that use the script extenders from their source (since 0.10.1, 63 functions defined with `Begin Function` run from their compiled code instead, as in the original). Then it runs them, with the fixes below: the mounts of Um Mounts III and Illyism's rideable creatures, the giant cazador's flight, the NV Animated Portable Bed, climbing, B42 Melee Bash, the FO4 Power Armor Features menu, Live Dismemberment and Critical Damage Overhaul's hit and effect scripts, Desert Ranger Interface, Bottle the Water, Stealth Takedown Framework's slow motion, and the other mods named in the changes.
@@ -82,6 +82,10 @@ To play, unpack the Windows zip, or use the Linux folder, outside the game folde
 - **12.** A restrained NPC (SetRestrained 1) no longer breaks out of a script's idle for combat or to walk (Ezekiel Project takedowns).
 - **14.** VATS's target outline no longer panics on a mesh whose data has moved to the render world. Marking a target and firing crashed the game. Upstream fixed the same crash (#7847); since 0.10.0 its fix is used, and this change's test checks it.
 
+### Live Dismemberment (`nvforever`, `nvf-assets`)
+- **45.** An NPC whose legs are both shot off crawls. The mod's script asks again for its crawl whenever it isn't playing, and the NPC's AI broke out of it each frame to walk or fight, so the crawl only flickered over the standing pose. Now a script asking again for the idle its NPC just broke out of keeps the NPC in it. A looping idle's forward travel is also taken out a stretch at a time, so the crawl no longer jumps back at each turn of its loop. The NPC crawls in place.
+- **46.** An NPC with a leg gone limps, with its weapon drawn too: the unarmed limp's hips and legs play under the weapon's aim, which keeps the gun in its hands. Live Dismemberment itself only slows such an NPC. A leg that is only crippled still doesn't limp with a weapon drawn, as upstream decided.
+
 ### Scripted shots and blame (`fnv-combat`, `nvf-play`): B42 Melee Bash
 B42 fires a fan of short "rays" with FireWeapon from a hidden marker at the player's head, and staggers its target from its own OnHit handler. Each of these changes fixed the next failure in that chain:
 - **18.** A scripted shot passes through the bodies its starting point is inside (the rays had hit the player).
@@ -101,19 +105,19 @@ B42 fires a fan of short "rays" with FireWeapon from a hidden marker at the play
 
 On 0.10.1 (upstream `main` `20e437a6d` merged in), 2026-12-20, on Linux, in release as upstream's CI runs the tests:
 - Root workspace: all 177 test programs pass (142 test binaries and 35 doc-test runs), 7,291 tests (30 ignored), among them `fnv-game` 3,525, `fnv-script` 345 and `fnv-ui` 198.
-- `nvf-play`'s library, 4,887 tests, and `nvforever`'s, 5,612, pass.
-- The engine workspace's own tests (upstream CI's "Engine tests"): 1,295 pass and one fails, upstream's own: `nvf-coop` has a co-op feature (7759) with no name. It fails the same on upstream `main`; the fork does not touch `nvf-coop`.
+- `nvf-play`'s library, 4,887 tests, and `nvforever`'s, 5,616 with changes 45 and 46, pass.
+- The engine workspace's own tests (upstream CI's "Engine tests"): 1,297 pass with changes 45 and 46, and one fails, upstream's own: `nvf-coop` has a co-op feature (7759) with no name. It fails the same on upstream `main`; the fork does not touch `nvf-coop`.
 - Upstream CI's other checks pass: the game-data guard, `tools/smoke verify`, and the Python self-tests of `tools/codemod_wasm`, `parity-lab` and `tools/capture`.
 - Clippy is clean at the root and in `engine/`, apart from the vendored `gilrs`'s two deprecation warnings.
 - Over the list's profile as it is today (400 plugins, 769 active mod folders), `fnvtool`: all 400 plugins load, 2,273 of 2,275 script units compile from source (Charisma Plus and ICE keep their bytes; 63 `Begin Function` units run from their compiled code since 0.10.1), all 209 Script Runner files compile and the 204 that run at a restart, a new game or the exit run, and all 139 UDF files compile.
-- Mutation checks: with each new fix taken out, its test fails (11 checks for change 34, 13 for changes 35 to 40, 12 for change 41, one each for changes 42 and 43, two for change 44, and on 0.10.1 one for change 1's plugin entries and two for change 9's lift). Change 29 has no test of its own; see LOCAL-CHANGES.md.
-- Played on Windows under Proton: changes 1 to 31, on 0.9.2. On Linux, the 0.10.0 dist since 2026-12-20: change 41's Q uses a stimpak. On Windows under Proton, 2026-12-20, changes 1 to 44 on 0.10.0: B42 Inject works, Q and the Pip-Boy's aid items alike (changes 41 and 42), and the giant cazador flies. Changes 32 to 40, 43 and 44 haven't been checked in play yet. Not every change has been put to its test in play: B42 Melee Bash (20–23) and Fallout 4 Power Armor Features' uNPCPerks (24) are still open, see CODE-MODS.md. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The giant cazador flies: it climbs as it runs, glides down and lands alive (change 31).
+- Mutation checks: with each new fix taken out, its test fails (11 checks for change 34, 13 for changes 35 to 40, 12 for change 41, one each for changes 42 and 43, two for change 44, three for change 45, four for change 46, and on 0.10.1 one for change 1's plugin entries and two for change 9's lift). Change 29 has no test of its own; see LOCAL-CHANGES.md.
+- Played on Windows under Proton: changes 1 to 31, on 0.9.2. On Linux, the 0.10.0 dist since 2026-12-20: change 41's Q uses a stimpak. On Windows under Proton, 2026-12-20, changes 1 to 44 on 0.10.0: B42 Inject works, Q and the Pip-Boy's aid items alike (changes 41 and 42), and the giant cazador flies. Changes 32 to 40 and 43 to 46 haven't been checked in play yet. Not every change has been put to its test in play: B42 Melee Bash (20–23) and Fallout 4 Power Armor Features' uNPCPerks (24) are still open, see CODE-MODS.md. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The giant cazador flies: it climbs as it runs, glides down and lands alive (change 31).
 
 ## Clean-room
 No xNVSE, JIP LN, JohnnyGuitar or kNVSE source was used, and no game executable was read. Mod behaviour comes from `fnvtool` decompiles of the plugins, the mods' own script files and animations, and NVForever's own play logs. kNVSE's text keys (changes 43 and 44) follow its public text key reference.
 
 ## Still open
-- Not yet checked in play: changes 32 to 40, 43 and 44, and the 0.10.1 build as a whole (1,975 upstream commits merged in).
+- Not yet checked in play: changes 32 to 40 and 43 to 46, and the 0.10.1 build as a whole (1,975 upstream commits merged in).
 - Two script units keep their compiled bytes instead of running from source: Charisma Plus (a syntax error) and ICE (an unresolved name); ICE's hit handler is refused as "not a function script". Companion Command calls `ClearModNVSEVars`, which NVForever doesn't know yet. B42 Melee Bash's `DynamicIdle` is known since upstream `35e88d78f`, and Agonize and HumanizeBrutalize run from source since change 38.
 - Bottle the Water at open water: `GetCrosshairWater` finds only an activator's water. Since 0.10.1 the engine's own crosshair finds open water (#8435), but scripts are not told of it.
 - The giant cazador loses far more health than the hits the log shows, and after the first hit its maximum reads 59 where its record says 800.

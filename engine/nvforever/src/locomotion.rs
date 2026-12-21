@@ -482,6 +482,9 @@ struct Armed {
     moves: Arc<WeaponMoves>,
     stand: Arc<ClipSet>,
     sneak: Option<Arc<ClipSet>>,
+    /// Limping with a leg gone: `stand` with the hips and legs of the unarmed limping
+    /// walks and runs ([`Locomotion::limp_legs`]); `None` without a limping set.
+    hurt: Option<Arc<ClipSet>>,
 }
 
 /// An actor's locomotion state.
@@ -510,6 +513,10 @@ pub struct Locomotion {
     pub hurt_alert: Option<Arc<ClipSet>>,
     pub sneaking: bool,
     pub limping: bool,
+    /// A leg is gone (severed or exploded while the actor lives: Live Dismemberment's
+    /// `DismemberLimb`): the limp plays with a weapon drawn too
+    /// ([`Locomotion::set_leg_gone`], [`Locomotion::posture_set`]).
+    pub leg_gone: bool,
     /// The swimming set (skeletons whose folder has swimming clips, [`SWIM_STANCES`]) and
     /// whether it plays: while the actor's character swims ([`Locomotion::set_swimming`]).
     pub swim: Option<Arc<ClipSet>>,
@@ -614,7 +621,7 @@ impl Locomotion {
     pub fn new(set: Arc<ClipSet>, phase: f32) -> Locomotion {
         let mut blend = Blend::new(Move::Idle, phase);
         blend.set_off_at_once = true;
-        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false }
+        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, leg_gone: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false }
     }
 
     /// The standing set now (kNVSE's SetActorAnimationPath swaps it, anim_paths.rs).
@@ -661,6 +668,11 @@ impl Locomotion {
     /// (`1hpforward_hurt.kf`, `1hmbackward_hurt.kf` …, 12 of 16) hold only `Bip01` and
     /// `Bip01 NonAccum` tracks [observed: `fnvtool nif anim`, 2026-11-30], so the aim
     /// clip's legs (priority 25) held the legs still while the actor slid along.
+    /// A leg gone ([`Locomotion::leg_gone`]) limps with the weapon drawn too, on the
+    /// unarmed limping walks and runs cut to the hips and legs under the weapon's aim
+    /// ([`Locomotion::limp_legs`]) [design: owner 2026-12-20, "armed NPCs should limp in
+    /// our fork but only when" a leg "is blown off through live dismemberment"; NVU-F
+    /// local change 46].
     fn posture_set(&self) -> Arc<ClipSet> {
         if let (true, Some(s)) = (self.swimming, &self.swim) {
             return s.clone();
@@ -671,10 +683,28 @@ impl Locomotion {
             armed.and_then(|a| a.sneak.as_ref()).or(self.sneak.as_ref())
         } else if self.limping && armed.is_none() {
             limp
+        } else if self.limping && self.leg_gone {
+            armed.and_then(|a| a.hurt.as_ref())
         } else {
             None
         };
         pick.cloned().unwrap_or_else(|| armed.map_or_else(|| self.upright(), |a| a.stand.clone()))
+    }
+
+    /// The limping set's own walks and runs (those whose file is not the standing set's)
+    /// with only their hips and legs (`Bip01`, `Bip01 NonAccum`, the pelvis, thighs,
+    /// calves, feet and toes): for limping with a weapon drawn, over its standing moves.
+    /// The rest of the body is the aim's, which holds the weapon. The unarmed limps hold
+    /// every node at priority 30, past the aim clips' legs (25) but under their arms
+    /// (35), but the limping run forward (`mtfastforward_hurt.kf`) holds the arms at 36
+    /// and 46, and its spine would share the aim's (30) [observed: `fnvtool nif decode`
+    /// of `characters\_male\locomotion\hurt\*.kf` and `2hraim.kf`, `2haaim.kf`,
+    /// `1hpaim.kf`, 2026-12-20]. `None` without a limping walk or run.
+    fn limp_legs(&self) -> Option<ClipSet> {
+        let hurt = self.hurt.as_ref()?;
+        let own = |m: &Move, c: &SetClip| m.is_moving() && self.stand.clips.get(m).is_none_or(|s| s.path != c.path);
+        let clips: BTreeMap<Move, SetClip> = hurt.clips.iter().filter(|(m, c)| own(m, c)).map(|(m, c)| (*m, SetClip { bound: Arc::new(c.bound.only_nodes(crate::npc_stimpaks::lower_body)), ..c.clone() })).collect();
+        (!clips.is_empty()).then(|| ClipSet { clips, ..ClipSet::default() })
     }
 
     /// Move with the drawn weapon's own clips (`moves`, `Some` while it is drawn) or
@@ -683,7 +713,8 @@ impl Locomotion {
     /// moves in place of the unarmed ones it has clips for ([`WeaponMoves`]): standing
     /// and crouched (the stance's `sneak…` clips over the crouched set); a crippled leg
     /// walks on the standing one, as the player's body does (no limp with a weapon
-    /// drawn, [`Locomotion::posture_set`]). Built from the standing set, not a creature's alert set (no creature draws
+    /// drawn, [`Locomotion::posture_set`]), a leg gone on the standing one with the
+    /// limp's legs over it ([`Locomotion::limp_legs`]). Built from the standing set, not a creature's alert set (no creature draws
     /// a weapon stance). Returns whether anything changed; a stance without movement
     /// clips changes nothing.
     pub fn set_armed(&mut self, moves: Option<&Arc<WeaponMoves>>) -> bool {
@@ -696,11 +727,9 @@ impl Locomotion {
                     return false;
                 }
                 if !built {
-                    self.armed = Some(Armed {
-                        moves: m.clone(),
-                        stand: ClipSet::overlay(&self.stand, &m.stand, |_| true),
-                        sneak: self.sneak.as_ref().map(|s| ClipSet::overlay(s, &m.sneak, |_| true)),
-                    });
+                    let stand = ClipSet::overlay(&self.stand, &m.stand, |_| true);
+                    let hurt = self.limp_legs().map(|legs| ClipSet::overlay(&stand, &legs, |_| true));
+                    self.armed = Some(Armed { moves: m.clone(), stand, sneak: self.sneak.as_ref().map(|s| ClipSet::overlay(s, &m.sneak, |_| true)), hurt });
                 }
                 self.armed_on = true;
             }
@@ -759,6 +788,18 @@ impl Locomotion {
             return false;
         }
         self.limping = on;
+        self.switch_set(self.posture_set());
+        true
+    }
+
+    /// A leg gone (`true`) or not: while limping with a weapon drawn, the limp plays
+    /// ([`Locomotion::posture_set`]), faded from the old pose ([`Locomotion::switch_set`]).
+    /// Returns whether it changed.
+    pub fn set_leg_gone(&mut self, on: bool) -> bool {
+        if self.leg_gone == on {
+            return false;
+        }
+        self.leg_gone = on;
         self.switch_set(self.posture_set());
         true
     }
@@ -942,6 +983,9 @@ impl Locomotion {
         }
         if !self.sneaking && self.limping && armed.is_none() && limp.is_some() {
             return "limping";
+        }
+        if !self.sneaking && self.limping && self.leg_gone && armed.and_then(|a| a.hurt.as_ref()).is_some() {
+            return "armed limping";
         }
         match (armed.is_some(), self.alerted && self.alert.is_some()) {
             (true, _) => "armed",
@@ -2346,6 +2390,56 @@ mod tests {
         // A stance without movement clips changes nothing.
         assert!(!lo.set_armed(Some(&Arc::new(WeaponMoves::default()))));
         assert!(Arc::ptr_eq(&lo.set, &stand));
+    }
+
+    /// A leg gone limps with the weapon drawn, on the unarmed limp's hips and legs; a
+    /// crippled leg does not (NVU-F local change 46).
+    #[test]
+    fn a_leg_gone_limps_with_the_weapon_drawn_on_the_limps_legs() {
+        use fnv_nif::anim::{Channel, TransformTrack};
+        let stand = set();
+        // A made-up limping walk holding the root, the hips, a thigh, the spine and an arm.
+        let nodes = ["Bip01", "Bip01 Pelvis", "Bip01 L Thigh", "Bip01 Spine", "Bip01 R UpperArm"];
+        let still = || Arc::new(TransformTrack { translation: Channel::Static(Some([0.0; 3])), rotation: Channel::Static(None), euler: None, scale: Channel::Static(None), per_cycle: None });
+        let clip = Arc::new(nvf_assets::anim_play::Clip {
+            name: String::new(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0,
+            tracks: nodes.iter().map(|n| (n.to_string(), still())).collect(),
+            priorities: vec![30; 5], skipped: 0, accum_root: Some("Bip01".into()), text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+        });
+        let walk = Arc::new(BoundClip::bind(clip, |n| nodes.iter().position(|x| *x == n)));
+        let mut hurt = with(&stand, &[(Move::Forward, r"hurt\mtforward_hurt.kf"), (Move::TurnLeft, r"hurt\mtturnleft.kf")]);
+        hurt.clips.get_mut(&Move::Forward).unwrap().bound = walk;
+        let hurt = Arc::new(hurt);
+        let mut pistol_stand = with(&stand, &[(Move::Forward, r"locomotion\1hpforward.kf"), (Move::TurnLeft, "1hpturnleft.kf")]);
+        pistol_stand.clips.retain(|m, _| matches!(m, Move::Forward | Move::TurnLeft));
+        let pistol = Arc::new(WeaponMoves { prefix: "1hp".into(), stand: pistol_stand, sneak: ClipSet::default(), hurt: ClipSet::default() });
+        let mut lo = Locomotion::new(stand.clone(), 0.0);
+        lo.hurt = Some(hurt.clone());
+        assert!(lo.set_armed(Some(&pistol)));
+        // Crippled: the pistol's own walk.
+        assert!(lo.set_limping(true));
+        assert_eq!((path(&lo, Move::Forward), lo.posture_name()), (r"locomotion\1hpforward.kf", "armed"));
+        // A leg gone: the limp's walk with only its hips and legs; the turn and the idle
+        // stay the pistol's and the standing set's.
+        assert!(lo.set_leg_gone(true));
+        assert!(!lo.set_leg_gone(true));
+        assert_eq!((path(&lo, Move::Forward), lo.posture_name()), (r"hurt\mtforward_hurt.kf", "armed limping"));
+        assert_eq!(lo.set.clips[&Move::Forward].bound.tracks.iter().map(|t| t.0).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(lo.set.clips[&Move::Forward].bound.root_track.map(|r| r.0), Some(0));
+        assert_eq!(path(&lo, Move::TurnLeft), "1hpturnleft.kf");
+        assert_eq!(path(&lo, Move::Idle), "mtIdle.kf");
+        assert!(lo.prev_set.is_some(), "faded from the pistol's walk");
+        // Put away: the whole unarmed limp; drawn again: the legs again.
+        assert!(lo.set_armed(None));
+        assert!(Arc::ptr_eq(&lo.set, &hurt));
+        assert!(lo.set_armed(Some(&pistol)));
+        assert_eq!(path(&lo, Move::Forward), r"hurt\mtforward_hurt.kf");
+        // Not limping (healed, no leg gone), or no leg gone: the pistol's walk.
+        assert!(lo.set_leg_gone(false));
+        assert_eq!(path(&lo, Move::Forward), r"locomotion\1hpforward.kf");
+        assert!(lo.set_leg_gone(true));
+        assert!(lo.set_limping(false));
+        assert_eq!(path(&lo, Move::Forward), r"locomotion\1hpforward.kf");
     }
 
     #[test]

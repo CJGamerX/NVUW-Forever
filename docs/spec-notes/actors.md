@@ -1297,6 +1297,17 @@ sequences): 70 directly in it, 9 in `male\`, 9 in `female\`, 8 in `child\` and 2
   script-replacement sets; actor movement, clip pace, root height/rotation correction,
   and carried attacks retain their existing rules (`locomotion.rs::bind_move`,
   `anim_play.rs::BlendPlayer::sample`). Narrow peaks between samples can be missed.
+- **Looping idles** [design]: an NPC's idle with `StartLoop` and `EndLoop` keys
+  (idles.md §3) has its root travel taken out by stretches instead (`RootLoop`,
+  `BoundClip::looped`): the travel before the loop evenly over that stretch, one pass's
+  travel evenly over each pass, and the rest after it. The root then stands where it
+  started at every turn of the loop and keeps only its swing within a pass. Taken out
+  over the whole clip, a loop that travels went forward and jumped back at each turn:
+  Live Dismemberment's crawl (`SpecialIdle_Falling_Crawling.kf`, 6.80 s, loop 4.33 to
+  6.77 s) keeps `Bip01` within 15 units over its fall and takes it 56 units forward
+  over each pass, so the body slid 30 units back while it fell and jumped 30 back at
+  each turn [observed: `fnvtool nif decode`, 2026-12-20]. Whether the original moves
+  the actor along such a loop is not known [hypothesis: in place, as idles play here].
 - The root's **height** counts from the track's start: sampling also removes the
   track's start z. Only the 2ha/2hh `Holster` clips (and their power-armour and sneak
   copies) start `Bip01` off height 0, at a constant 67–68 with no `Bip01 NonAccum`
@@ -2187,6 +2198,22 @@ and run with the limping clips. `engine/nvforever/src/limping.rs` (NPCs, creatur
   limping clips hold only root tracks, so the aim clip held the legs still. The original
   does limp with a pistol out (animation.md §9.5); smoke
   `first-person-pistol-crippled-leg-no-limp`.
+- **A leg gone** [design: owner 2026-12-20; NVU-F local change 46]: an actor whose leg was
+  severed or exploded while it lives (`IsLimbGone` 7 to 12, as Live Dismemberment's
+  `DismemberLimb` leaves it) limps whatever the leg's condition (a stimpak heals the
+  condition, not the leg), under Ignore Crippled Limbs too, and with a weapon drawn. Armed,
+  it plays the unarmed limping walks and runs cut to `Bip01`, `Bip01 NonAccum`, the
+  pelvis, thighs, calves, feet and toes (`BoundClip::only_nodes`), over the weapon's
+  standing moves; its idle and turns stay the weapon's, and the aim clip keeps the arms
+  and spine. Cut, because the unarmed limps hold every node at priority 30, past the aim
+  clips' legs (25) and under their arms (35), but `mtfastforward_hurt.kf` holds the left
+  arm at 36 and the right arm, upper spine and neck at 46, over the aim's arms, and the
+  others' spine would share the aim's 30 [observed: `fnvtool nif decode` of
+  `characters\_male\locomotion\hurt\*.kf`, `2hraim.kf`, `2haaim.kf` and `1hpaim.kf`,
+  2026-12-20]. Live Dismemberment itself only slows an actor that lost one leg, and
+  plays its crawl when both are gone [observed: the plugin's script, read 2026-12-20;
+  idles.md §15]. Log: `limping: <name> <id> has a leg gone: it limps with a weapon drawn
+  too`, then `… limps on a leg gone`; the set's name is `armed limping`.
 - **When** [design; hypothesis for the original]: while either Left or Right Mobility
   Condition (actor values 29, 30) is 0 or below. The leg parts of the body part data
   name those two for people and creatures alike [observed: `NVGecko` BPTD, hind legs

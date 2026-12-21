@@ -4,7 +4,8 @@ Base: upstream `main` at `20e437a6d` (2026-12-20, version 0.10.1). Changes 1 to 
 made on `fed199e` (2026-12-11) and changes 8 to 33 on `82dd533` (2026-12-13, the nightly,
 version 0.9.2); both were moved over (see "Moved to the nightly" and "Moved to 0.10.0"
 below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 44 on `35e88d78f`
-(see "Moved to 0.10.1 at 20e437a6d").
+(see "Moved to 0.10.1 at 20e437a6d"). Changes 45 and 46 were made on `20e437a6d`
+(2026-12-20).
 
 Each change gets a number and four things: what was changed (with the file and function),
 why, the evidence (tagged `[documented]`, `[observed]` or `[hypothesis]`, as the charter
@@ -2492,6 +2493,120 @@ own animation, in either view. A mod's keys are often in one view's animation on
 - `Script:` keys (kNVSE calls a user function by its editor ID) are not read at all yet.
   NPCs Use Chems in Combat has them in 12 animations.
 
+### 45. A legless NPC's crawl plays: no break-out loop, no jump at each turn of its loop
+
+**What.**
+
+- `engine/nvforever/src/idles.rs` (`IdleSlot::start_file`, `may_break_out`, `drive`): when
+  a script asks again for the idle its NPC has just broken out of (to walk or for
+  combat, idles.md §15), the NPC stays in it and breaks out of it no more. The idle ends as
+  any idle does: its last pass, StopIdle, another idle. A dialogue line asking again keeps
+  nothing, and a script asking again before any break-out changes nothing. The log says
+  `idle hold: … stays in its idle: its script asked for it again`.
+- `engine/nvf-assets/src/anim_play.rs` (`RootLoop`, `BoundClip::looped`,
+  `BlendPlayer::sample`) and `idles.rs` (`bind_idle`): an NPC's idle with a loop
+  (`StartLoop`, `EndLoop`) has its root's travel taken out by stretches: the travel
+  before the loop evenly over that stretch, one pass's travel over each pass, and the rest
+  after it. Before, it was taken out evenly over the whole clip (actors.md §8.2), which
+  for a loop that travels made the body go forward and jump back at each turn.
+
+**Why.** Live Dismemberment plays a crawl on an NPC whose legs are both shot off. The
+owner's report (2026-12-20): it doesn't play crawling on arms properly when both legs are
+blown out.
+
+- The crawl holds the NPC in place, but its AI still has somewhere to go, or it is in
+  combat, so it broke out of the crawl at once. The mod's script asks for the crawl again
+  whenever it is not playing, which brought it back in the next frame. So the crawl
+  never played out: it showed at part weight over the standing pose, every frame.
+- The crawl's root moves 56 units forward over each pass of its loop. Taken out over the
+  whole clip, the body slid 30 units back while it fell, then went forward and jumped 30
+  back at every turn of the loop (each 2.4 s).
+
+**Evidence.**
+
+- [observed] The owner's Windows play log of 2026-12-19, 14:35:59: an Omerta thug in
+  Gomorrah (0x0011E531) lost both legs. `idle: … plays SpecialIdleFallingCrawling (6.80 s,
+  loop 4.33-6.77 s, looping until replaced …) (Script), its legs held`, then `idle hold: …
+  breaks out of its idle to walk` 34 times in 2 s, each followed by the script's request
+  (`again: not started over`). A King street smoker on Freeside the same day: `breaks out
+  of its idle for combat`, then `to walk`, the same way.
+- [observed] `LiveDismember.esp` 1.9.5 (Nexus 90181; script and record names, read
+  2026-12-20): with both legs shot off, its event handler casts `LegShotOffEFFECT`; that
+  effect's script plays `SpecialIdleFallingCrawling` (PlayIdleEx) whenever IsIdlePlayingEx
+  reads it not playing or GetAnimAction reads −1, and drops the NPC's weapon once. As a
+  leg goes it also casts `DecreaseSpeedMultAE` (Speed Mult −35).
+- [observed] `fnvtool nif decode` of `SpecialIdle_Falling_Crawling.kf` (Live
+  Dismemberment, Nexus 67147): every bone at priority 99; text keys `start` 0, `startloop`
+  4.33, `endloop` 6.77, `end` 6.80; `Bip01` within 15 units over the fall, then 56 units
+  along +y over the loop; `Bip01 NonAccum` drops from 65 to 15 units up in the first
+  second.
+- [design] That a script asking again after a break-out keeps its idle. The original has
+  no break-out (it is NVForever's own rule, idles.md §15).
+- [hypothesis] That the crawl plays in place. Whether the original moves the NPC along
+  the loop's travel is not known.
+
+**Known limits.**
+
+- Not yet played.
+- The NPC crawls in place: it does not move toward anyone.
+- An NPC knocked out (Critical Damage Overhaul's fatigue damage knocked the Omerta thug
+  down as its second leg went) lies as a ragdoll until it gets up; the crawl shows after
+  that.
+
+### 46. An NPC with a leg gone limps, its weapon drawn or not
+
+**What.**
+
+- `engine/nvforever/src/limping.rs`: an actor with a leg gone (`IsLimbGone` 7 to 12:
+  severed or exploded while it lives, as Live Dismemberment's `DismemberLimb` leaves it)
+  limps whatever the leg's condition, under Ignore Crippled Limbs too. The log says
+  `limping: … has a leg gone: it limps with a weapon drawn too`, then `… limps on a leg
+  gone`; the run's summary counts them.
+- `engine/nvforever/src/locomotion.rs` (`Locomotion::leg_gone`, `set_leg_gone`,
+  `limp_legs`, `posture_set`, `set_armed`): with a weapon drawn and a leg gone, the NPC
+  limps on the unarmed limping walks and runs, cut to the hips and legs (`Bip01`,
+  `Bip01 NonAccum`, pelvis, thighs, calves, feet, toes), over the weapon's own standing
+  moves. Its idle and turns stay the weapon's, and the weapon's aim clip keeps the arms
+  and spine, so the gun stays in its hands. A leg that is only crippled still doesn't limp
+  with a weapon drawn (upstream's rule, ce036cb76).
+- `engine/nvf-assets/src/anim_play.rs` (`BoundClip::only_nodes`): a bound clip cut to
+  some of its nodes, the root's in-place rule going with the root's track.
+
+**Why.** The owner's report (2026-12-20): Live Dismemberment "doesn't play hobbling on one
+leg animations properly", and "armed NPCs should limp in our fork but only when" a leg "is
+blown off through live dismemberment" (the owner wrote "arm"; a leg is meant: an NPC that
+loses an arm drops its weapon).
+
+- Live Dismemberment plays no hobble of its own: with one leg gone it only slows the NPC
+  (Speed Mult −35) and makes it untargetable in VATS. The hobble is the engine's limp.
+- Upstream doesn't limp with a weapon drawn (the owner's design of 2026-11-30), and an NPC
+  with one leg gone mostly still holds its gun. So it walked on as before, only slower.
+
+**Evidence.**
+
+- [observed] `LiveDismember.esp` 1.9.5 (Nexus 90181; script and record names, read
+  2026-12-20): when a leg's hit takes it off, the event handler records the leg, casts
+  `DecreaseSpeedMultAE`, and casts `LegShotOffEFFECT` (the crawl, change 45) only when as
+  many legs as its INI's `iLegsToFall` are gone. It dismembers only a leg whose
+  condition is 0 or below.
+- [observed] `fnvtool nif decode` of the vanilla `characters\_male\locomotion\hurt\*.kf`
+  and the aim clips `2hraim.kf`, `2haaim.kf`, `1hpaim.kf` (2026-12-20): the unarmed limps
+  hold every node at priority 30 (the turns: legs 26, the rest 11; the idle 10). The aim
+  clips hold the legs at 25, the spine at 30, the arms at 35 and the fingers and twists
+  at 45. `mtfastforward_hurt.kf` (the limping run forward) holds the left arm at 36 and
+  the right arm, upper spine and neck at 46: over the aim's arms. Uncut, its arms would
+  swing the gun loose, and the other limps' spine would share the aim's.
+- [design] The cut (hips and legs only), and that a gone leg limps whatever its
+  condition: a stimpak heals the condition, not the leg.
+
+**Known limits.**
+
+- Not yet played.
+- The weapon's walk keeps its spine sway no more while limping: the aim holds the spine
+  still.
+- Only for skeletons with a `locomotion\hurt\` folder of their own (people, 30 creature
+  folders), as for any limp.
+
 ## Moved to the nightly (2026-12-13)
 
 The base moved from `fed199e` (2026-12-11) to upstream `main` at `82dd533` (2026-12-13,
@@ -2903,3 +3018,39 @@ to 0.10.1 at 20e437a6d"), in release, as upstream's CI runs the tests:
   `tools/new-vegas-uncut/`.
 - Not done: playing 0.10.1. The owner played changes 1 to 44 on 0.10.0 the same day (see
   changes 41 and 42).
+
+## Changes 45 and 46, checked (2026-12-20, Linux)
+
+With changes 1 to 46 in place on upstream `main` `20e437a6d`, in release, as upstream's CI
+runs the tests:
+
+- The new tests pass: `anim_play`'s looping idle (change 45) and cut clip (change 46),
+  `idles`' two (a script asking again keeps the idle; an NPC idle's loop is bound by
+  stretches), `locomotion`'s armed limp and `limping`'s rule (change 46).
+- `nvforever`'s library: 5,616 passed (5 ignored), the four new tests among them.
+  `nvf-play`'s library, with its test features: 4,887 passed (9 ignored), as before.
+- The engine workspace's own tests: 40 test programs, 1,297 pass (5 ignored), the two new
+  `anim_play` tests among them, and one fails, upstream's: `nvf-coop`'s feature 7759 has
+  no name, as on upstream `main`.
+- Engine clippy with `-D warnings`: clean, but for upstream's vendored `gilrs` (two
+  warnings). The root workspace is not touched by changes 45 and 46 and was not run
+  again; its last run is under "On 0.10.1 at 20e437a6d, checked".
+- Upstream CI's Python self-tests (codemod_wasm 10, parity-lab 66, capture 506, smoke 322
+  with 5 skipped, stress 113 with 2 skipped, profile 12, codemods 17, release 107) and
+  `tools/smoke verify` (2,439 scenarios): fine.
+- Mutation checks, seven in three builds, each with the files put back byte for byte
+  afterwards (checked by checksum):
+  - change 45: `kept` left out of `may_break_out` (the NPC breaks out again); the loop
+    range not given to `bind_idle` (no stretches); the travel taken out over the whole
+    clip again (the crawl's root 11.7 units off at the loop's turn). Each one's test
+    fails.
+  - change 46: the armed limp left out of `posture_set` (the pistol's walk plays); the
+    limp's clips not cut (all five of the test clip's nodes play, not the three of the
+    hips and legs); the root's track not moved with the cut (`only_nodes` points at the
+    wrong track); a gone leg not limping by itself (a healed leg that is gone walks).
+    Each one's test fails.
+  - With the files put back, the tests pass.
+- The Linux and Windows dists `NVU-F-0.10.1` were built from this tree with
+  `tools/new-vegas-uncut/` (20:56 and 21:07 CST, the Windows zip with it).
+- Not done: playing. Whether the crawl and the armed limp look right, and how an armed
+  NPC with a leg gone moves in a fight, has to be seen in the game.

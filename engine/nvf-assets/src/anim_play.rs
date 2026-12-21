@@ -646,8 +646,10 @@ pub struct BoundClip {
     /// clip has no `Bip01 NonAccum` track, so the root turns only relative to it (the same
     /// holster clips also turn `Bip01` 90° about z, the pelvis turn an idle's `Bip01
     /// NonAccum` already carries: over the idle the body stood turned 90° from its
-    /// heading, docs/spec-notes/floating-actors.md §8, #2246); else the identity.
-    pub root_track: Option<(usize, Vec3, f32, Quat)>,
+    /// heading, docs/spec-notes/floating-actors.md §8, #2246); else the identity. Then a
+    /// looping idle's travel by stretches ([`RootLoop`], [`BoundClip::looped`]), taken
+    /// out in place of the one cycle's.
+    pub root_track: Option<(usize, Vec3, f32, Quat, Option<RootLoop>)>,
     /// The clip's travel is its actor's (attack clips that lunge, actors.md §8.13): sampling holds
     /// the root's ground position (x, y) where the track starts, this, so all of the
     /// travel is taken out of the pose (not only the linear accumulation of §8.2), and
@@ -688,6 +690,42 @@ fn root_turn_out(clip: &Clip, tt: &TransformTrack) -> Quat {
     start.filter(|q| !pelvis && q.is_finite()).unwrap_or(Quat::IDENTITY)
 }
 
+/// A looping idle's root travel by stretches (actors.md §8.2): what the root travels
+/// before its loop, over one pass of the loop, and after it. Sampling takes each stretch's
+/// travel out evenly over its own time, so the root stands where it started at every turn
+/// of the loop and keeps only the swing within it. Taken out over the whole clip instead,
+/// a loop that travels showed its actor going forward and jumping back at each turn:
+/// Live Dismemberment's crawl (`SpecialIdle_Falling_Crawling.kf`, 6.80 s) keeps `Bip01`
+/// within 15 units over its fall and takes it 56 units forward over its loop (4.33 to
+/// 6.77 s), so the body slid 30 back while it fell and jumped 30 back at each turn
+/// [observed: `fnvtool nif decode`, 2026-12-20; design: in place, as idles play, §8.2;
+/// NVU-F local change 45].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RootLoop {
+    /// The loop's start and end (seconds into the clip, as `Clip::start`).
+    pub from: f32,
+    pub to: f32,
+    /// The root's travel before the loop, over one pass, and after it.
+    pub before: Vec3,
+    pub pass: Vec3,
+    pub after: Vec3,
+}
+
+impl RootLoop {
+    /// The travel taken out of the root at `time` (seconds into a clip running `start`
+    /// to `stop`).
+    pub fn taken(&self, start: f32, stop: f32, time: f32) -> Vec3 {
+        let share = |a: f32, b: f32| if b > a { ((time - a) / (b - a)).clamp(0.0, 1.0) } else { 1.0 };
+        if time <= self.from {
+            self.before * share(start, self.from)
+        } else if time <= self.to {
+            self.before + self.pass * share(self.from, self.to)
+        } else {
+            self.before + self.pass + self.after * share(self.to, stop)
+        }
+    }
+}
+
 impl BoundClip {
     /// Bind `clip`'s tracks to node indices by name (`node`).
     pub fn bind(clip: Arc<Clip>, node: impl Fn(&str) -> Option<usize>) -> BoundClip {
@@ -702,7 +740,7 @@ impl BoundClip {
             let tt = &tracks[k].1;
             let at = |t: f32| tt.translation.sample(t).map_or(Vec3::ZERO, Vec3::from_array);
             let start = at(clip.start);
-            (k, finite_or_zero(at(clip.stop) - start), start.z, root_turn_out(&clip, tt))
+            (k, finite_or_zero(at(clip.stop) - start), start.z, root_turn_out(&clip, tt), None)
         });
         let unbound: Vec<(String, Arc<TransformTrack>, i32)> = clip
             .tracks
@@ -728,13 +766,54 @@ impl BoundClip {
         self
     }
 
+    /// An idle's clip that loops `range` (seconds from the clip's start, its `StartLoop`
+    /// and `EndLoop` keys, `fnv_actor::idle_play::IdleKeys::loop_range`): its root's travel
+    /// is taken out by stretches ([`RootLoop`]). Unchanged without a range inside the
+    /// clip or without a root track.
+    pub fn looped(mut self, range: Option<(f32, f32)>) -> BoundClip {
+        let (start, stop) = (self.clip.start, self.clip.stop);
+        let Some((from, to)) = range.map(|(a, b)| (start + a, start + b)).filter(|(a, b)| start <= *a && a < b && *b <= stop) else { return self };
+        let Some(k) = self.root_track.map(|r| r.0) else { return self };
+        let at = |t: f32| self.tracks[k].1.translation.sample(t).map_or(Vec3::ZERO, Vec3::from_array);
+        let (s, a, b, e) = (at(start), at(from), at(to), at(stop));
+        let stretches = RootLoop { from, to, before: finite_or_zero(a - s), pass: finite_or_zero(b - a), after: finite_or_zero(e - b) };
+        if let Some(r) = self.root_track.as_mut() {
+            r.4 = Some(stretches);
+        }
+        self
+    }
+
+    /// This clip with only the tracks of the nodes `keep` says yes to (by name), the
+    /// accumulation root's rule going with its track: the hips and legs of a limp played
+    /// under a weapon's aim, which keeps the arms and spine (nvforever `locomotion.rs`,
+    /// NVU-F local change 46).
+    pub fn only_nodes(&self, keep: impl Fn(&str) -> bool) -> BoundClip {
+        // `bind` keeps the clip's order: each bound track is the next of the clip's
+        // tracks that holds the same data.
+        let mut names = self.clip.tracks.iter();
+        let mut tracks = Vec::new();
+        let mut root_track = None;
+        for (k, t) in self.tracks.iter().enumerate() {
+            let name = names.find(|(_, ct)| Arc::ptr_eq(ct, &t.1)).map(|(n, _)| n.as_str());
+            if !name.is_some_and(&keep) {
+                continue;
+            }
+            if let Some((_, travel, height, turn, looped)) = self.root_track.filter(|r| r.0 == k) {
+                root_track = Some((tracks.len(), travel, height, turn, looped));
+            }
+            tracks.push(t.clone());
+        }
+        let unbound = self.unbound.iter().filter(|(n, _, _)| keep(n)).cloned().collect();
+        BoundClip { clip: self.clip.clone(), tracks, root: self.root, root_track, carried: self.carried, hold_xy: self.hold_xy, unbound: Arc::new(unbound) }
+    }
+
     /// Bind a turn played in place: the actor's heading owns its placement, so the
     /// accumulation-root rotation starts at the identity. Keep rotation relative to
     /// that starting basis and every child-bone pose, including `Bip01 NonAccum`.
     /// [design: animation.md §9.13] An exported static root orientation must not tip
     /// the whole actor over when its AI starts a turn.
     pub fn turn_in_place(mut self) -> BoundClip {
-        if let Some((k, _, _, basis)) = &mut self.root_track {
+        if let Some((k, _, _, basis, _)) = &mut self.root_track {
             if let Some([w, x, y, z]) = self.tracks.get(*k).and_then(|(_, track, _)| track.rotation_at(self.clip.start)) {
                 *basis = Quat::from_xyzw(x, y, z, w).normalize();
             }
@@ -1158,14 +1237,15 @@ impl BlendPlayer {
                 let b = self.rest_of(*i);
                 let mut t = track.translation.sample(time).map_or(b.translation, Vec3::from_array);
                 let mut turn_out = None;
-                if let Some((rj, per_cycle, start_z, start_rot)) = bc.root_track {
+                if let Some((rj, per_cycle, start_z, start_rot, looped)) = bc.root_track {
                     if rj == j {
                         turn_out = Some(start_rot);
                         match bc.carried {
                             // Its travel is the actor's: all of it out of the pose.
                             Some(at) => (t.x, t.y) = (at.x, at.y),
                             None => {
-                                t -= per_cycle * phase;
+                                // A looping idle's by stretches (`RootLoop`).
+                                t -= looped.map_or(per_cycle * phase, |l| l.taken(bc.clip.start, bc.clip.stop, time));
                                 // [hypothesis, #2352] A dart stays drawn at its actor;
                                 // [design] keep the ordinary vertical correction.
                                 if let Some(at) = bc.hold_xy {
@@ -1245,7 +1325,7 @@ impl BlendPlayer {
                     let b = self.rest_of(*i);
                     let mut t = track.translation.sample(time).map_or(b.translation, Vec3::from_array);
                     let mut turn_out = None;
-                    if let Some((rj, per_cycle, start_z, start_rot)) = bc.root_track {
+                    if let Some((rj, per_cycle, start_z, start_rot, _)) = bc.root_track {
                         if rj == j {
                             turn_out = Some(start_rot);
                             let phase = if len > 0.0 { (time - bc.clip.start) / len } else { 0.0 };
@@ -2282,7 +2362,7 @@ mod tests {
         let (_, ix) = player();
         let (walk, idle) = walk_and_idle(&ix);
         assert_eq!(walk.tracks.len(), 3);
-        assert_eq!((walk.root, walk.root_track), (Some(1), Some((0, Vec3::new(0.0, 100.0, 0.0), 0.0, Quat::IDENTITY))));
+        assert_eq!((walk.root, walk.root_track), (Some(1), Some((0, Vec3::new(0.0, 100.0, 0.0), 0.0, Quat::IDENTITY, None))));
         // A track whose node the skeleton lacks is dropped; the idle drives no root.
         assert_eq!((idle.tracks.len(), idle.root, idle.root_track), (1, Some(1), None));
         assert_eq!(walk.time_at(0.25), 0.25);
@@ -2355,6 +2435,74 @@ mod tests {
         };
         let bite = clip(1.0, vec![("Bip01", track(Channel::Keys(step), Channel::Static(Some([1.0, 0.0, 0.0, 0.0]))))]);
         assert_eq!(BoundClip::bind(bite, &ix).carried().carried, None);
+    }
+
+    #[test]
+    fn a_looping_idles_root_stands_where_it_started_at_each_turn_of_its_loop() {
+        // A made-up idle of 3 s that loops 1 to 2 s: Bip01 goes 10 forward before the
+        // loop, 50 over each pass and 5 after it, rising 4 over the loop (RootLoop).
+        let (mut player, ix) = player();
+        let crawl = Keys {
+            kind: KeyKind::Linear,
+            keys: [(0.0, [0.0, 0.0, 0.0]), (1.0, [0.0, 10.0, 0.0]), (1.5, [0.0, 40.0, 2.0]), (2.0, [0.0, 60.0, 4.0]), (3.0, [0.0, 65.0, 4.0])]
+                .map(|(time, value)| key3(time, value))
+                .to_vec(),
+        };
+        let c = clip(3.0, vec![("Bip01", track(Channel::Keys(crawl), Channel::Static(Some([1.0, 0.0, 0.0, 0.0]))))]);
+        let plain = Arc::new(BoundClip::bind(c.clone(), &ix));
+        let looped = Arc::new(BoundClip::bind(c.clone(), &ix).looped(Some((1.0, 2.0))));
+        assert_eq!(looped.root_track.and_then(|r| r.4).map(|l| (l.before, l.pass, l.after)), Some((Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 50.0, 4.0), Vec3::new(0.0, 5.0, 0.0))));
+        // No range inside the clip, or none at all: as bound.
+        assert_eq!(BoundClip::bind(c.clone(), &ix).looped(Some((2.0, 1.0))).root_track, plain.root_track);
+        assert_eq!(BoundClip::bind(c.clone(), &ix).looped(Some((1.0, 3.5))).root_track, plain.root_track);
+        assert_eq!(BoundClip::bind(c, &ix).looped(None).root_track, plain.root_track);
+        let root = |player: &mut BlendPlayer, clip: &Arc<BoundClip>, time: f32| {
+            player.layers[0] = Some(Layer { clip: clip.clone(), phase: time / 3.0, weight: 1.0 });
+            let mut out = Vec::new();
+            player.sample(&mut out);
+            out.iter().find(|(i, _)| *i == 1).unwrap().1.translation
+        };
+        // Where the loop ends and where it starts over, the root stands where it started;
+        // within the pass it keeps its swing (30 at 1.5 s against 25 taken out).
+        for time in [0.0, 1.0, 1.999, 3.0 - 1e-3] {
+            let at = root(&mut player, &looped, time);
+            assert!(at.truncate().length() < 0.1, "{time}: {at:?}");
+        }
+        assert!((root(&mut player, &looped, 1.5).y - 5.0).abs() < 1e-3);
+        // The rise over the pass is taken out the same way.
+        assert!(root(&mut player, &looped, 1.999).z.abs() < 0.1);
+        // Taken out over the whole clip (§8.2), the root jumped back 28 at each turn.
+        let jump = root(&mut player, &plain, 1.999).y - root(&mut player, &plain, 1.0).y;
+        assert!((jump - 28.3).abs() < 0.2, "{jump}");
+    }
+
+    #[test]
+    fn a_clip_cut_to_some_nodes_keeps_their_tracks_and_its_roots_travel() {
+        // A made-up walk: `Other` first, then the root (100 forward over 1 s) and its
+        // pelvis; `Gone` is not in the skeleton. Cut to the root and the pelvis.
+        let (mut player, ix) = player();
+        let walk = Keys { kind: KeyKind::Linear, keys: vec![key3(0.0, [0.0, 0.0, 0.0]), key3(1.0, [0.0, 100.0, 0.0])] };
+        let still = |v: [f32; 3]| track(Channel::Static(Some(v)), Channel::Static(None));
+        let c = clip(1.0, vec![("Other", still([1.0, 2.0, 3.0])), ("Bip01", track(Channel::Keys(walk), Channel::Static(Some([1.0, 0.0, 0.0, 0.0])))), ("Gone", still([0.0; 3])), ("Bip01 NonAccum", still([0.0, 0.0, 60.0]))]);
+        let bound = BoundClip::bind(c, &ix).locomotion();
+        assert_eq!((bound.tracks.len(), bound.root_track.map(|r| r.0)), (3, Some(1)));
+        let legs = Arc::new(bound.only_nodes(|n| n.starts_with("Bip01")));
+        assert_eq!(legs.tracks.iter().map(|t| t.0).collect::<Vec<_>>(), [1, 2]);
+        assert!(legs.unbound.is_empty());
+        // The root's track moved up one place and keeps its rule.
+        assert_eq!(legs.root_track.map(|r| (r.0, r.1)), Some((0, Vec3::new(0.0, 100.0, 0.0))));
+        assert_eq!((legs.root, legs.hold_xy, legs.carried), (bound.root, bound.hold_xy, bound.carried));
+        player.layers[0] = Some(Layer { clip: legs, phase: 0.5, weight: 1.0 });
+        let mut out = Vec::new();
+        player.sample(&mut out);
+        // In place, as bound: half the travel taken out at half way.
+        let root = out.iter().find(|(i, _)| *i == 1).unwrap().1.translation;
+        assert!(root.truncate().length() < 1e-3, "{root:?}");
+        // `Other` is left to the rest of the pose.
+        assert!(out.iter().all(|(i, _)| *i != 3), "{out:?}");
+        // Cut to nothing: no tracks, no root's rule.
+        let none = BoundClip::bind(clip(1.0, vec![("Other", still([1.0; 3]))]), &ix).only_nodes(|_| false);
+        assert!(none.tracks.is_empty() && none.root_track.is_none());
     }
 
     #[test]
@@ -2449,7 +2597,7 @@ mod tests {
         let (mut p, ix) = player();
         let holster = Arc::new(BoundClip::bind(prio_clip(1.0, vec![("Bip01", pose([0.0, 0.0, 67.0]), 40)]), &ix));
         let idle = Arc::new(BoundClip::bind(prio_clip(1.0, vec![("Bip01 NonAccum", pose([0.0, 0.0, 61.0]), 10)]), &ix));
-        assert_eq!(holster.root_track, Some((0, Vec3::ZERO, 67.0, Quat::IDENTITY)));
+        assert_eq!(holster.root_track, Some((0, Vec3::ZERO, 67.0, Quat::IDENTITY, None)));
         let layer = |c: &Arc<BoundClip>| Some(Layer { clip: c.clone(), phase: 0.5, weight: 1.0 });
         p.layers = [layer(&idle), layer(&holster), None, None, None, None, None, None];
         let mut out = Vec::new();
