@@ -414,11 +414,23 @@ pub fn parse_mcm_json(json_text: &str, translations: &BTreeMap<String, String>) 
     })
 }
 
+/// Decode INI/translation bytes as UTF-8 when valid, falling back to Windows-1252 for
+/// invalid UTF-8 runs so legacy accented text is preserved instead of failing or inserting
+/// replacement characters [design].
+fn decode_ini_bytes(bytes: &[u8]) -> String {
+    fnv_util::text::CodePage::Utf8.decode(bytes)
+}
+
 /// Discover and parse all `Data/MCM/*.json` configs under `data_dir`.
 pub fn discover_mcm_json_mods(data_dir: &Path) -> Vec<McmJsonMod> {
     let mcm_dir = data_dir.join("MCM");
-    let Ok(entries) = std::fs::read_dir(&mcm_dir) else {
-        return Vec::new();
+    let entries = match std::fs::read_dir(&mcm_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            tracing::warn!("native MCM JSON failed listing {}: {e}", mcm_dir.display());
+            return Vec::new();
+        }
     };
     let trans_dir = mcm_dir.join("Translations");
     let mut paths: Vec<PathBuf> = entries
@@ -430,14 +442,26 @@ pub fn discover_mcm_json_mods(data_dir: &Path) -> Vec<McmJsonMod> {
 
     let mut out = Vec::new();
     for path in paths {
-        let Ok(json_text) = std::fs::read_to_string(&path) else {
-            continue;
+        let json_text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("native MCM JSON skipped {}: {e}", path.display());
+                continue;
+            }
         };
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         let trans_path = trans_dir.join(format!("{stem}.ini"));
-        let translations = std::fs::read_to_string(&trans_path)
-            .map(|t| parse_translation_ini(&t))
-            .unwrap_or_default();
+        let translations = match std::fs::read(&trans_path) {
+            Ok(bytes) => parse_translation_ini(&decode_ini_bytes(&bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => {
+                tracing::warn!(
+                    "native MCM JSON failed reading translations {}: {e}",
+                    trans_path.display()
+                );
+                BTreeMap::new()
+            }
+        };
         match parse_mcm_json(&json_text, &translations) {
             Ok(m) => out.push(m),
             Err(e) => tracing::warn!("native MCM JSON skipped {}: {e}", path.display()),
@@ -465,16 +489,20 @@ pub fn discover_mcm_json_mods_from_vfs() -> Vec<McmJsonMod> {
     for name in files {
         let rel = format!("MCM/{name}");
         let Some(bytes) = crate::mod_files::read_data(&rel) else {
+            tracing::warn!("native MCM JSON skipped {rel}: unreadable from VFS");
             continue;
         };
-        let Ok(json_text) = String::from_utf8(bytes) else {
-            continue;
+        let json_text = match String::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("native MCM JSON skipped {rel}: invalid UTF-8 ({e})");
+                continue;
+            }
         };
         let stem = Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         let trans_rel = format!("MCM/Translations/{stem}.ini");
         let translations = crate::mod_files::read_data(&trans_rel)
-            .and_then(|b| String::from_utf8(b).ok())
-            .map(|t| parse_translation_ini(&t))
+            .map(|b| parse_translation_ini(&decode_ini_bytes(&b)))
             .unwrap_or_default();
         match parse_mcm_json(&json_text, &translations) {
             Ok(m) => out.push(m),
@@ -709,9 +737,14 @@ impl IniCache {
         let lookup = (section.trim().to_ascii_lowercase(), key.trim().to_ascii_lowercase());
         if !self.files.contains_key(path) {
             self.loads += 1;
-            let parsed = std::fs::read_to_string(path)
-                .map(|t| parse_ini_f64_map(&t))
-                .unwrap_or_default();
+            let parsed = match std::fs::read(path) {
+                Ok(bytes) => parse_ini_f64_map(&decode_ini_bytes(&bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+                Err(e) => {
+                    tracing::warn!("native MCM JSON failed reading {}: {e}", path.display());
+                    BTreeMap::new()
+                }
+            };
             self.files.insert(path.to_path_buf(), parsed);
         }
         self.files.get(path).and_then(|m| m.get(&lookup).copied())
@@ -737,13 +770,25 @@ impl IniCache {
 /// Read a numeric setting from a standard `[Section]\nKey=Value` INI file.
 pub fn read_ini_f64(path: &Path, section_key: &str) -> Option<f64> {
     let (section, key) = section_key.split_once(':')?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let map = parse_ini_f64_map(&text);
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!("native MCM JSON failed reading {}: {e}", path.display());
+            return None;
+        }
+    };
+    let map = parse_ini_f64_map(&decode_ini_bytes(&bytes));
     map.get(&(section.trim().to_ascii_lowercase(), key.trim().to_ascii_lowercase()))
         .copied()
 }
 
 /// Write or update a numeric setting in a standard `[Section]\nKey=Value` INI file.
+///
+/// Edits raw bytes line-by-line so comments and untouched keys (whether valid UTF-8 or
+/// legacy Windows-1252 bytes) and existing line endings are preserved verbatim. Only
+/// [`std::io::ErrorKind::NotFound`] is treated as a new empty file; all other read errors
+/// are returned without modifying `path` [design].
 pub fn write_ini_f64(path: &Path, section_key: &str, value: f64, decimals: u8) -> std::io::Result<()> {
     let Some((section, key)) = section_key.split_once(':') else {
         return Ok(());
@@ -755,31 +800,69 @@ pub fn write_ini_f64(path: &Path, section_key: &str, value: f64, decimals: u8) -
     } else {
         format!("{:.*}", decimals as usize, value)
     };
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
-    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let existing = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let newline: &[u8] = if existing.windows(2).any(|w| w == b"\r\n") {
+        b"\r\n"
+    } else {
+        b"\n"
+    };
+    let mut lines: Vec<Vec<u8>> = existing
+        .split_inclusive(|&b| b == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect();
     let mut in_section = false;
     let mut found_section = false;
     let mut section_end = lines.len();
     let mut replaced = false;
 
+    let section_bytes = section.as_bytes();
+    let key_bytes = key.as_bytes();
+
     for (i, raw) in lines.iter_mut().enumerate() {
-        let trimmed = raw.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let ending_len = if raw.ends_with(b"\r\n") {
+            2
+        } else if raw.ends_with(b"\n") {
+            1
+        } else {
+            0
+        };
+        let content = &raw[..raw.len() - ending_len];
+        let match_content = if i == 0 {
+            content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content)
+        } else {
+            content
+        };
+        let trimmed = match_content.trim_ascii();
+        if let Some(name) = trimmed.strip_prefix(b"[").and_then(|s| s.strip_suffix(b"]")) {
             if in_section {
                 section_end = i;
                 in_section = false;
             }
-            let name = &trimmed[1..trimmed.len() - 1];
-            if name.eq_ignore_ascii_case(section) {
+            if name.trim_ascii().eq_ignore_ascii_case(section_bytes) {
                 in_section = true;
                 found_section = true;
                 section_end = i + 1;
             }
-        } else if in_section && !trimmed.is_empty() && !trimmed.starts_with([';', '#']) {
+        } else if in_section && !trimmed.is_empty() && !matches!(trimmed.first(), Some(b';' | b'#')) {
             section_end = i + 1;
-            if let Some((k, _)) = trimmed.split_once('=') {
-                if k.trim().eq_ignore_ascii_case(key) {
-                    *raw = format!("{key}={formatted}");
+            if let Some(eq_pos) = trimmed.iter().position(|&b| b == b'=') {
+                if trimmed[..eq_pos].trim_ascii().eq_ignore_ascii_case(key_bytes) {
+                    let ending = &raw[raw.len() - ending_len..];
+                    let mut updated =
+                        Vec::with_capacity(key_bytes.len() + 1 + formatted.len() + ending.len().max(newline.len()));
+                    updated.extend_from_slice(key_bytes);
+                    updated.push(b'=');
+                    updated.extend_from_slice(formatted.as_bytes());
+                    if ending.is_empty() {
+                        updated.extend_from_slice(newline);
+                    } else {
+                        updated.extend_from_slice(ending);
+                    }
+                    *raw = updated;
                     replaced = true;
                     break;
                 }
@@ -788,22 +871,46 @@ pub fn write_ini_f64(path: &Path, section_key: &str, value: f64, decimals: u8) -
     }
 
     if !replaced {
+        let mut entry = Vec::with_capacity(key_bytes.len() + 1 + formatted.len() + newline.len());
+        entry.extend_from_slice(key_bytes);
+        entry.push(b'=');
+        entry.extend_from_slice(formatted.as_bytes());
+        entry.extend_from_slice(newline);
+
         if found_section {
-            lines.insert(section_end, format!("{key}={formatted}"));
-        } else {
-            if !lines.is_empty() && !lines.last().is_some_and(String::is_empty) {
-                lines.push(String::new());
+            if section_end > 0 && !lines[section_end - 1].ends_with(b"\n") {
+                lines[section_end - 1].extend_from_slice(newline);
             }
-            lines.push(format!("[{section}]"));
-            lines.push(format!("{key}={formatted}"));
+            lines.insert(section_end, entry);
+        } else {
+            if let Some(last) = lines.last_mut() {
+                if !last.ends_with(b"\n") {
+                    last.extend_from_slice(newline);
+                }
+                if !last.trim_ascii().is_empty() {
+                    lines.push(newline.to_vec());
+                }
+            }
+            let mut header = Vec::with_capacity(section_bytes.len() + 2 + newline.len());
+            header.push(b'[');
+            header.extend_from_slice(section_bytes);
+            header.push(b']');
+            header.extend_from_slice(newline);
+            lines.push(header);
+            lines.push(entry);
         }
     }
 
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
+    let total_len: usize = lines.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total_len);
+    for line in lines {
+        out.extend_from_slice(&line);
+    }
     std::fs::write(path, out)
 }
 
@@ -1216,5 +1323,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn write_ini_f64_preserves_non_utf8_and_utf8_bytes_and_line_endings() {
+        let tmp = std::env::temp_dir().join(format!("nvf-mcm-ini-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let ini_crlf = tmp.join("Mixed.ini");
+        let original = b"; caf\xe9 comment\r\n; utf8 \xe2\x98\x85 note\r\n[Main]\r\nfKeep=1.5\r\nfTarget=2.0\r\n";
+        std::fs::write(&ini_crlf, original).unwrap();
+
+        write_ini_f64(&ini_crlf, "Main:fTarget", 3.25, 2).unwrap();
+        let after_update = std::fs::read(&ini_crlf).unwrap();
+        assert_eq!(
+            after_update,
+            b"; caf\xe9 comment\r\n; utf8 \xe2\x98\x85 note\r\n[Main]\r\nfKeep=1.5\r\nfTarget=3.25\r\n"
+        );
+
+        write_ini_f64(&ini_crlf, "Main:fAdded", 7.0, 0).unwrap();
+        let after_insert = std::fs::read(&ini_crlf).unwrap();
+        assert_eq!(
+            after_insert,
+            b"; caf\xe9 comment\r\n; utf8 \xe2\x98\x85 note\r\n[Main]\r\nfKeep=1.5\r\nfTarget=3.25\r\nfAdded=7\r\n"
+        );
+
+        // LF file with BOM and no trailing newline keeps raw bytes and adds a separator cleanly.
+        let ini_lf = tmp.join("NoEofNewline.ini");
+        std::fs::write(&ini_lf, b"\xef\xbb\xbf; caf\xe9 comment\n[Main]\nfKeep=1.5\nfTarget=2.0").unwrap();
+        write_ini_f64(&ini_lf, "Main:fTarget", 4.5, 1).unwrap();
+        assert_eq!(
+            std::fs::read(&ini_lf).unwrap(),
+            b"\xef\xbb\xbf; caf\xe9 comment\n[Main]\nfKeep=1.5\nfTarget=4.5\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_ini_f64_propagates_non_not_found_read_errors() {
+        let tmp = std::env::temp_dir().join(format!("nvf-mcm-ini-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let err = write_ini_f64(&tmp, "Main:fTarget", 3.0, 0).expect_err("directory path must fail");
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(tmp.is_dir());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_ini_f64_and_cache_read_non_utf8_ini() {
+        let tmp = std::env::temp_dir().join(format!("nvf-mcm-ini-read-latin1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let ini_path = tmp.join("Win1252.ini");
+        std::fs::write(&ini_path, b"; caf\xe9 header\n[Main]\nLabel=Ren\xe9\nfTarget=12.75\n").unwrap();
+
+        assert_eq!(read_ini_f64(&ini_path, "Main:fTarget"), Some(12.75));
+        assert_eq!(read_ini_f64(&ini_path, "Main:Missing"), None);
+
+        let mut cache = IniCache::default();
+        assert_eq!(cache.read_f64(&ini_path, "Main:fTarget"), Some(12.75));
+        assert_eq!(cache.load_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn discover_mcm_json_mods_loads_non_utf8_translation_ini() {
+        let tmp = std::env::temp_dir().join(format!("nvf-mcm-discover-latin1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mcm_dir = tmp.join("MCM");
+        let trans_dir = mcm_dir.join("Translations");
+        std::fs::create_dir_all(&trans_dir).unwrap();
+
+        std::fs::write(
+            mcm_dir.join("DemoMenu.json"),
+            r#"{"modName":"DemoMenu","displayName":"$modDisplayName","description":"$desc","submenus":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            trans_dir.join("DemoMenu.ini"),
+            b"[Translations]\n$modDisplayName=Caf\xe9 Menu\n$desc=Pr\xe9f\xe9rence \x80\n",
+        )
+        .unwrap();
+        // Invalid UTF-8 JSON file must be skipped cleanly instead of panicking or dropping DemoMenu.
+        std::fs::write(mcm_dir.join("BadUtf8.json"), b"{\xff}").unwrap();
+
+        let mods = discover_mcm_json_mods(&tmp);
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].mod_name, "DemoMenu");
+        assert_eq!(mods[0].display_name, "Café Menu");
+        assert_eq!(mods[0].description, "Préférence €");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
