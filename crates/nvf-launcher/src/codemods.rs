@@ -71,6 +71,9 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("combat.vats", "Adds custom VATS weakpoints"),
     ("camera.cinematic", "Plays scripted camera cutscenes"),
     ("world.destruct", "Makes props destructible with physics debris"),
+    ("vfx.procedural", "Creates dynamic canvas textures and procedural meshes"),
+    ("net.localhost", "Talks to local services on this computer (off by default)"),
+    ("net.http", "Makes web requests to approved hosts (off by default)"),
 ];
 
 /// The heading a permission is listed under in a mod's details.
@@ -144,6 +147,9 @@ const PERMISSION_KINDS: &[(&str, Group, bool)] = {
         ("combat.vats", Game, true),
         ("camera.cinematic", Looks, false),
         ("world.destruct", Game, true),
+        ("vfx.procedural", Looks, false),
+        ("net.localhost", Others, false),
+        ("net.http", Others, false),
     ]
 };
 
