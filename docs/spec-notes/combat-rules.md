@@ -734,11 +734,13 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
     Health [hypothesis until captured].
   - The settings' names and values are observed (combat-data.md §3).
   - Level comes from ACBS, or for "PC Level Mult" the player's level × the multiplier
-    within the calculated bounds [documented: Stats Tab pages], rounded to the nearest
-    whole number [hypothesis]. **The original cuts the fraction off** [observed: o47a_lv30,
-    o47a_lv14, o47a_lv50 (2026-12-20): 0.75 × 30, 14 and 50 gave levels 22, 10 and 37 for
-    ED-E, Rex and Lily; observer check 8386-creature-level-health]: NVForever's rounding
-    differs and is to change (every levelled actor's level, health and XP use it).
+    within the calculated bounds [documented: Stats Tab pages], **the fraction cut off**,
+    not rounded [observed: capture jobs o47a_lv30, o47a_lv14, o47a_lv50 (2026-12-20): 0.75 ×
+    30, 14 and 50 gave levels 22, 10 and 37 for ED-E, Rex and Lily; at player level 2 each
+    read its record's minimum; observer check 8386-creature-level-health]. `Game::actor_level`
+    cuts it off since #9255 (it rounded to the nearest before); every levelled actor's
+    level, and so its Health and XP, uses it. NPCs with "PC Level Mult" were not read
+    [hypothesis: the same rule, the level code being shared].
   - A template with the "Stats" flag supplies the stats.
 - **A hit** (`Game::hit`):
   - Health's damage part grows (as `DamageAV`).
@@ -1833,7 +1835,7 @@ animation.md §9.9.
   §2; the green laser's and pulse gun's alpha fades are shaped as the beam's own short
   life), each material controller on its own cycle (`OwnCycle`), so the beams' looping
   scrolls keep scrolling while the beam shows; a texture offset moves the texture by its
-  value (`uv + offset`, as for placed models, activators.md §2). The game stretches the
+  value, as for placed models (nif.md §6 "Texture scroll direction", #9072). The game stretches the
   beam's model as we do, so the texture and its scroll along the beam stretch with it (a
   500-unit beam shows the same 1.9 repeats as a 2048-unit one, and scrolls 0.24 times as
   fast in units per second); whether the game rescales the UVs to keep the texture's
