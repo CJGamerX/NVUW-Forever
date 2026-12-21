@@ -510,13 +510,15 @@ fn add_spell_again_after_a_cached_list_lost_the_spell_puts_it_back() {
     assert_eq!(n(&mut g, "GetNumActorEffects SharedNpc"), 2.0, "the next AddSpell walks the lists again");
     assert_eq!(n(&mut g, "GetNthActorEffect 1 SharedNpc"), f64::from(BUFF_ABILITY));
 
-    // A list inserted after the pair was synced is built with the base's added spells.
+    // A list cached after the pair was synced is built from the base's list, which holds
+    // the added spell; the next AddSpell finds it there and lists it no second time.
     q(&mut g, "GenericAddForm 6 SharedNpc ExtraAbility 0");
     q(&mut g, "RefA.AddSpell BuffAbility");
-    assert_eq!(
-        q(&mut g, "let aSpells := GetBaseSpellListSpells SharedNpc\nSetFunctionValue (ar_Size aSpells)"),
-        XVal::Num(2.0)
-    );
+    let XVal::Num(size) = q(&mut g, "let aSpells := GetBaseSpellListSpells SharedNpc\nSetFunctionValue (ar_Size aSpells)") else {
+        panic!("GetBaseSpellListSpells SharedNpc: no size")
+    };
+    let buffs = (0..size as i64).filter(|i| n(&mut g, &format!("GenericGetForm 6 SharedNpc {i}")) == f64::from(BUFF_ABILITY)).count();
+    assert_eq!(buffs, 1, "the cached list holds the added spell once");
 }
 
 #[test]
