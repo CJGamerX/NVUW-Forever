@@ -162,10 +162,10 @@ sliding × rotation) at the pivots.
 - Limited hinge → a revolute joint with the angle range; hinge → without.
 - Prismatic → a prismatic joint along x (`LOCKED_PRISMATIC_AXES`: all three rotations and
   both transverse translations locked) limited on `LinX` to `[min_distance, max_distance]`
-  on the free sliding axis, on an actor's ragdoll, the stored friction as a capped stiff
-  motor (`fnv_phys::ragdoll::joint_slide_friction`: `max_friction` × 0.1 m × actor scale,
-  a force in N [hypothesis for the unit, as for the angular friction below]), else velocity
-  damping (`JOINT_DAMPING`); the limits are scaled by body `b`'s unit, the frame they are
+  with velocity damping (`JOINT_DAMPING`) on the free sliding axis; the stored `friction`
+  is decoded but not applied: its unit is not known, and read as a force the way the
+  angular friction below is read as a torque it holds a light slider still [design]; the
+  limits are scaled by body `b`'s unit, the frame they are
   measured in [hypothesis: the unit of a pair of unequal scales is not documented]; when
   `max_distance − min_distance < 1e-4` (zero-width or inverted limits), all six axes are
   locked (`LOCKED_FIXED_AXES`) at the midpoint offset along body `b`'s sliding axis;
