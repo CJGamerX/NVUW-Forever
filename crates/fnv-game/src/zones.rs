@@ -199,6 +199,12 @@ impl<'a> Game<'a> {
             for &cell in &self.loaded_cells {
                 let Some(refs) = world.placed.by_cell.get(&cell) else { continue };
                 for &r in refs {
+                    // A reference with live state (deleted, or moved to another cell) is the
+                    // next loop's, which reads where it is now [design: jojokengly's review
+                    // of #8911].
+                    if world.peek(r).is_some() {
+                        continue;
+                    }
                     let Some(p) = world.placed.get(r) else { continue };
                     if !matches!(&p.sig, b"ACHR" | b"ACRE") {
                         continue;
