@@ -3060,6 +3060,41 @@ fn near_move(from: [f32; 3], to: [f32; 3]) -> NearMove {
     }
 }
 
+/// Whether a script's move of the player from `from` to `to` is a lift, made exactly
+/// (`PhysState::lift_player`, with no search for a floor): up by more than a unit within a
+/// step ([`near_move`] not far). The Climbing mod's loop lifts the player 2.5 units a call
+/// with SetPos Z while forward and activate are held against a wall (jetpacks and ledge
+/// grabs do the same). On the spot, under the contact shell's 4 units, that move was
+/// dropped as "where they stand", and a step's arrival rule would set the player back on
+/// the floor it left, so the player never rose [hypothesis: the original applies SetPos at
+/// once, as `fnv_game`'s `placed_by_script` has it for other references; mods climb that
+/// way]. The shell's height stays for a move down onto a marker under the feet and for a
+/// step across (#8915's `SetPos y`: the height a script reads need not be the feet's to
+/// the last digit) [design].
+fn climbs(from: [f32; 3], to: [f32; 3]) -> bool {
+    near_move(from, to) != NearMove::Far && to[2] - from[2] > 1.0
+}
+
+#[cfg(test)]
+mod climb_tests {
+    use super::climbs;
+
+    /// A lift of a few units is made exactly; a step across (up by a fraction of a unit
+    /// too), a move down, a move of under a unit and a far move are not.
+    #[test]
+    fn a_small_lift_is_made_exactly_and_other_moves_are_not() {
+        let at = [100.0, 200.0, 7360.0];
+        assert!(climbs(at, [100.0, 200.0, 7362.5]), "the Climbing mod's 2.5 units up");
+        assert!(climbs(at, [110.0, 200.0, 7390.0]), "a ledge grab, up and across");
+        assert!(!climbs(at, [112.8, 200.0, 7360.0]), "a step across is the arrival rule's (#8915)");
+        assert!(!climbs(at, [112.8, 200.0, 7360.3]), "so is a step across up by a fraction of a unit");
+        assert!(!climbs(at, [100.0, 200.0, 7357.0]), "a move down");
+        assert!(!climbs(at, [100.0, 200.0, 7360.4]), "under a unit: nothing to do");
+        assert!(!climbs(at, [100.0, 200.0, 7460.0]), "100 units up is a travel");
+        assert!(!climbs(at, [f32::NAN, 200.0, 7362.5]), "no number is no lift");
+    }
+}
+
 #[cfg(test)]
 mod near_move_tests {
     use super::{NearMove, near_move};
@@ -3757,7 +3792,12 @@ pub(crate) fn run_scripts(
                 // either, but the player is put there (#8915: `player.SetPos y` by 13 units
                 // was dropped, and the player stayed outside the trigger it was moved into).
                 let near = if t.destination(*location) == *location { feet.map_or(NearMove::Far, |f| near_move(f, t.feet)) } else { NearMove::Far };
-                if near == NearMove::Here {
+                // A lift within a step is made exactly, and held off the floor it left
+                // ([`climbs`]).
+                let climb = near != NearMove::Far && door.is_none() && feet.is_some_and(|f| climbs(f, t.feet));
+                if climb && phys.lift_player(t.feet) {
+                    debug!("script: the player is lifted by a script where they stand, to {:?}", t.feet);
+                } else if near == NearMove::Here {
                     info!("script: the player is moved to where they stand ({:?}); no travel", t.feet);
                 } else if near == NearMove::Step {
                     phys.arrive_player(t.feet);
