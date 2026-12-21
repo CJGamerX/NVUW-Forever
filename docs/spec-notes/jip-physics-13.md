@@ -72,7 +72,7 @@ GetAngularVelocity]; mass in kilograms [documented: GetCollisionObjProperty].
 | RotateAroundPoint `x y z ax ay az` | the place and angles both turned about the point by the angles [documented]; the angles taken as the references keep theirs [hypothesis] |
 | SetAngleEx `x y z [method]` | 0 global angles, 1 local, 2 turn by local, 3 by global, 4 face the point given [documented] |
 | FaceObject `ref`, Turn `degrees` | the actor turns on the spot to face the object or by the degrees, right positive, playing its turn clip [documented] (`nvforever::locomotion::script_turns`) |
-| SynchronizePosition `[ref] [rot] [z] [node]` | the reference kept frame after frame at the target's node (its root without one), its angles too, raised by the offset; without a target it is let go [hypothesis: the page says only "moves the calling reference to a specified node"] |
+| SynchronizePosition `[ref] [rot] [z] [node]` | the reference kept frame after frame at the target's node (its root without one), its angles too, raised by the offset; without a target it is let go [hypothesis: the page says only "moves the calling reference to a specified node"]; the player kept at a living actor's node rides it, with no teammate brought along (riding.md §4, §5) |
 
 ## 5. The reticle
 

@@ -221,6 +221,7 @@ pub mod repair;
 pub mod maintenance_touch;
 pub mod repeat;
 pub mod reputation;
+pub mod ride;
 pub mod quick_loot;
 pub mod reticle;
 pub mod rumble;
