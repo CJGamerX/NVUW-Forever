@@ -69,6 +69,9 @@ pub enum Source {
     /// seat or trunk, `crate::vehicle_prompt`): the mod handles the key itself, so
     /// activation leaves it alone.
     Mod,
+    /// The ray met a water surface before anything solid (a placed water or cell water,
+    /// drunk from: `fnv_phys::PhysWorld::water_on_ray`, #8372).
+    Water,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
