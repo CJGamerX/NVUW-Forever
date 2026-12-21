@@ -390,6 +390,67 @@ fn native_mcm_json_binds_auxvar_uitrait_and_ini() {
 }
 
 #[test]
+fn native_mcm_json_rejects_path_traversal_and_absolute_paths() {
+    let f = fixture();
+    let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
+    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
+    g.new_game();
+
+    let tmp = std::env::temp_dir().join(format!("nvf-mcm-json-escape-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let config_dir = tmp.join("config");
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let outside_ini = tmp.join("escaped.ini");
+    std::fs::write(tmp.join("present.txt"), "sentinel").unwrap();
+
+    let abs_ini = outside_ini.to_string_lossy().replace('\\', "/");
+    for json in [
+        r#"{
+            "modName": "EscSave",
+            "saveFile": "../escaped.ini",
+            "submenus": { "1": { "listTitle": "T", "options": {
+                "1": { "title": "O", "type": 2, "vars": [{ "configINI": "Main:V", "default": 1 }] }
+            }}}
+        }"#.to_owned(),
+        format!(
+            r#"{{
+                "modName": "EscIniPath",
+                "saveFile": "safe.ini",
+                "submenus": {{ "1": {{ "listTitle": "T", "options": {{
+                    "1": {{ "title": "O", "type": 2, "vars": [{{ "iniPath": "{abs_ini}", "configINI": "Main:V", "default": 1 }}] }}
+                }}}}}}
+            }}"#
+        ),
+        r#"{
+            "modName": "EscWinSep",
+            "saveFile": "..\\escaped.ini",
+            "submenus": { "1": { "listTitle": "T", "options": {
+                "1": { "title": "O", "type": 2, "vars": [{ "configINI": "Main:V", "default": 1 }] }
+            }}}
+        }"#.to_owned(),
+    ] {
+        let m = parse_mcm_json(&json, &BTreeMap::new()).unwrap();
+        let opt = &m.submenus[0].options[0];
+        let mut cache = IniCache::default();
+        write_option_value_cached(&mut g, m.save_file.as_deref(), opt, 99.0, Some(&config_dir), &mut cache);
+        assert!(!outside_ini.exists(), "mod {} must not write outside config_dir", m.mod_name);
+        assert!(!config_dir.join("safe.ini").exists(), "unsafe iniPath must fail closed in {}", m.mod_name);
+        assert_eq!(cache.load_count(), 0);
+        assert_eq!(read_option_value_cached(&g, m.save_file.as_deref(), opt, Some(&config_dir), &mut cache), 1.0);
+    }
+
+    // requirements[].file must also reject parent traversal and absolute paths even if the target exists.
+    let abs_present = tmp.join("present.txt").to_string_lossy().replace('\\', "/");
+    assert!(!requirements_met(&g, Some(&data_dir), &[McmJsonRequirement::File("../present.txt".into())]));
+    assert!(!requirements_met(&g, Some(&data_dir), &[McmJsonRequirement::File(r"..\present.txt".into())]));
+    assert!(!requirements_met(&g, Some(&data_dir), &[McmJsonRequirement::File(abs_present)]));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn native_mcm_json_requirements_resolve_supported_dlls_and_reject_unknown() {
     let f = fixture();
     let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };

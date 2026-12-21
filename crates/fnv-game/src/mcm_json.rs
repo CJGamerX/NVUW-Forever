@@ -2,13 +2,15 @@
 //!
 //! No extender DLL or implementation source was consulted (`docs/spec-notes/mcm.md` §7.2):
 //! - `$token` translation files under `MCM/Translations/<mod>.ini` are cited in
-//!   `docs/spec-notes/mcm.md` §2.5 (line 138).
+//!   `docs/spec-notes/mcm.md` §2.5.
 //! - External JSON schema fields (`modName`, `displayName`, `description`, `saveFile`,
 //!   `requirements`, `submenus`, `options`, `scale`, `strings`, `vars`, `call`) and
-//!   `Data/MCM/*.json` discovery are `[hypothesis]` pending a cited public schema spec.
-//! - Scale validation, conservative `dll`/`nvse` capability checking, `IniCache`, and
-//!   live `configINI`/`auxVar`/`global`/`uiTrait` binding are NVForever engineering choices
-//!   [design: `docs/spec-notes/mcm.md` §7.2].
+//!   `Data/MCM/*.json` discovery are `[hypothesis]` pending a cited public schema spec
+//!   (observer check 8809-mcm-extender-json-schema).
+//! - Scale validation, fail-closed relative-path confinement for `saveFile`, `iniPath`,
+//!   and `requirements[].file` (via `mod_files::on_disk`), conservative `dll`/`nvse`
+//!   capability checking, `IniCache`, and live `configINI`/`auxVar`/`global`/`uiTrait`
+//!   binding are NVForever engineering choices [design: `docs/spec-notes/mcm.md` §7.2].
 
 use crate::mcm_driver::McmOptionType;
 use crate::Game;
@@ -74,7 +76,7 @@ impl Default for McmJsonScale {
     }
 }
 
-/// A variable binding inside `options.<id>.vars[]`.
+/// A variable binding inside `options.<id>.vars[]` [hypothesis].
 #[derive(Clone, Debug, PartialEq)]
 pub struct McmJsonVar {
     /// Target form EditorID or hex FormID (used with `auxVar` / `numVar`).
@@ -97,14 +99,14 @@ pub struct McmJsonVar {
     pub default: f64,
 }
 
-/// Optional change callback (`call`) invoked after a setting is modified.
+/// Optional change callback (`call`) invoked after a setting is modified [hypothesis].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McmJsonCall {
     Udf(String),
     File(String),
 }
 
-/// One option inside a submenu of a `Data/MCM/*.json` file.
+/// One option inside a submenu of a `Data/MCM/*.json` file [hypothesis].
 #[derive(Clone, Debug, PartialEq)]
 pub struct McmJsonOption {
     pub id: u32,
@@ -120,7 +122,7 @@ pub struct McmJsonOption {
     pub call: Option<McmJsonCall>,
 }
 
-/// One submenu (`submenus.<id>`) in a `Data/MCM/*.json` file.
+/// One submenu (`submenus.<id>`) in a `Data/MCM/*.json` file [hypothesis].
 #[derive(Clone, Debug, PartialEq)]
 pub struct McmJsonSubmenu {
     pub id: u32,
@@ -131,7 +133,7 @@ pub struct McmJsonSubmenu {
     pub options: Vec<McmJsonOption>,
 }
 
-/// Parsed `Data/MCM/<mod>.json` mod configuration.
+/// Parsed `Data/MCM/<mod>.json` mod configuration [hypothesis].
 #[derive(Clone, Debug, PartialEq)]
 pub struct McmJsonMod {
     pub mod_name: String,
@@ -551,9 +553,12 @@ pub fn requirements_met(
                 }
             }
             McmJsonRequirement::File(rel) => {
-                let clean = rel.replace('\\', "/");
-                let on_disk = data_dir.is_some_and(|dir| dir.join(&clean).exists());
-                if !on_disk && !crate::mod_files::exists(&clean) {
+                let Some(safe_rel) = safe_join(Path::new(""), rel) else {
+                    return false;
+                };
+                let on_disk = data_dir.is_some_and(|dir| dir.join(&safe_rel).exists());
+                let vfs_rel = safe_rel.to_string_lossy().replace('\\', "/");
+                if !on_disk && !crate::mod_files::exists(&vfs_rel) {
                     return false;
                 }
             }
@@ -599,18 +604,37 @@ fn resolve_form(g: &Game<'_>, spec: &str) -> Option<FormId> {
     u32::from_str_radix(s.trim_start_matches("0x"), 16).ok().map(FormId)
 }
 
-fn ini_target_path(config_dir: &Path, save_file: Option<&str>, var: &McmJsonVar) -> Option<PathBuf> {
-    if let Some(p) = &var.ini_path {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return Some(config_dir.join(trimmed.replace('\\', "/")));
-        }
-    }
-    let sf = save_file?.trim();
-    if sf.is_empty() {
+/// Resolve a mod-supplied relative path strictly underneath `base`, refusing empty
+/// strings, NUL bytes, `.`, `..`, absolute/UNC paths, drive prefixes, alternate data
+/// streams (`:`), Windows device names, and trailing dots/spaces
+/// ([`crate::mod_files::on_disk`]) [design].
+fn safe_join(base: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.trim().is_empty() || rel.contains('\0') {
         return None;
     }
-    Some(config_dir.join(sf.replace('\\', "/")))
+    let joined = crate::mod_files::on_disk(base, rel)?;
+    (joined != base).then_some(joined)
+}
+
+fn ini_target_path(config_dir: &Path, save_file: Option<&str>, var: &McmJsonVar) -> Option<PathBuf> {
+    if let Some(p) = &var.ini_path {
+        if !p.trim().is_empty() {
+            let safe = safe_join(config_dir, p);
+            if safe.is_none() {
+                tracing::warn!("native MCM JSON rejected unsafe iniPath {p:?}");
+            }
+            return safe;
+        }
+    }
+    let sf = save_file?;
+    if sf.trim().is_empty() {
+        return None;
+    }
+    let safe = safe_join(config_dir, sf);
+    if safe.is_none() {
+        tracing::warn!("native MCM JSON rejected unsafe saveFile {sf:?}");
+    }
+    safe
 }
 
 /// Parse all numeric `[Section]\nKey=Value` entries from an INI string into a
@@ -1060,5 +1084,73 @@ mod tests {
         assert_eq!(cache.read_f64(&ini_path, "Main:First"), Some(99.0));
         assert_eq!(cache.load_count(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_unsafe_save_file_and_ini_path_escapes() {
+        let base = Path::new("mcm-config-root");
+        let empty_var = McmJsonVar {
+            form: None,
+            aux_var: None,
+            key: 0,
+            config_ini: Some("Main:Val".into()),
+            ini_path: None,
+            global: None,
+            ui_trait: None,
+            num_var: None,
+            default: 0.0,
+        };
+
+        // Safe relative names (including subfolders with `/` or `\`) are accepted.
+        assert_eq!(
+            ini_target_path(base, Some("EFOV_Config.ini"), &empty_var),
+            Some(base.join("EFOV_Config.ini"))
+        );
+        assert_eq!(
+            ini_target_path(base, Some(r"sub\EFOV_Config.ini"), &empty_var),
+            Some(base.join("sub").join("EFOV_Config.ini"))
+        );
+
+        let unsafe_paths = [
+            "../../../escape.ini",
+            r"..\..\escape.ini",
+            "sub/../../escape.ini",
+            "..",
+            ".",
+            "./EFOV_Config.ini",
+            "/etc/passwd",
+            r"\Windows\win.ini",
+            r"\\server\share\x.ini",
+            r"\\?\C:\x.ini",
+            "C:/Windows/win.ini",
+            r"C:\Windows\win.ini",
+            "C:relative.ini",
+            "x.ini:stream",
+            "x\0.ini",
+            "NUL.ini",
+            "COM1.ini",
+            "trailing.",
+            "trailing ",
+            "",
+            "///",
+        ];
+
+        for bad in unsafe_paths {
+            assert_eq!(
+                ini_target_path(base, Some(bad), &empty_var),
+                None,
+                "saveFile {bad:?} should be rejected"
+            );
+            let mut bad_override = empty_var.clone();
+            bad_override.ini_path = Some(bad.into());
+            // Non-empty unsafe iniPath must fail closed instead of falling back to saveFile.
+            if !bad.trim().is_empty() {
+                assert_eq!(
+                    ini_target_path(base, Some("EFOV_Config.ini"), &bad_override),
+                    None,
+                    "iniPath {bad:?} should fail closed without falling back to saveFile"
+                );
+            }
+        }
     }
 }
