@@ -225,7 +225,14 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                     info!("co-op test guest: {name} goes straight back to the host at {}", r.host);
                     (Stack::guest_again(socks, me.clone(), r.host_key), r.host)
                 }),
-                None => Stack::join_online(&service, code, &name, &load_order, &edition, &password, me.clone()).map(|s| (s, stack::ONLINE_HOST)),
+                None => Stack::join_online(
+                    &service,
+                    code,
+                    &name,
+                    nvf_coop::online::GuestProfile { load_order_hash: &load_order, plugins: &[], edition: &edition },
+                    &password,
+                    me.clone(),
+                ).map(|s| (s, stack::ONLINE_HOST)),
             };
             let ((st, control), host_addr) = match made {
                 Ok(s) => s,
