@@ -18,13 +18,16 @@ use fnv_game::mcm_json::{
     requirements_met, write_option_value_cached, IniCache, McmJsonRequirement,
 };
 use fnv_game::mcm_shim::{
-    effective_mcm_mod_index, has_registered_legacy_mods, should_suppress_scriptrunner_file,
-    synthetic_form_sig, synthetic_global_value, synthetic_shim_active, synthetic_slot_occupied,
-    SYNTHETIC_MCM_MODS_LIST, SYNTHETIC_MCM_MOD_INDEX, SYNTHETIC_MCM_VERSION_GLOBAL,
+    effective_mcm_mod_index, has_registered_legacy_mods, real_mcm_mod_index,
+    should_suppress_quest, should_suppress_scriptrunner_file, synthetic_form_sig,
+    synthetic_global_value, synthetic_shim_active, synthetic_slot_occupied,
+    MCM_PLUGIN_NAME, SYNTHETIC_MCM_MODS_LIST, SYNTHETIC_MCM_MOD_INDEX,
+    SYNTHETIC_MCM_VERSION_GLOBAL,
 };
-use fnv_game::GameData;
+use fnv_game::{ui_loading, GameData};
 use fnv_script::FunctionTable;
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
+use fnv_ui::MemSource;
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 
@@ -498,4 +501,124 @@ fn native_mcm_json_invokes_post_change_udf_callback() {
     fnv_game::mcm_json::write_option_value(&mut g, None, opt, 1.0, None);
     assert_eq!(g.ui_tree.get_float("StartMenu/MCM/_Value"), Some(1.0));
     assert_eq!(g.ui_tree.get_float("StartMenu/MCM/_Value1"), Some(77.0));
+}
+
+fn real_mcm_fixture() -> Fixture {
+    const MCM_QUEST: u32 = 0x0100_0810;
+    const MCM_SCRIPT: u32 = 0x0100_0910;
+    let mcm_source = "scn RealMcmProbeQuestScript\nshort iTicks\nBegin MenuMode 1013\n  set iTicks to iTicks + 1\nEnd\n";
+    let bytes = script(&[(0, None, st(0x7FFF, &le16(0)))]);
+    let mut subs = unit(1, &bytes, &[(1, "iTicks", 1)], &[]);
+    subs.push(sub(b"SCTX", mcm_source.as_bytes().to_vec()));
+    let scpt = record(
+        b"SCPT",
+        0,
+        MCM_SCRIPT & 0xFF_FFFF,
+        &[vec![sub(b"EDID", z("RealMcmProbeQuestScript"))], subs].concat(),
+    );
+    let data = sub(b"DATA", [vec![1u8, 0, 0, 0], 0.01f32.to_le_bytes().to_vec()].concat());
+    let qust = record(
+        b"QUST",
+        0,
+        MCM_QUEST & 0xFF_FFFF,
+        &[
+            sub(b"EDID", z("RealMcmProbeQuest")),
+            sub(b"SCRI", (MCM_SCRIPT & 0xFF_FFFF).to_le_bytes().to_vec()),
+            data,
+        ],
+    );
+    let mcm_plugin = [tes4(), top(b"SCPT", &scpt), top(b"QUST", &qust)].concat();
+    let plugins = vec![
+        Plugin::parse(&tes4(), "Base.esm".into()).unwrap(),
+        Plugin::parse(&mcm_plugin, MCM_PLUGIN_NAME.into()).unwrap(),
+    ];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, FunctionTable::load(&p).unwrap(), &j, &refs);
+    Fixture { data, forms, refs }
+}
+
+fn external_mcm_ui_files() -> MemSource {
+    MemSource::default()
+        .with(
+            "menus\\options\\start_menu.xml",
+            r#"<menu name="StartMenu"><class>&StartMenu;</class><include src="includes_StartMenu.xml"/></menu>"#,
+        )
+        .with("menus\\prefabs\\includes_StartMenu.xml", r#"<include src="MCM\MCM.xml"/>"#)
+        .with(
+            "menus\\prefabs\\MCM\\MCM.xml",
+            r#"<rect name="MCM"><visible>1</visible><rect name="ExternalBanner"><visible>1</visible></rect></rect>"#,
+        )
+}
+
+#[test]
+fn real_mcm_xml_is_preserved_when_off_and_unloaded_when_on() {
+    let f = real_mcm_fixture();
+    let mcm_quest = FormId(0x0100_0810);
+    let key = InstKey::Quest { quest: mcm_quest };
+    let paths = || vec!["menus\\options\\start_menu.xml".to_string()];
+
+    // native_mcm = false (default): external StartMenu/MCM stays intact and visible,
+    // real MCM quest runs, and MCM Extender runner files are not suppressed.
+    let mut g_off = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    g_off.new_game();
+    g_off.menu = Some(menus::START);
+    ui_loading::load(&mut g_off, Box::new(external_mcm_ui_files()), paths());
+    ui_loading::sync(&mut g_off, true, false);
+    assert_eq!(real_mcm_mod_index(&g_off), Some(1));
+    assert_eq!(effective_mcm_mod_index(&g_off), Some(1));
+    assert!(!synthetic_shim_active(&g_off));
+    assert!(!should_suppress_quest(&g_off, mcm_quest));
+    assert!(!should_suppress_scriptrunner_file(g_off.cfg.native_mcm, "nvse/plugins/scripts/gr_mcmextender.txt"));
+    assert_eq!(g_off.ui_tree.get_float("StartMenu/MCM/visible"), Some(1.0));
+    assert!(g_off.ui_tree.get_float("StartMenu/MCM/_nvf_virtual_mcm").is_none());
+    assert!(g_off.ui_tree.find_tile("StartMenu/MCM/ExternalBanner").is_some());
+    g_off.frames(2);
+    assert!(g_off.var(key, 1).num() > 0.0);
+
+    // native_mcm = true: external StartMenu/MCM is unloaded and replaced by exactly one
+    // hidden virtual 19-child StartMenu/MCM tree, real MCM quest and runner scripts are
+    // suppressed, and the real plugin's FormID/index remain preserved.
+    let cfg_on = GameConfig { native_mcm: true, ..GameConfig::default() };
+    let mut g_on = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg_on);
+    g_on.new_game();
+    g_on.menu = Some(menus::START);
+    ui_loading::load(&mut g_on, Box::new(external_mcm_ui_files()), paths());
+    ui_loading::sync(&mut g_on, true, false);
+    assert_eq!(real_mcm_mod_index(&g_on), Some(1));
+    assert_eq!(effective_mcm_mod_index(&g_on), Some(1));
+    assert!(!synthetic_shim_active(&g_on));
+    assert!(should_suppress_quest(&g_on, mcm_quest));
+    assert!(should_suppress_scriptrunner_file(g_on.cfg.native_mcm, "nvse/plugins/scripts/gr_mcmextender.txt"));
+
+    let start = g_on.ui_tree.menu("StartMenu").expect("StartMenu loaded");
+    let live_mcm: Vec<_> = g_on
+        .ui_tree
+        .tile(start)
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| g_on.ui_tree.is_live(c) && g_on.ui_tree.tile(c).name.eq_ignore_ascii_case("MCM"))
+        .collect();
+    assert_eq!(live_mcm.len(), 1);
+    let mcm = live_mcm[0];
+    assert_eq!(g_on.ui_tree.get_float("StartMenu/MCM/_nvf_virtual_mcm"), Some(1.0));
+    assert_eq!(g_on.ui_tree.get_float("StartMenu/MCM/visible"), Some(0.0));
+    assert!(g_on.ui_tree.find_tile("StartMenu/MCM/ExternalBanner").is_none());
+    let children: Vec<String> = g_on
+        .ui_tree
+        .tile(mcm)
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| g_on.ui_tree.is_live(c))
+        .map(|c| g_on.ui_tree.tile(c).name.clone())
+        .collect();
+    assert_eq!(children, fnv_ui::mcm_virtual::MCM_CHILDREN);
+    g_on.frames(2);
+    assert_eq!(g_on.var(key, 1).num(), 0.0);
 }
