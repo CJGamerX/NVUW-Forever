@@ -130,14 +130,10 @@ pub struct OtherState {
     pub lev_actors: HashMap<FormId, crate::nvse_leveled::LevList>,
     /// Generic*Form's changed lists, by (list code, form) (`Game::generic_list`).
     pub generic: HashMap<(i64, FormId), Vec<FormId>>,
-    /// Revision of the session's cached actor-effect lists (`jip8.actor_effects` and
-    /// `generic`): raised by every insert into either ([`OtherState::splo_caches_changed`]).
-    pub(crate) splo_cache_rev: u64,
-    /// The (actor-effect source, spell) pairs `Game::record_base_spell` has already put
-    /// into every matching cached list, with the cache revision it did so at. Inserts are
-    /// the only writes that can add a matching list or drop the spell from one, so while
-    /// the revision is unchanged the walk over every cached list would find nothing to do.
-    pub(crate) splo_synced: HashMap<(FormId, FormId), u64>,
+    /// The keys of the session's cached actor-effect lists (`jip8.actor_effects`,
+    /// `generic` code 6) by the source they resolve to (`Game::note_splo_key`), so that
+    /// `Game::record_base_spell` visits the matching lists only.
+    pub(crate) splo_keys: crate::abilities::SploKeys,
     /// SetOwningFactionRequiredRank's ranks, by reference (over the record's XRNK), read
     /// through `Game::owner_rank` / `Game::ownership_in` and carried across same-run loads
     /// in `Game::Session`.
@@ -207,14 +203,6 @@ pub struct OtherState {
     pub jg9: crate::nvse_jg9::Jg9State,
     /// JohnnyGuitar batch 10's requests and switches for the engine (`nvse_jg10`).
     pub jg10: crate::nvse_jg10::Jg10State,
-}
-
-impl OtherState {
-    /// A list was inserted into `jip8.actor_effects` or `generic`: the next
-    /// `Game::record_base_spell` of any pair walks the cached lists again.
-    pub(crate) fn splo_caches_changed(&mut self) {
-        self.splo_cache_rev = self.splo_cache_rev.wrapping_add(1);
-    }
 }
 
 /// The bit of DisablePlayerControlsAltEx's flags for each control group, in the order of

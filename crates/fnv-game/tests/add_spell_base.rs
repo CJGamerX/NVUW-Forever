@@ -486,9 +486,10 @@ fn add_spell_syncs_cached_jip8_and_generic_base_spell_lists_in_same_session() {
     assert_eq!(n(&mut g, "GenericGetForm 6 TemplatedNpc 1"), f64::from(BUFF_ABILITY));
 }
 
-/// AddSpell given again skips the walk over the cached lists only while no list was
-/// inserted since: a RemoveBaseEffectListEffect after the first sync rewrites the cached
-/// list without the spell, and the next AddSpell puts it back as before.
+/// The cached lists found through their index by source take AddSpell's spell as the walk
+/// over every cached list did: given again, listed once; a RemoveBaseEffectListEffect
+/// after it rewrites the cached list without the spell, and the next AddSpell puts it
+/// back; a list cached after it takes it too.
 #[test]
 fn add_spell_again_after_a_cached_list_lost_the_spell_puts_it_back() {
     let f = fixture();

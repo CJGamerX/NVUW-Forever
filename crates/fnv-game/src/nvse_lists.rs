@@ -123,7 +123,9 @@ impl Game<'_> {
             }
             _ => {
                 self.other.generic.insert((code, target), list);
-                self.other.splo_caches_changed();
+                if code == 6 {
+                    self.note_splo_key(target);
+                }
             }
         }
     }
