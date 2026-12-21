@@ -3811,9 +3811,10 @@ pub(crate) fn run_scripts(
                 // either, but the player is put there (#8915: `player.SetPos y` by 13 units
                 // was dropped, and the player stayed outside the trigger it was moved into).
                 let near = if t.destination(*location) == *location { feet.map_or(NearMove::Far, |f| near_move(f, t.feet)) } else { NearMove::Far };
-                // NVU-F local change 9: a lift within a step is made exactly ([`climbs`]).
+                // NVU-F local change 9: a lift within a step is made exactly ([`climbs`]);
+                // change 47: and is not settled back onto the floor it left.
                 let climb = near != NearMove::Far && door.is_none() && feet.is_some_and(|f| climbs(f, t.feet));
-                if climb && phys.nudge_player(t.feet) {
+                if climb && phys.lift_player(t.feet) {
                     debug!("script: the player is lifted by a script where they stand, to {:?}", t.feet);
                 } else if near == NearMove::Here {
                     info!("script: the player is moved to where they stand ({:?}); no travel", t.feet);

@@ -5,7 +5,7 @@ made on `fed199e` (2026-12-11) and changes 8 to 33 on `82dd533` (2026-12-13, the
 version 0.9.2); both were moved over (see "Moved to the nightly" and "Moved to 0.10.0"
 below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 44 on `35e88d78f`
 (see "Moved to 0.10.1 at 20e437a6d"). Changes 45 and 46 were made on `20e437a6d`
-(2026-12-20).
+(2026-12-20), and changes 47 to 49 on `17d82951d` (2026-12-21).
 
 Each change gets a number and four things: what was changed (with the file and function),
 why, the evidence (tagged `[documented]`, `[observed]` or `[hypothesis]`, as the charter
@@ -2607,6 +2607,119 @@ loses an arm drops its weapon).
 - Only for skeletons with a `locomotion\hurt\` folder of their own (people, 30 creature
   folders), as for any limp.
 
+### 47. A script's lift of the player off a built floor holds
+
+**What.**
+
+- `crates/fnv-phys/src/character.rs`: `Character::lifted_for`, `SCRIPT_LIFT_SECS` (0.25 s),
+  `PhysWorld::lift_character` and `plan_sweeps`. A lift a script makes holds for a quarter
+  second: until then the step treats the character as launched. It is not on walkable
+  ground, it is not settled back onto the support it was lifted off, and the walked-off
+  landing does not pull it down. It falls from where the script put it under gravity
+  alone. `place_character` clears the hold.
+- `engine/nvf-play/src/phys.rs` (`PhysState::lift_player`) and `engine/nvf-play/src/script.rs`
+  (the travel effects in `run_scripts`): change 9's lift within a step (`climbs`) goes
+  through `lift_player` instead of `nudge_player`. Other near moves, and the rides, are as
+  they were.
+
+**Why.** The owner's reports (2026-12-20): "make climbing work again, it's not working
+now", then "Climbing ... is nonfunctional or partially functional now". The step settles a
+character that is within `step_height` of walkable ground under it down onto that ground
+(the landing rule of physics.md §6.2 and the walked-off landing of §6.4.2). The Climbing
+mod lifts the player 2.5 units a call. Off a built floor (a static collider) that lift is
+inside the settle's reach, so the next step put the player back on the floor, and the climb
+never rose there. A launch (#8100) and a tether already skip the settle; a script's lift
+now does too.
+
+**Evidence.**
+
+- [observed] `fnv-phys`'s `a_script_lift_off_a_static_floor_holds` (2026-12-21): a
+  character walking into a wall on a static floor and placed 2.5 units higher each frame
+  for ten frames rose less than 0.1; lifted with `lift_character`, it rose more than 20,
+  and back on the floor within 0.1 two seconds later.
+- [observed] The owner's Linux play log of 2026-12-21 (04:00, the Climbing mod held
+  against a wall): each lift came back at the same height.
+- [hypothesis] Over terrain the settle reaches less far (the terrain's own contact shell),
+  so the same lift held there: the climb worked in some places and not in others.
+
+**Known limits.** Not yet played. The quarter second is a design value: a script that
+lifts less often than four times a second falls between its lifts.
+
+**Checked.** `fnv-phys` `a_script_lift_off_a_static_floor_holds` (lifted against placed);
+`nvf-play` `climb_tests::a_small_lift_is_made_exactly_and_other_moves_are_not`,
+`phys::tests::a_scripts_steps_up_each_frame_climb_ahead` and the `near_move_tests`.
+
+### 48. A Sprint press with the Global Toggle off says which switch
+
+**What.** `engine/nvf-play/src/control.rs` (`PlayerControl::sprint_held_off`,
+`read_stance`): the Sprint control held while Sprint cannot act (its own switch or the
+Global Toggle off). `engine/nvf-play/src/sprint.rs` (`switched_off_press`,
+`SwitchedOffPresses`, `update`): a new press of it logs `sprint: pressed but switched off
+(the Global Toggle is off)` or `(Sprint is switched off)`, once a press. The run's first
+such press also puts a corner message saying which switch to turn on, in NVF Features >
+Advanced Movement. With no key bound to Sprint nothing is pressed and nothing is said.
+
+**Why.** The owner's report (2026-12-20): sprint "is nonfunctional or partially
+functional now", and Classic Fallout Weapons Remastered's guns "just are static and don't
+move at all". Both had one cause, which nothing on screen named: the Global Toggle was off
+in the saved settings. With it off, Sprint, Weapon Inertia (the gun's sway and turn lag),
+Camera Motion (the bob) and Advanced Recoil all stand still, "as in the original" (the
+row's own note). The Sprint key was bound and greyed, and a press did nothing and logged
+nothing (`update` returns at once with the switch off).
+
+**Evidence.**
+
+- [observed] Every Linux run of 2026-12-20/21 (`230818` to `035758`) and both of a second
+  player's runs (0.10.0, Windows) start with `advanced movement: Global Toggle off,
+  Movement Inertia on, ... Sprint on`, and `controls: Sprint off; Sprint's key Left Shift,
+  Run's X`. Not one `sprint:` line follows. The end-of-run body summaries read "arms last
+  moved by Weapon Inertia never", "deepest bob 0.00" and "most gun recoil back 0.00".
+- [observed] The owner's Linux settings file had `advanced-movement=0` already in its
+  backup of 2026-12-19. No code, preset or dist file writes it.
+- [observed] In run `044050` the owner switched the Global Toggle on at 04:41:18: sprints
+  started and ended from then on, and the Windows runs, with it on, show a turn lag of
+  about 4.8 degrees, a bob of 1.17 and gun recoil of 0.88 to 1.26.
+
+**Known limits.** The weapons stand still with the Global Toggle off by design; this only
+says why Sprint does nothing. The note is once a run, so a player who turned the toggle off
+on purpose sees it once.
+
+**Checked.** `nvf-play` `sprint::tests::a_switched_off_press_says_which_switch_and_notes_it_once_a_run`.
+
+### 49. X on the ITEMS page that opens no mod menu says why
+
+**What.** `engine/nvf-play/src/pipboy/item_mod.rs` (`NoOffer`, `offer_or_why`,
+`current_or_why`, `keys`): when X or the Mod button opens no mod menu, the log says why:
+`pipboy mod: nothing to mod on "<row>": <reason>`. The reasons are: no row is selected,
+the row is a folder, not a weapon, the weapon's record names no mod in any slot, or no
+carried unit is at the row's condition with its mods. `offer` and `current` are the same
+as before. `tools/smoke/scenarios/23330-tiles-pipboy-mod-x-key.toml`: the real X key on the
+page drawn from its file.
+
+**Why.** The owner's report (2026-12-20): "can't mod any weapons"; X and the Mod button
+"do nothing". Not one log of the owner's or a second player's runs has an X press reaching a
+moddable weapon (`tiles: clicked ... IM_ModButton ... by key X`) or a `pipboy mod:` line,
+and nothing said what an X press found.
+
+**Evidence.**
+
+- [observed] A scratch smoke run of the new scenario's steps on the masters (2026-12-21,
+  the tiled InventoryMenu and the hand-built page): X on the 10mm Pistol clicks
+  `IM_ModButton` and opens the menu on the weapon with its extended magazines.
+- [observed] `fnvtool combat weapon` over the owner's 400 plugins: the 9mm Pistol, Service
+  Rifle and Classic Fallout Weapons Remastered's Desert Eagle, AK-112 and P90 have mod
+  slots; the Laser Pistol (`WeapLaserPistol`) has none, since Gun Runners' Arsenal adds its
+  mods to a laser pistol record of its own (`NVDLC05WeapLaserPistolCustom`). The weapons
+  the owner held most (the Sturdy Caravan Shotgun, the Weathered 10mm Pistol, the Laser
+  Pistol) are among those with no slots, where the original's Mod button is dim too
+  (weapon-mods.md §4).
+
+**Known limits.** No code fault was found: this makes the next report tell which reason
+held. Whether the owner's X presses were all on weapons without slots is not known.
+
+**Checked.** `nvf-play` `pipboy::item_mod::tests::no_offer_says_why`; the smoke scenario
+`tiles-pipboy-mod-x-key`.
+
 ## Moved to the nightly (2026-12-13)
 
 The base moved from `fed199e` (2026-12-11) to upstream `main` at `82dd533` (2026-12-13,
@@ -3054,3 +3167,37 @@ runs the tests:
   `tools/new-vegas-uncut/` (20:56 and 21:07 CST, the Windows zip with it).
 - Not done: playing. Whether the crawl and the armed limp look right, and how an armed
   NPC with a leg gone moves in a fight, has to be seen in the game.
+
+## Changes 47 to 49, checked (2026-12-21, Linux)
+
+With changes 1 to 49 in place on upstream `main` `20e437a6d`, in release, as upstream's CI
+runs the tests. Every tracked file was touched first: the upstream split branches had been
+built in the same target folders, and cargo hashes a workspace's crates by their path in
+the workspace, so the fork's older files had looked fresh against upstream's builds (the
+first root run linked upstream's `fnv-esm` into the fork's `fnv-game` and did not compile).
+The split branches now build in a target folder of their own.
+
+- The new tests pass: `fnv-phys` `a_script_lift_off_a_static_floor_holds` (change 47),
+  `nvf-play` `sprint::tests::a_switched_off_press_says_which_switch_and_notes_it_once_a_run`
+  (change 48) and `pipboy::item_mod::tests::no_offer_says_why` (change 49), with the
+  `climb`, `near_move`, `lift`, `sprint`, `item_mod`, `control::`, `stance`,
+  `tiles::inventory_menu` and `maintenance_touch` tests around them (229 and 32 passed).
+- Root workspace: 7,293 passed (30 ignored), 0 failed. Clippy with `-D warnings`: clean.
+- `nvforever`'s library: 5,616 passed (5 ignored). `nvf-play`'s library, with its test
+  features: 4,889 passed (9 ignored).
+- The engine workspace's own tests: 1,297 pass (5 ignored), and one fails, upstream's:
+  `nvf-coop`'s feature 7759 has no name. Upstream fixed it on `main` (#9335), after this
+  base. Engine clippy with `-D warnings`: clean, but for the vendored `gilrs`'s two
+  warnings.
+- Upstream CI's Python self-tests (codemod_wasm 10, parity-lab 66, capture 506, smoke 322
+  with 5 skipped, stress 113 with 2 skipped, profile 12, codemods 17, release 107) and
+  `tools/smoke verify` (2,440 scenarios, scenario 23330 among them): fine.
+- Mutation checks, four in two builds, each file put back byte for byte afterwards:
+  - change 47: the settle without `!lifted`, and a lift that sets no hold. Each fails
+    `a_script_lift_off_a_static_floor_holds`.
+  - change 48: a press counted every frame it is held (no press edge). The Sprint test
+    fails ("held on: said once").
+  - change 49: a weapon with no mod slots answered as a unit gone. `no_offer_says_why`
+    fails.
+- Not done: playing. The climb off a built floor, and the two notes, have to be seen in
+  the game; the smoke scenario 23330 runs the X key through the tiled InventoryMenu.
