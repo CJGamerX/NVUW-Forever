@@ -486,6 +486,38 @@ fn add_spell_syncs_cached_jip8_and_generic_base_spell_lists_in_same_session() {
     assert_eq!(n(&mut g, "GenericGetForm 6 TemplatedNpc 1"), f64::from(BUFF_ABILITY));
 }
 
+/// AddSpell given again skips the walk over the cached lists only while no list was
+/// inserted since: a RemoveBaseEffectListEffect after the first sync rewrites the cached
+/// list without the spell, and the next AddSpell puts it back as before.
+#[test]
+fn add_spell_again_after_a_cached_list_lost_the_spell_puts_it_back() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "AddBaseEffectListEffect ExtraAbility SharedNpc");
+    q(&mut g, "GenericAddForm 6 TemplatedNpc ExtraAbility 0");
+
+    for _ in 0..3 {
+        q(&mut g, "RefA.AddSpell BuffAbility");
+        q(&mut g, "TmplRefA.AddSpell BuffAbility");
+    }
+    assert_eq!(n(&mut g, "GetNumActorEffects SharedNpc"), 2.0, "given three times, listed once");
+    assert_eq!(n(&mut g, "GenericGetForm 6 TemplatedNpc 1"), f64::from(BUFF_ABILITY));
+
+    q(&mut g, "RemoveBaseEffectListEffect BuffAbility SharedNpc");
+    assert_eq!(n(&mut g, "GetNumActorEffects SharedNpc"), 1.0, "the cached list lost it");
+    q(&mut g, "RefA.AddSpell BuffAbility");
+    assert_eq!(n(&mut g, "GetNumActorEffects SharedNpc"), 2.0, "the next AddSpell walks the lists again");
+    assert_eq!(n(&mut g, "GetNthActorEffect 1 SharedNpc"), f64::from(BUFF_ABILITY));
+
+    // A list inserted after the pair was synced is built with the base's added spells.
+    q(&mut g, "GenericAddForm 6 SharedNpc ExtraAbility 0");
+    q(&mut g, "RefA.AddSpell BuffAbility");
+    assert_eq!(
+        q(&mut g, "let aSpells := GetBaseSpellListSpells SharedNpc\nSetFunctionValue (ar_Size aSpells)"),
+        XVal::Num(2.0)
+    );
+}
+
 #[test]
 fn add_spell_add_spell_ns_and_remove_spell_return_the_observed_codes() {
     // #4615 (`w6d12_01_addspell_addspellns_removespell_returns_and_pools`):

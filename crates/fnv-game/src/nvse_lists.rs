@@ -123,6 +123,7 @@ impl Game<'_> {
             }
             _ => {
                 self.other.generic.insert((code, target), list);
+                self.other.splo_caches_changed();
             }
         }
     }

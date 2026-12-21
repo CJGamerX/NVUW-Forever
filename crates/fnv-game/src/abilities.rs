@@ -206,10 +206,21 @@ impl Game<'_> {
     /// Persist `spell` (`SPEL`) into `FormChanges::base_spells[src]` (deduplicated) and
     /// keep any cached session SPLO lists (`other.jip8.actor_effects`, `other.generic[(6, ..)]`)
     /// resolving to `src` synchronized in the same session.
+    ///
+    /// The walk over the cached lists is skipped when this pair was already put into them
+    /// and no list was inserted since (`OtherState::splo_synced`): only an insert can add a
+    /// list that resolves to `src` or drop `spell` from one, so the walk would change
+    /// nothing. A mod that gives one spell again and again (an ability handed out to every
+    /// actor in range by a quest script) walked every cached list each time: 2.3 ms a call,
+    /// 2.2 s over the first 30 s of a 250-plugin load order [observed: Tracy, 950 calls].
     pub(crate) fn record_base_spell(&mut self, src: FormId, spell: FormId) {
         let list = self.forms.base_spells.entry(src).or_default();
         if !list.contains(&spell) {
             list.push(spell);
+        }
+        let rev = self.other.splo_cache_rev;
+        if self.other.splo_synced.insert((src, spell), rev) == Some(rev) {
+            return;
         }
         let matching_jip8: Vec<FormId> = self
             .other

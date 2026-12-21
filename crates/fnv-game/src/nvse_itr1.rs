@@ -776,6 +776,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             };
             if done {
                 g.other.generic.insert((1, race), list);
+                g.other.splo_caches_changed();
             }
             yes(done)
         }
