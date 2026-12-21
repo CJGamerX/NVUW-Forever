@@ -3337,6 +3337,8 @@ name = "Português (Brasil)"
 # [#5956] Lines the other shipped files have and this one lacked, added when main was merged on 2026-12-14.
 "Actors behind world doors" = "Personagens além de portas entre mundos"
 "Persistent actors behind a load door into a child worldspace start their routines before you enter. Not confirmed in the original game." = "Deixa personagens persistentes além de uma porta de carregamento para um espaço-mundo filho começarem suas rotinas antes de você entrar. Este gatilho de porta não foi confirmado no jogo original."
+"Lie down in beds" = "Deitar nas camas"
+"On: using a bed lays you down on it before the Sleep menu opens. Off: the Sleep menu opens at once, as in the original." = "Ligado: usar uma cama deita você nela antes de o menu de dormir abrir. Desligado: o menu de dormir abre na hora, como no original."
 "Bilinear" = "Bilinear"
 "Match Hip-Fire Speed" = "Igualar velocidade sem mirar"
 "Match Hip-Fire Speed is on." = "Igualar velocidade sem mirar está ligado."
