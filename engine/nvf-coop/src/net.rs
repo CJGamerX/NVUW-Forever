@@ -5431,6 +5431,36 @@ mod tests {
         assert!(!seen[0].iter().any(|e| matches!(e, Event::Joined { .. })), "not a new guest: {:?}", seen[0]);
     }
 
+    /// A guest's game started again (a new process on a new socket) with its token takes its
+    /// slot over while the host still holds the last run's, not yet missed: no new guest and
+    /// no second slot. Split screen's player 2 hands over to a new run this way on a pick or a
+    /// load (`split::p2_token` in nvforever). The same game with a new token is a new guest
+    /// in the next slot, what player 2 got before.
+    #[test]
+    fn a_guests_next_run_with_its_token_takes_the_held_slot() {
+        let (mut host, mut g, addr) = host_and(1);
+        let mut a = g.pop().unwrap();
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        a.set_state(state(1.0));
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[0].iter().any(|e| matches!(e, Event::State { .. })));
+        let id = a.id().unwrap();
+        let Role::Guest { token, .. } = a.role else { unreachable!() };
+
+        // The next run says Hello at once: the last run's slot is still held, not lost.
+        let mut next = Session::join(&[addr], 0, secret(), "G0", token).unwrap();
+        next.set_state(state(2.0));
+        let seen = run(&mut [&mut host, &mut next], &mut clock, step, |seen| seen[0].contains(&Event::State { id, state: state(2.0) }));
+        assert_eq!(next.id(), Some(id), "the held slot");
+        assert!(!seen[0].iter().any(|e| matches!(e, Event::Joined { .. } | Event::Lost(_))), "{:?}", seen[0]);
+        drop(a);
+
+        // A run with a token of its own is another guest.
+        let mut other = Session::join(&[addr], 0, secret(), "G0", token ^ 0x5555).unwrap();
+        run(&mut [&mut host, &mut next, &mut other], &mut clock, step, |seen| welcomed(&seen[2]));
+        assert_ne!(other.id(), Some(id));
+    }
+
     /// The host's game closed and started again (a new session on the same port, with
     /// the same lobby, knowing nobody) while a guest stayed in. The guest says Hello, is
     /// welcomed as the same player, and hears the new host's reliable items, and the new
