@@ -98,7 +98,7 @@ A file is a list of entries, or one entry; 59 files are empty. An entry's keys:
   ready and the Data folder's roots are set, under the loading screen
   (`Game::prefetch_anim_folders`); the first use takes it, or reads the folders itself
   when the roots changed since [design: read at the first use, the first play frame's
-  RefreshAnimData, it took 0.66-0.74 s of that frame with a 250-plugin list, #ISSUE].
+  RefreshAnimData, it took 0.61-0.74 s of that frame with a 250-plugin list, #9440].
 - **Folders by plugin and form (§1.1, #7670):** after the JSON files are parsed, each
   folder directly under `AnimGroupOverride` named as a loaded plugin (`.esm`, `.esp`,
   `.esl`, any case) is listed, and each folder in it whose name is one to eight hex
