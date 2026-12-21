@@ -60,7 +60,9 @@ Player 2's game says Hello with one token for every run in the lobby, a mix of t
 hands player 2 over to a new process on a new loopback port with no goodbye, and the host
 still holds the last run's slot then: with that token the new run takes the slot back. With
 a new token each run it was given the next slot, and player 2's game said it joined as player
-3 [observed: split screen with TTW, a pick from the Load page; design for the fix].
+3 [observed: split screen with TTW, a pick from the Load page; design for the fix]. The host still
+tells the new run from the last one by its new loopback port, a game started again
+(`Event::Restarted`), and forgets the last run's trades and duels [design].
 
 The lobby ends with split screen. It sits beside the network lobbies of
 docs/design/coop-networking.md (`crate::coop::connect`, the encrypted `nvf_coop::stack::Stack`):

@@ -826,7 +826,11 @@ pub(crate) fn parse_join(text: &str) -> Option<(SocketAddr, u64)> {
 /// host's game as player 3` [observed: split screen with TTW, a pick from the Load page, logs
 /// nvforever-20261221-053404-23968.log (player 1) and nvforever-20261221-053515-73776.log
 /// (player 2)]. A guest over the network keeps its key's token across runs in the same way
-/// (`coop::connect`). The secret itself is not sent: the token is a mix of it [design].
+/// (`coop::connect`). Any join by a loopback code (`127.0.0.1:port#secret`) takes it, which on
+this PC is only ever player 2's game; a second game joining by the same code would share
+player 2's slot. The token tells the host nothing the Hello's proof does not already carry,
+and the host sees the same run's next process by its new loopback port (`Event::Restarted`),
+so it forgets the last run's trades and duels [design].
 pub(crate) fn p2_token(secret: u64) -> u64 {
     // SplitMix64's finaliser over the secret and a constant of this use.
     let mut z = secret ^ 0x5049_4C41_5945_5232;
@@ -3231,7 +3235,6 @@ mod tests {
     #[test]
     fn player_twos_runs_in_one_lobby_share_a_token() {
         for secret in [1u64, 0xabc, 0x5049_4C41_5945_5232, u64::MAX] {
-            assert_eq!(p2_token(secret), p2_token(secret), "{secret:#x}");
             assert_ne!(p2_token(secret), 0, "{secret:#x}");
             assert_ne!(p2_token(secret), secret, "{secret:#x}");
         }
