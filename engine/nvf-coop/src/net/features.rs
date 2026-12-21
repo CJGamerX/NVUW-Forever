@@ -32,6 +32,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         7759 => Some("Enemy Health"),
         7760 => Some("Map Travel"),
         7761 => Some("Item Transfers"),
+        7762 => Some("Shared Loot"),
         7763 => Some("Blocking Sync"),
         7764 => Some("Projectile Flight Visuals"),
         7765 => Some("Impact Events"),
