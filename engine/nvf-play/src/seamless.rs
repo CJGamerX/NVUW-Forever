@@ -248,11 +248,16 @@ pub struct Crossing {
     /// The door stands ajar until the swap ([`Ajar`]): the `FadeAjar` transition (set by
     /// [`Staged::cross`] from the row).
     pub ajar: bool,
+    /// `Time::elapsed_secs` when its far side was first found staged and ready: at E
+    /// ([`Staged::cross`]) or the frame [`fade::run`] sees it; `None` while it is not.
+    /// Under a faded transition the black is full [`fade::FADE_QUICK`] after it at the
+    /// latest [design, #8227; the owner, 2026-12-20: a ready door's fade is quick].
+    pub ready_at: Option<f32>,
 }
 
 impl Crossing {
     fn new(link: DoorLink, mode: SwapMode, why: &'static str, now: f32) -> Crossing {
-        Crossing { link, mode, why, began: now, frames: 0, swapped: None, swap_frames: 0, drawn: None, late: None, most: (0, 0), told: 0.0, completed: false, transition: DoorTransition::Cut, ajar: false }
+        Crossing { link, mode, why, began: now, frames: 0, swapped: None, swap_frames: 0, drawn: None, late: None, most: (0, 0), told: 0.0, completed: false, transition: DoorTransition::Cut, ajar: false, ready_at: None }
     }
 
     /// Whether the screen is black for it: a held crossing, every crossing under a faded
@@ -350,7 +355,7 @@ impl Staged {
     pub fn cross(&mut self, link: DoorLink, now: f32) -> SwapMode {
         let mode = if self.ready_door(link.door) && self.seen.contains(&link.dest) { SwapMode::Cut } else { SwapMode::Held };
         let mut c = Crossing::new(link, mode, self.why_held(link.door, link.dest), now);
-        (c.transition, c.ajar) = (self.transition, self.transition.ajar());
+        (c.transition, c.ajar, c.ready_at) = (self.transition, self.transition.ajar(), self.ready_door(link.door).then_some(now));
         self.crossing = Some(c);
         mode
     }

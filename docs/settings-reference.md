@@ -3120,14 +3120,16 @@ graphics preset leaves the switch off. Enhanced turns it on.
   as before the row — a door whose far side is loaded ahead and drawn before takes you
   there at once in the next frame, and any other door fades to black over 0.18 s, stays
   black until the far side is in and drawn, then clears over 0.25 s. Fade: every door
-  fades to black and back, a cut too — the black rises over 0.18 s, the swap goes out at
-  full black once the far side is ready (an unready door waits longer, as under
-  Instant), and the black stays full until the place entered is drawn whole, then clears
-  over 0.25 s. Fade, door opens a little: the door used opens a crack first, over
-  0.45 s with the screen still clear; it swings outward, toward you, about 4 degrees
-  as one piece, whatever its model; then the black rises over 0.30 s and the swap goes
-  out at 0.65 s at the earliest; the door is closed again from the swap on, and nothing
-  else about it changes (not its open state, its body or the simulation). A door
+  fades to black and back, a cut too, and the fade lasts only as long as the loading
+  needs: the screen is fully black 0.10 s after the far side is ready at the latest (a
+  door loaded ahead: 0.10 s after you activate it), stays black until the place entered
+  is drawn whole, then clears over the time that took, 0.10 s to 0.25 s. Fade, door
+  opens a little: the door used opens a crack first, over 0.45 s with the screen still
+  clear; it swings outward, toward you, about 4 degrees as one piece, whatever its
+  model; the black starts at 0.35 s and is full 0.10 s after the far side is ready at
+  the latest (a door loaded ahead: at 0.45 s, as the door is open its little way), and
+  the swap goes out then at the earliest; the door is closed again from the swap on, and
+  nothing else about it changes (not its open state, its body or the simulation). A door
   with no bounds simply gets the fade, with no door motion. Under Fade and Fade, door
   opens a little the world waits from E until the black starts to clear, as behind a
   loading screen, so nobody shoots you during the fade. Doors already in view when the

@@ -207,18 +207,29 @@ the player picks another; the seamless-door scenarios keep their meaning [owner
 
 - **Instant**: exactly as above. A cut swaps in the next frame with no black; a held
   black uses `FADE_OUT`/`FADE_IN` as today. [design, #8227]
-- **Fade**: every crossing, a ready Cut too, fades. The black rises linearly from 0 at
-  E to full over `FADE_OUT` (0.18 s); the swap goes out at the first frame with
-  t ≥ `FADE_OUT` (t, real seconds since E) and the far side ready — a Held crossing
-  waits longer, as today. The black stays full from the swap until the place entered
-  is drawn (below), then clears over `FADE_IN` (0.25 s). [design, #8227]
+- **Fade**: every crossing, a ready Cut too, fades, and the black is up and gone in the
+  time the crossing needs, no longer [owner 2026-12-20: the fade covers the loading only,
+  and a ready door's is quick, not a set time]. Before the swap the screen takes the
+  blacker of two straight lines (`fade::faded_black`): one from 0 at E to full over
+  `FADE_OUT` (0.18 s), as a held black's, and one from the moment the far side is ready
+  (`Crossing.ready_at`: at E for a door staged ahead) to full over `FADE_QUICK`
+  (0.10 s). The swap goes out at the first frame with the screen full black
+  (`fade::earliest_swap`: `FADE_QUICK` after the far side is ready at the latest, and
+  never later than `FADE_OUT` after E) and the far side ready: a door staged ahead in
+  0.10 s, a Held crossing when its far side is in. The black stays full from the swap
+  until the place entered is drawn (below), then clears over `fade::clear_secs`: the
+  time the place took to be drawn after the swap, at least `FADE_QUICK` and at most
+  `FADE_IN` (0.25 s). A place drawn at once clears in 0.10 s; one that compiled shaders
+  for seconds, in 0.25 s. [design, #8227]
 - **Fade, door opens a little**: as Fade, and the door used stands ajar first. The door
   opens over `AJAR_SECS` (0.45 s, smoothstep: `fade::ajar_progress`) with the screen
-  still clear; only then does the black rise, linearly from `AJAR_FADE_FROM` (0.35 s)
-  over `AJAR_FADE_SECS` (0.30 s), so the door is seen opening before the screen goes dark
-  [owner 2026-12-15: the fade came before the door could be seen to open]; the swap
-  goes out at t ≥ 0.65 s (`AJAR_FADE_FROM` + `AJAR_FADE_SECS`) and the far side ready;
-  then as Fade. [design, #8227]
+  still clear, and the black starts no earlier than `AJAR_FADE_FROM` (0.35 s), so the
+  door is seen opening before the screen goes dark [owner 2026-12-15: the fade came
+  before the door could be seen to open]. From there the screen rises over
+  `AJAR_FADE_SECS` (0.30 s) while the far side is not ready; ready, it is full
+  `FADE_QUICK` after `AJAR_FADE_FROM` at the latest, at 0.45 s, as the door is open its
+  little way. The swap goes out then at the earliest and the far side ready; then as
+  Fade. [design, #8227]
 
 The ajar pose is cosmetic only [design, #8227]: every load door with bounds swings as
 one piece about the vertical edge of its opening (`Crossing.link.near`), outward, toward
@@ -313,6 +324,7 @@ and showed a rock face]
 | `NEARER` / `DWELL` | 0.75 / 0.5 s | seamless::stage |
 | `RAY_SLACK` | 64 | seamless::stage |
 | `FADE_OUT` / `FADE_IN` | 0.18 s / 0.25 s | seamless::fade |
+| `FADE_QUICK` | 0.10 s | seamless::fade |
 | `AJAR_SECS` | 0.45 s | seamless::fade |
 | `AJAR_FADE_FROM` / `AJAR_FADE_SECS` | 0.35 s / 0.30 s | seamless::fade |
 | `LEAF_ANGLE` | 0.07 rad (about 4°) | nvforever doors.rs |
@@ -323,7 +335,7 @@ and showed a rock face]
 | `MENU_FADE_Z` | 99 (under every menu, over the HUD) | seamless::fade |
 
 All [design, #5771]; `AJAR_SECS`, `AJAR_FADE_FROM`, `AJAR_FADE_SECS` and `LEAF_ANGLE` are
-[design, #8227].
+[design, #8227], and `FADE_QUICK` is [design, #8227; owner 2026-12-20].
 
 ## 7. Log
 
@@ -349,7 +361,10 @@ All [design, #5771]; `AJAR_SECS`, `AJAR_FADE_FROM`, `AJAR_FADE_SECS` and `LEAF_A
   pipelines <p> compiling, cells <c> streaming` (the most of each waited for; `with nothing
   to wait for` when none). Any crossing that faded uses the faded form, so a faded cut
   logs `…: faded (staged, ready and drawn before), black <ms> ms: <ms> ms to the swap,
-  then …`. [design, #8227]
+  then …`; under Fade and Fade, door opens a little the line goes on `, the black up over
+  <ms> ms and down over <ms> ms`: how long the black took by the rule
+  (`fade::earliest_swap`, `fade::clear_secs`), not by the clock. [design, #8227; owner
+  2026-12-20]
 - `seamless: door 0x… travels behind black (<why>)`; `seamless: door 0x…, activated by a
   script, crosses into <dest> (<Cut|Held>, <why>)`; `seamless: door 0x…, activated by a
   script, travels behind black`; `seamless: behind black for <destination>`;
@@ -411,10 +426,13 @@ All [design, #5771]; `AJAR_SECS`, `AJAR_FADE_FROM`, `AJAR_FADE_SECS` and `LEAF_A
 - Doors already drawn when the Door transition row is switched to Fade, door opens a
   little swing once their cell streams again; until then they stand as drawn.
   [design, #8227]
-- Fade and Fade, door opens a little add 0.18 s (Fade) or 0.65 s (door opens a little) to every ready crossing: that is
-  the price of the fade, owner-chosen. Instant keeps the zero. [design, #8227]
+- Fade adds `FADE_QUICK` (0.10 s) before the swap and `FADE_QUICK` to `FADE_IN` after
+  the place is drawn of every ready crossing; Fade, door opens a little 0.45 s before the
+  swap (its door opening) and the same after. That is the least a fade can be, no longer
+  a set 0.18 s and 0.25 s. Instant keeps the zero. [owner 2026-12-20; design, #8227]
 - The smoke scenarios `seamless-door-*` and `seamless-gate-*` check it in game, from the
   log and from frames of the black and the cuts. They bound a held black by the rule (the
-  swap no sooner than `FADE_OUT`) and by what it logs it waited for, not by wall time,
-  which other games running beside them stretch (`tools/smoke/scenarios/`). [design,
-  #5771]
+  swap no sooner than `FADE_OUT`), a faded crossing by the rule's times in its line (the
+  black up over `FADE_QUICK` for a far side ready at E, the swap no sooner) and each by
+  what it logs it waited for, not by wall time, which other games running beside them
+  stretch (`tools/smoke/scenarios/`). [design, #5771, #8227]
