@@ -74,6 +74,20 @@ pub fn joint_friction(max_friction: f32, havok_metres: f32) -> f32 {
     }
 }
 
+/// The friction force (N, rapier's units) on a prismatic joint's sliding axis whose stored
+/// friction is `max_friction`, on a ragdoll whose Havok unit is `havok_metres` metres: the
+/// stored value read as a force in kg·(Havok unit)/s², as [`joint_friction`] reads the
+/// angular one as a torque [hypothesis: nif.xml gives no unit; ragdoll.md, Prismatic]. 0 for
+/// a missing, negative or non-finite value.
+pub fn joint_slide_friction(max_friction: f32, havok_metres: f32) -> f32 {
+    let f = max_friction * havok_metres;
+    if f.is_finite() && f > 0.0 {
+        f
+    } else {
+        0.0
+    }
+}
+
 /// The damping (per second, on each body's linear and angular velocity, on top of its
 /// own) a settling ragdoll has at the end of its settle ([`PhysWorld::settle_ragdoll`])
 /// [design, 2026-11-11: raised along a settle of `T` seconds from 0 to this, free motion
@@ -449,7 +463,15 @@ pub fn joint(j: &RagdollJoint, s: f32, friction: bool) -> GenericJoint {
         }
     }
     if matches!(j.kind, JointKind::Prismatic { .. }) && !out.locked_axes.contains(JointAxesMask::LIN_X) {
-        out.set_motor_velocity(JointAxis::LinX, 0.0, JOINT_DAMPING);
+        // The sliding axis holds the constraint's friction as the angular axes do: a stiff
+        // motor capped at the friction force on an actor's ragdoll, damping otherwise.
+        let force = if friction { joint_slide_friction(j.max_friction, 7.0 * s) } else { 0.0 };
+        if force > 0.0 {
+            out.set_motor_velocity(JointAxis::LinX, 0.0, JOINT_FRICTION_STIFFNESS);
+            out.set_motor_max_force(JointAxis::LinX, force);
+        } else {
+            out.set_motor_velocity(JointAxis::LinX, 0.0, JOINT_DAMPING);
+        }
     }
     out
 }

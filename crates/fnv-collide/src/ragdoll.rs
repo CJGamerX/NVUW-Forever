@@ -290,8 +290,11 @@ pub fn ragdoll(file: &NifFile, dec: &Decoded) -> Ragdoll {
                     rotation_a,
                     sliding_b,
                     rotation_b,
-                    min_distance: min_distance * scales[a],
-                    max_distance: max_distance * scales[a],
+                    // Body b's unit: the limits are offsets along b's sliding axis, the
+                    // frame the joint measures them in (fnv-phys `joint`) [hypothesis: the
+                    // unit of a body pair of unequal scales is not documented].
+                    min_distance: min_distance * scales[b],
+                    max_distance: max_distance * scales[b],
                 },
                 k => k,
             };
@@ -467,8 +470,9 @@ impl Ragdoll {
                         rotation_a,
                         sliding_b,
                         rotation_b,
-                        min_distance: min_distance * ua,
-                        max_distance: max_distance * ua,
+                        // Body b's unit, as in `ragdoll` [hypothesis].
+                        min_distance: min_distance * ub,
+                        max_distance: max_distance * ub,
                     },
                     k => k,
                 };
@@ -837,8 +841,8 @@ mod tests {
                 rotation_a: X,
                 sliding_b: Z,
                 rotation_b: X,
-                min_distance: -7.0,
-                max_distance: 17.5,
+                min_distance: -3.5,
+                max_distance: 8.75,
             }
         );
         assert_eq!(
@@ -853,7 +857,7 @@ mod tests {
             }
         );
 
-        // Template application also scales min_distance and max_distance by body a's `unit`,
+        // Template application also scales min_distance and max_distance by body b's `unit`,
         // leaving 0..=0 at 0..=0.
         let mk_body = |name: &str, unit: f32| RagdollBody {
             object: CollisionObject {
@@ -918,7 +922,7 @@ mod tests {
         assert_eq!((applied.bones, applied.joints_replaced, applied.joints_added), (1, 2, 0));
         match target.joints[0].kind {
             JointKind::Prismatic { min_distance, max_distance, .. } => {
-                assert!((min_distance - (-4.2)).abs() < 1e-5 && (max_distance - 6.3).abs() < 1e-5, "{min_distance}, {max_distance}");
+                assert!((min_distance - (-2.8)).abs() < 1e-5 && (max_distance - 4.2).abs() < 1e-5, "{min_distance}, {max_distance}");
             }
             other => panic!("{other:?}"),
         }

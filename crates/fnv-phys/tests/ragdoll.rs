@@ -1642,3 +1642,25 @@ fn prismatic_edge_cases_equal_nonzero_inverted_degenerate_nonfinite() {
     }
     assert!(nodes(&w, 14).iter().all(|n| n.translation.iter().all(|v| v.is_finite())));
 }
+
+/// A prismatic joint's sliding axis holds the stored friction on an actor's ragdoll (a stiff
+/// motor capped at `max_friction` × 0.1 m × scale, N) and is damped on a placed object's or
+/// without stored friction, as the angular axes are.
+#[test]
+fn prismatic_sliding_axis_holds_the_stored_friction() {
+    use rapier3d::prelude::JointAxis;
+    let kind = JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: X, min_distance: -1.0, max_distance: 1.0 };
+    let lin_x = JointAxis::LinX as usize;
+    // Scale 2: a Havok unit is 0.2 m, so 100 is 20 N.
+    let j = joint(0, 1, [0.0; 3], [0.0; 3], kind);
+    let actor = fnv_phys::ragdoll::joint(&j, 2.0 / 70.0, true);
+    assert!((actor.motors[lin_x].max_force - 20.0).abs() < 1e-4, "{:?}", actor.motors[lin_x]);
+    assert_eq!(actor.motors[lin_x].damping, fnv_phys::ragdoll::JOINT_FRICTION_STIFFNESS);
+    let object = fnv_phys::ragdoll::joint(&j, 2.0 / 70.0, false);
+    assert_eq!(object.motors[lin_x].damping, fnv_phys::ragdoll::JOINT_DAMPING);
+    assert_eq!(object.motors[lin_x].max_force, f32::MAX);
+    let none = fnv_phys::ragdoll::joint(&RagdollJoint { max_friction: 0.0, ..j.clone() }, 2.0 / 70.0, true);
+    assert_eq!(none.motors[lin_x].damping, fnv_phys::ragdoll::JOINT_DAMPING);
+    assert_eq!(fnv_phys::ragdoll::joint_slide_friction(f32::NAN, 0.1), 0.0);
+    assert_eq!(fnv_phys::ragdoll::joint_slide_friction(-3.0, 0.1), 0.0);
+}
