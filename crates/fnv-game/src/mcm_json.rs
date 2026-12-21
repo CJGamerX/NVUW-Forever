@@ -76,12 +76,17 @@ impl Default for McmJsonScale {
     }
 }
 
+/// Maximum allowed `vars[].key` AuxVar array index accepted from untrusted JSON [design].
+/// Rejecting larger or non-integer values prevents unbounded `Vec::resize` allocations and
+/// `usize::MAX + 1` overflow panics when writing AuxVar arrays.
+pub const MAX_VAR_KEY_INDEX: usize = 256;
+
 /// A variable binding inside `options.<id>.vars[]` [hypothesis].
 #[derive(Clone, Debug, PartialEq)]
 pub struct McmJsonVar {
     /// Target form EditorID or hex FormID (used with `auxVar` / `numVar`).
     pub form: Option<String>,
-    /// JIP Auxiliary Variable name (e.g. `*_EFOV_FOVP1`).
+    /// JIP Auxiliary Variable name (e.g. `*_DemoMenu_Val1`).
     pub aux_var: Option<String>,
     /// Optional numeric index inside the AuxVar array (default 0).
     pub key: usize,
@@ -329,13 +334,26 @@ pub fn parse_mcm_json(json_text: &str, translations: &BTreeMap<String, String>) 
                     }
 
                     let mut vars = Vec::new();
+                    let mut invalid_var_key = false;
                     if let Some(arr) = opt_obj.get("vars").and_then(Json::as_array) {
                         for v in arr {
                             let Some(vo) = v.as_object() else { continue };
+                            let raw_key = json_f64_raw(vo.get("key"), 0.0);
+                            if !raw_key.is_finite()
+                                || raw_key < 0.0
+                                || raw_key.fract() != 0.0
+                                || raw_key > MAX_VAR_KEY_INDEX as f64
+                            {
+                                tracing::warn!(
+                                    "native MCM JSON skipping option {opt_id} ({title}) in {mod_name}: invalid vars[].key ({raw_key})"
+                                );
+                                invalid_var_key = true;
+                                break;
+                            }
                             vars.push(McmJsonVar {
                                 form: json_str(vo.get("form")),
                                 aux_var: json_str(vo.get("auxVar")),
-                                key: json_f64(vo.get("key"), 0.0).max(0.0) as usize,
+                                key: raw_key as usize,
                                 config_ini: json_str(vo.get("configINI")),
                                 ini_path: json_str(vo.get("iniPath")),
                                 global: json_str(vo.get("global")),
@@ -344,6 +362,9 @@ pub fn parse_mcm_json(json_text: &str, translations: &BTreeMap<String, String>) 
                                 default: json_f64(vo.get("default"), 0.0),
                             });
                         }
+                    }
+                    if invalid_var_key {
+                        continue;
                     }
 
                     let call = opt_obj.get("call").and_then(Json::as_object).and_then(|c| {
@@ -898,10 +919,21 @@ pub fn write_option_value_cached(
     for var in &opt.vars {
         if let (Some(form_s), Some(aux_name)) = (&var.form, &var.aux_var) {
             if let Some(fid) = resolve_form(g, form_s) {
+                let Some(needed_len) = var
+                    .key
+                    .checked_add(1)
+                    .filter(|_| var.key <= MAX_VAR_KEY_INDEX)
+                else {
+                    tracing::warn!(
+                        "native MCM JSON skipped out-of-range AuxVar key {} (max {MAX_VAR_KEY_INDEX})",
+                        var.key
+                    );
+                    continue;
+                };
                 let key = aux_name.to_ascii_lowercase();
                 let elems = g.ext.jip.aux.entry(fid.0).or_default().entry(key).or_default();
-                if elems.len() <= var.key {
-                    elems.resize(var.key + 1, XVal::Num(0.0));
+                if elems.len() < needed_len {
+                    elems.resize(needed_len, XVal::Num(0.0));
                 }
                 elems[var.key] = XVal::Num(value);
             }
@@ -935,63 +967,95 @@ mod tests {
     use super::*;
 
     const SAMPLE_JSON: &str = r#"{
-        "modName": "EFOV",
+        "modName": "DemoMenu",
         "displayName": "$modDisplayName",
         "description": "$modDescription",
-        "saveFile": "EFOV_Config.ini",
+        "saveFile": "DemoMenu_Config.ini",
         "requirements": [
             { "type": "dll", "file": "jip_nvse" },
-            { "type": "file", "file": "NVSE/plugins/scripts/ln_EFOV.txt" }
+            { "type": "file", "file": "NVSE/plugins/scripts/ln_DemoMenu.txt" }
         ],
         "submenus": {
             "1": {
-                "listTitle": "$FOV",
+                "listTitle": "$Section",
                 "pageTitle": "$modDisplayName",
                 "columns": 1,
                 "enable": 1,
                 "options": {
-                    "1": { "title": "$FOV", "type": 0, "enable": 1 },
+                    "1": { "title": "$Section", "type": 0, "enable": 1 },
                     "2": {
-                        "title": "$1stPersonFOV",
+                        "title": "$PrimaryAngle",
                         "type": 2,
                         "enable": 1,
-                        "mouse": "$1stPersonFOVMouse",
-                        "vars": [ { "form": "00000014", "auxVar": "*_EFOV_FOVP1", "key": 0, "configINI": "FOV:1stPerson", "default": 75 } ],
+                        "mouse": "$PrimaryAngleMouse",
+                        "vars": [ { "form": "00000014", "auxVar": "*_DemoMenu_Val1", "key": 0, "configINI": "View:Primary", "default": 75 } ],
                         "scale": { "valueDecimal": 0, "valueIncrement": 1, "valueMin": 10, "valueMax": 160 },
-                        "call": { "type": "file", "value": "EFOV/EFOV_Update.txt" }
+                        "call": { "type": "file", "value": "DemoMenu/DemoMenu_Update.txt" }
                     }
                 }
             }
         }
     }"#;
 
-    const SAMPLE_INI: &str = "[Translations]\n$modDisplayName=Enhanced FOV\n$modDescription=AIO FOV mod.\n$FOV=FOV\n$1stPersonFOV=1st Person\n$1stPersonFOVMouse=FOV in 1st person.\n";
+    const SAMPLE_INI: &str = "[Translations]\n$modDisplayName=Demo View Menu\n$modDescription=Synthetic test menu config.\n$Section=View\n$PrimaryAngle=Primary Angle\n$PrimaryAngleMouse=Synthetic primary view angle.\n";
 
     #[test]
     fn parses_mcm_extender_json_with_translations_and_ini_roundtrip() {
         let tr = parse_translation_ini(SAMPLE_INI);
         let parsed = parse_mcm_json(SAMPLE_JSON, &tr).expect("parse ok");
-        assert_eq!(parsed.mod_name, "EFOV");
-        assert_eq!(parsed.display_name, "Enhanced FOV");
-        assert_eq!(parsed.save_file.as_deref(), Some("EFOV_Config.ini"));
+        assert_eq!(parsed.mod_name, "DemoMenu");
+        assert_eq!(parsed.display_name, "Demo View Menu");
+        assert_eq!(parsed.save_file.as_deref(), Some("DemoMenu_Config.ini"));
         assert_eq!(parsed.requirements.len(), 2);
         assert_eq!(parsed.submenus.len(), 1);
         let opt = &parsed.submenus[0].options[1];
-        assert_eq!(opt.title, "1st Person");
-        assert_eq!(opt.mouse, "FOV in 1st person.");
+        assert_eq!(opt.title, "Primary Angle");
+        assert_eq!(opt.mouse, "Synthetic primary view angle.");
         assert_eq!(opt.kind, McmOptionType::ScaleInt);
         assert_eq!(opt.scale.as_ref().unwrap().max, 160.0);
-        assert_eq!(opt.call, Some(McmJsonCall::File("EFOV/EFOV_Update.txt".into())));
+        assert_eq!(opt.call, Some(McmJsonCall::File("DemoMenu/DemoMenu_Update.txt".into())));
 
         let tmp = std::env::temp_dir().join(format!("nvf-mcm-json-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        let ini_path = tmp.join("EFOV_Config.ini");
-        write_ini_f64(&ini_path, "FOV:1stPerson", 90.0, 0).unwrap();
-        assert_eq!(read_ini_f64(&ini_path, "FOV:1stPerson"), Some(90.0));
-        write_ini_f64(&ini_path, "FOV:1stPerson", 105.0, 0).unwrap();
-        assert_eq!(read_ini_f64(&ini_path, "FOV:1stPerson"), Some(105.0));
+        let ini_path = tmp.join("DemoMenu_Config.ini");
+        write_ini_f64(&ini_path, "View:Primary", 90.0, 0).unwrap();
+        assert_eq!(read_ini_f64(&ini_path, "View:Primary"), Some(90.0));
+        write_ini_f64(&ini_path, "View:Primary", 105.0, 0).unwrap();
+        assert_eq!(read_ini_f64(&ini_path, "View:Primary"), Some(105.0));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_out_of_range_or_invalid_var_keys() {
+        let json = format!(
+            r#"{{
+                "modName": "BadKeys",
+                "displayName": "Bad Keys",
+                "submenus": {{
+                    "1": {{
+                        "listTitle": "Test",
+                        "options": {{
+                            "1": {{ "title": "Huge1e12", "type": 2, "vars": [ {{ "auxVar": "*_Sample_K", "key": 1e12 }} ] }},
+                            "2": {{ "title": "Saturating1e30", "type": 2, "vars": [ {{ "auxVar": "*_Sample_K", "key": 1e30 }} ] }},
+                            "3": {{ "title": "Negative", "type": 2, "vars": [ {{ "auxVar": "*_Sample_K", "key": -1 }} ] }},
+                            "4": {{ "title": "Fractional", "type": 2, "vars": [ {{ "auxVar": "*_Sample_K", "key": 1.5 }} ] }},
+                            "5": {{ "title": "NaN", "type": 2, "vars": [ {{ "auxVar": "*_Sample_K", "key": "NaN" }} ] }},
+                            "6": {{ "title": "Inf", "type": 2, "vars": [ {{ "auxVar": "*_Sample_K", "key": "Infinity" }} ] }},
+                            "7": {{ "title": "AboveMax", "type": 2, "vars": [ {{ "auxVar": "*_Sample_K", "key": {} }} ] }},
+                            "8": {{ "title": "AtMax", "type": 2, "vars": [ {{ "auxVar": "*_Sample_K", "key": {} }} ] }}
+                        }}
+                    }}
+                }}
+            }}"#,
+            MAX_VAR_KEY_INDEX + 1,
+            MAX_VAR_KEY_INDEX
+        );
+        let parsed = parse_mcm_json(&json, &BTreeMap::new()).expect("mod parses while skipping bad options");
+        let opts = &parsed.submenus[0].options;
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].title, "AtMax");
+        assert_eq!(opts[0].vars[0].key, MAX_VAR_KEY_INDEX);
     }
 
     #[test]
@@ -1103,12 +1167,12 @@ mod tests {
 
         // Safe relative names (including subfolders with `/` or `\`) are accepted.
         assert_eq!(
-            ini_target_path(base, Some("EFOV_Config.ini"), &empty_var),
-            Some(base.join("EFOV_Config.ini"))
+            ini_target_path(base, Some("DemoMenu_Config.ini"), &empty_var),
+            Some(base.join("DemoMenu_Config.ini"))
         );
         assert_eq!(
-            ini_target_path(base, Some(r"sub\EFOV_Config.ini"), &empty_var),
-            Some(base.join("sub").join("EFOV_Config.ini"))
+            ini_target_path(base, Some(r"sub\DemoMenu_Config.ini"), &empty_var),
+            Some(base.join("sub").join("DemoMenu_Config.ini"))
         );
 
         let unsafe_paths = [
@@ -1117,7 +1181,7 @@ mod tests {
             "sub/../../escape.ini",
             "..",
             ".",
-            "./EFOV_Config.ini",
+            "./DemoMenu_Config.ini",
             "/etc/passwd",
             r"\Windows\win.ini",
             r"\\server\share\x.ini",
@@ -1146,7 +1210,7 @@ mod tests {
             // Non-empty unsafe iniPath must fail closed instead of falling back to saveFile.
             if !bad.trim().is_empty() {
                 assert_eq!(
-                    ini_target_path(base, Some("EFOV_Config.ini"), &bad_override),
+                    ini_target_path(base, Some("DemoMenu_Config.ini"), &bad_override),
                     None,
                     "iniPath {bad:?} should fail closed without falling back to saveFile"
                 );

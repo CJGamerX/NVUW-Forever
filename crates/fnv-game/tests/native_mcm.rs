@@ -15,7 +15,8 @@ use fnv_game::game::{menus, Game, GameConfig, InstKey, RunCtx};
 use fnv_game::mcm_driver::{McmDriver, McmOptionType};
 use fnv_game::mcm_json::{
     parse_mcm_json, parse_translation_ini, read_option_value, read_option_value_cached,
-    requirements_met, write_option_value_cached, IniCache, McmJsonRequirement,
+    requirements_met, write_option_value_cached, IniCache, McmJsonOption, McmJsonRequirement,
+    McmJsonVar, MAX_VAR_KEY_INDEX,
 };
 use fnv_game::mcm_shim::{
     effective_mcm_mod_index, has_registered_legacy_mods, real_mcm_mod_index,
@@ -345,22 +346,22 @@ fn native_mcm_json_binds_auxvar_uitrait_and_ini() {
     McmDriver::open(&mut g);
 
     let json = r#"{
-        "modName": "EFOV",
+        "modName": "DemoMenu",
         "displayName": "$name",
-        "saveFile": "EFOV_Config.ini",
+        "saveFile": "DemoMenu_Config.ini",
         "submenus": {
             "1": {
-                "listTitle": "FOV",
+                "listTitle": "View",
                 "options": {
                     "1": {
-                        "title": "$fov",
+                        "title": "$primary",
                         "type": 2,
                         "enable": 1,
                         "vars": [{
                             "form": "00000014",
-                            "auxVar": "*_EFOV_FOVP1",
+                            "auxVar": "*_DemoMenu_Val1",
                             "key": 0,
-                            "configINI": "FOV:1stPerson",
+                            "configINI": "View:Primary",
                             "uiTrait": "StartMenu/MCM/_Value",
                             "default": 75
                         }],
@@ -370,7 +371,7 @@ fn native_mcm_json_binds_auxvar_uitrait_and_ini() {
             }
         }
     }"#;
-    let tr: BTreeMap<String, String> = parse_translation_ini("$name=Enhanced FOV\n$fov=1st Person\n");
+    let tr: BTreeMap<String, String> = parse_translation_ini("$name=Demo View Menu\n$primary=Primary Angle\n");
     let m = parse_mcm_json(json, &tr).unwrap();
     let opt = &m.submenus[0].options[0];
     let tmp = std::env::temp_dir().join(format!("nvf-mcm-json-int-{}", std::process::id()));
@@ -385,8 +386,81 @@ fn native_mcm_json_binds_auxvar_uitrait_and_ini() {
     write_option_value_cached(&mut g, m.save_file.as_deref(), opt, 102.0, Some(&tmp), &mut cache);
     assert_eq!(read_option_value_cached(&g, m.save_file.as_deref(), opt, Some(&tmp), &mut cache), 102.0);
     assert_eq!(g.ui_tree.get_float("StartMenu/MCM/_Value"), Some(102.0));
-    assert!(tmp.join("EFOV_Config.ini").exists());
+    assert!(tmp.join("DemoMenu_Config.ini").exists());
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn native_mcm_json_rejects_and_guards_out_of_range_var_keys() {
+    let f = fixture();
+    let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
+    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
+    g.new_game();
+
+    let json = format!(
+        r#"{{
+            "modName": "SampleKeyBounds",
+            "displayName": "Sample Key Bounds",
+            "submenus": {{
+                "1": {{
+                    "listTitle": "Bounds",
+                    "options": {{
+                        "1": {{ "title": "Huge1e12", "type": 2, "vars": [{{ "form": "00000014", "auxVar": "*_Sample_B", "key": 1e12, "default": 1 }}] }},
+                        "2": {{ "title": "Saturating1e30", "type": 2, "vars": [{{ "form": "00000014", "auxVar": "*_Sample_B", "key": 1e30, "default": 2 }}] }},
+                        "3": {{ "title": "Negative", "type": 2, "vars": [{{ "form": "00000014", "auxVar": "*_Sample_B", "key": -1, "default": 3 }}] }},
+                        "4": {{ "title": "AboveMax", "type": 2, "vars": [{{ "form": "00000014", "auxVar": "*_Sample_B", "key": {}, "default": 4 }}] }},
+                        "5": {{ "title": "AtMax", "type": 2, "vars": [{{ "form": "00000014", "auxVar": "*_Sample_B", "key": {}, "default": 5 }}] }}
+                    }}
+                }}
+            }}
+        }}"#,
+        MAX_VAR_KEY_INDEX + 1,
+        MAX_VAR_KEY_INDEX
+    );
+    let m = parse_mcm_json(&json, &BTreeMap::new()).unwrap();
+    let opts = &m.submenus[0].options;
+    assert_eq!(opts.len(), 1);
+    assert_eq!(opts[0].title, "AtMax");
+
+    let mut cache = IniCache::default();
+    write_option_value_cached(&mut g, None, &opts[0], 42.0, None, &mut cache);
+    assert_eq!(read_option_value_cached(&g, None, &opts[0], None, &mut cache), 42.0);
+
+    // Direct writer guard: even bypassing parse_mcm_json with MAX_VAR_KEY_INDEX + 1 or usize::MAX
+    // must neither allocate nor panic.
+    for bad_key in [MAX_VAR_KEY_INDEX + 1, usize::MAX] {
+        let bad_opt = McmJsonOption {
+            id: 99,
+            title: "DirectBad".into(),
+            mouse: String::new(),
+            kind: McmOptionType::ScaleInt,
+            enabled: true,
+            indent: 0,
+            suffix: String::new(),
+            scale: None,
+            strings: Vec::new(),
+            vars: vec![McmJsonVar {
+                form: Some("00000014".into()),
+                aux_var: Some("*_Sample_Direct".into()),
+                key: bad_key,
+                config_ini: None,
+                ini_path: None,
+                global: None,
+                ui_trait: None,
+                num_var: None,
+                default: 9.0,
+            }],
+            call: None,
+        };
+        write_option_value_cached(&mut g, None, &bad_opt, 123.0, None, &mut cache);
+        assert!(g
+            .ext
+            .jip
+            .aux
+            .get(&0x14)
+            .and_then(|m| m.get("*_sample_direct"))
+            .is_none());
+    }
 }
 
 #[test]
