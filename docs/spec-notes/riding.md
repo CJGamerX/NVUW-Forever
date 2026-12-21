@@ -143,7 +143,12 @@ build under Proton).
   it died of a landing counted from the top of its flight, 2,362 units [observed: play log
   2026-12-15]. At full gravity the two measures agree.
 
-## 8. Not covered
+## 8. A vendor's stash from another plugin
+
+See barter-menu.md §5.2: Um Mounts III sells its mounts' deeds from a sack in Chet's store
+that Chet owns and that no faction, merchant container or script links to him.
+
+## 9. Not covered
 
 - A rider's own collision with the world while held is the mount's.
 - The cazador's climb is its script's own, 2 units a frame, so it is faster at a higher

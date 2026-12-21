@@ -819,6 +819,36 @@ fn barter_does_not_sell_from_an_unmoved_personally_owned_container() {
     assert!(!owned_stock(&w, can, stock, &[]).contains(&FormId(MOVED_BOX_REF)));
 }
 
+/// A container the merchant owns in its cell that another plugin
+/// put there is sold from (a mod's vendor stash: Um Mounts III's sack of mount deeds in
+/// Chet's store); one its own plugin put there is not, nor another plugin's it does not own,
+/// nor its stock twice.
+#[test]
+fn barter_sells_from_another_plugins_stash_of_its_own() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let (can, stock) = (FormId(CAN_REF), FormId(BOX_REF));
+    let added = |c: FormId, m: FormId| m == can && [OWNED_BOX_REF, FACTION_BOX_REF, BOX_REF].contains(&c.0);
+    assert_eq!(owned_stock_with(&w, can, stock, &[], added), vec![FormId(OWNED_BOX_REF)]);
+    assert!(owned_stock_with(&w, can, stock, &[], |_, _| false).is_empty());
+    // Its goods are in the merchant's column.
+    w.add_item(PLAYER, FormId(CAPS), 100).unwrap();
+    let mut m = MenuModel::open_barter(&mut w, can, stock, FormId(CAPS), 100.0, 0).unwrap();
+    let also = owned_stock_with(&w, can, stock, &[], added);
+    m.set_also_from(&mut w, also).unwrap();
+    assert!(names(m.list(Side::Container)).contains(&("tin can", 4)), "{:?}", names(m.list(Side::Container)));
+    // Which plugin each comes from: the load position of its own.
+    let origin = |f: FormId| match f.0 {
+        OWNED_BOX_REF => Some(7),
+        CAN_REF => Some(0),
+        _ => None,
+    };
+    assert!(another_plugin(origin, FormId(OWNED_BOX_REF), can));
+    assert!(!another_plugin(|_| Some(0), FormId(OWNED_BOX_REF), can));
+    assert!(!another_plugin(origin, FormId(0xFF00_0001), can), "made in play");
+    assert!(!another_plugin(origin, FormId(OWNED_BOX_REF), FormId(0xFF00_0002)), "a merchant made in play");
+}
+
 /// A moved chest still counts after a save and load: its cell now is in the saved
 /// reference state, its authored cell in the plugin (#6193).
 #[test]

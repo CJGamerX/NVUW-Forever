@@ -331,7 +331,12 @@ menus from their files: §8.
     the plugin places it in, that is, moved there by a script [hypothesis: this is how
     the original reaches Mick's chest, which no Allow Sell faction owns while he lives].
     The cell now is the reference's saved state and the placed cell is the plugin's, so
-    this holds after a save and load.
+    this holds after a save and load; or
+  - owned by the merchant and placed in its cell by another plugin than the merchant's
+    own: a FormID's top byte is its plugin's load position (`menu::model::another_plugin`)
+    [hypothesis: the original sells from a container its vendor owns in the vendor's
+    cell, below]. A container the merchant's own plugin placed there stays out, as #6193
+    decided.
   - Rows of the same units are one row, with the stock's.
   - Buying takes the stock's units first, then these containers', then owned loose items.
   - What the player sells goes into the stock, and the caps are the stock's.
