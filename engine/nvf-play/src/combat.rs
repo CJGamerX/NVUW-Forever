@@ -6700,7 +6700,8 @@ fn hit_actor_inner(
     // in its body-part data (BPTN), since several of a creature's parts can lower one
     // human limb's condition (#9476: a radscorpion's Stinger lowers the head's); an
     // NPC's, and a part without a name, by its limb condition.
-    let struck_part = rt.game.creature_part_name(target, info.location);
+    // Inside the world: the reference's base is read from it.
+    let struck_part = with_world(rt, sim, |rt| rt.game.creature_part_name(target, info.location));
     if mine && info.critical && !r.immune {
         let limb = struck_part.as_deref().or_else(|| r.limb.map(|(code, _)| limb_name(code))).filter(|_| rt.game.tweaks.crit_message_limb);
         rt.game.emit(critical_hit_note(&name, limb));

@@ -341,10 +341,12 @@ impl Game<'_> {
         Some(group.iter().find(|(s, _)| s == sub.as_bytes()).and_then(|(_, v)| v.as_str()).unwrap_or_default().to_string())
     }
 
-    /// The body-part data (PNAM) of creature `actor`'s base; `None` for an NPC, whose
-    /// parts come from its race [documented: xEdit CREA PNAM Body Part Data].
+    /// The body-part data (PNAM) of creature `actor`'s base: the creature its leveled
+    /// list picked for it, or its Model/Animation template's, for a placed one; `None` for
+    /// an NPC, whose parts come from its race [documented: xEdit CREA PNAM Body Part
+    /// Data; GECK wiki Category:NPC, Template Data, Model/Animation].
     pub fn creature_body_part_data(&self, actor: FormId) -> Option<FormId> {
-        let base = crate::functions::base_of(self, actor)?;
+        let base = self.source_following(actor, |d| d.template_model).map(|(id, _)| id).or_else(|| crate::functions::base_of(self, actor))?;
         match crate::nvse::record_value(self, base, "PNAM", "") {
             Some(XVal::Ref(b)) if self.data.sig(base) == Some(*b"CREA") => Some(FormId(b)),
             _ => None,
