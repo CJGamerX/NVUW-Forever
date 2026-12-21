@@ -261,8 +261,27 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
                     ui.set_trait(tile, "systemcolor", Value::Num(colour));
                 }
             }
-            // The rest of the box is code-made (§14.6): our own copies only, the paths
-            // `copies::write_prompt` fills.
+        }
+    }
+    // The need words are written when their text changes, not every frame: a script's
+    // SetUIString on one lasts until the HUD's own word changes [observed: the jip-probes
+    // set gaps1, "NVF one" then "NVF 2" read back in later steps, "H20" only after the
+    // probe wrote it; hypothesis: written on change, the stage changes not yet probed].
+    if let Some(hc) = ui.find_child_path(root, "HardcoreMode") {
+        for (name, word) in ["Dehydration", "Hunger", "Sleep", "Rads", "LMBs"].iter().zip(&texts.needs) {
+            if let Some(tile) = ui.find_child_path(hc, name) {
+                ui.write_changed(tile, "string", Value::Str(word.clone()));
+            }
+        }
+    }
+    copies::write_under(ui, root, shown, texts);
+    // The rest of the prompt box is code-made (§14.6): our own copies only, the paths
+    // `copies::write_prompt` fills. Coloured after `write_under`, so a copy made this
+    // frame draws in the prompt's colour from its first frame [design: maintainer's
+    // review of #9118].
+    if texts.prompt_verb.is_some() {
+        if let Some(info) = find_info(ui, root) {
+            let colour = if texts.target_crime { 2.0 } else { 1.0 };
             for path in [
                 "info_seperator",
                 "justify_left_text:0",
@@ -279,18 +298,6 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
             }
         }
     }
-    // The need words are written when their text changes, not every frame: a script's
-    // SetUIString on one lasts until the HUD's own word changes [observed: the jip-probes
-    // set gaps1, "NVF one" then "NVF 2" read back in later steps, "H20" only after the
-    // probe wrote it; hypothesis: written on change, the stage changes not yet probed].
-    if let Some(hc) = ui.find_child_path(root, "HardcoreMode") {
-        for (name, word) in ["Dehydration", "Hunger", "Sleep", "Rads", "LMBs"].iter().zip(&texts.needs) {
-            if let Some(tile) = ui.find_child_path(hc, name) {
-                ui.write_changed(tile, "string", Value::Str(word.clone()));
-            }
-        }
-    }
-    copies::write_under(ui, root, shown, texts);
 }
 
 /// Measures a text: font number (0 when absent) and string to its width in interface
