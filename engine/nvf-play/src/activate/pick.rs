@@ -65,6 +65,10 @@ pub enum Source {
     /// The ray picked a bed someone lies on, and the target is the sleeper
     /// ([`to_occupant`]); the distance is to the sleeper's body.
     Occupant,
+    /// A prompt a code mod shows for something that is not a reference (a mod vehicle's
+    /// seat or trunk, `crate::vehicle_prompt`): the mod handles the key itself, so
+    /// activation leaves it alone.
+    Mod,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
