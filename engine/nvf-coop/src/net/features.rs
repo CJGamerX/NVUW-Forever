@@ -38,6 +38,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         7766 => Some("Trap Sync"),
         7767 => Some("Table Games"),
         7779 => Some("Perk Triggers"),
+        8119 => Some("Friendly Fire Effects"),
         PARTY_GUEST_MENU => Some("Party Guest Menu"),
         CHAT => Some("Co-op Chat"),
         8167 => Some("Party Host Busy"),
