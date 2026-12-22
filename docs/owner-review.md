@@ -1066,6 +1066,27 @@ the bullet and note the ruling in the spec it links to.
 
 - **Co-op hosts whose skills already climbed from a guest's Skilled are not repaired (#8166).** The fix stops a Party-mode guest's traits being cast on the host's player, but a host save that already took the extra +5s keeps them; the save records them per ability (`ability_mods` under NVDLC03TraitSkilledAE, a trait the host does not hold). Chosen: no repair, since the original keeps Skilled's +5 after a plain RemovePerk and the record cannot tell the two apart. Ruled otherwise: on load, take back a held-by-no-perk ability's recorded mods for co-op hosts ([coop-quest-sync.md](design/coop-quest-sync.md), `crate::revision::take_back_trait_mods`).
 
+- **A mod that overlaps an NVForever feature: warn only, or make the player pick one (#8682).**
+  [design] With a known overlapping plugin enabled and its feature on (so far one entry: Just
+  Loot Menu in `JustAssortedMods.esp` against Quick Loot, from
+  [quick-loot.md](design/quick-loot.md) §2), the launcher's Mods page shows a line, the
+  feature's row on its Settings page carries a line under its note, and the game logs
+  `mod overlap (…)` at start. Both stay on; nothing is turned off. Proposed, not built: when
+  the launcher finds one, or the player turns the feature on with the mod enabled, ask which
+  to keep and turn the feature's row off (or leave the mod off) by their answer; the game
+  itself would never switch a mod off. Ruling for it adds that prompt in the launcher (and
+  the game's Settings page) from the same table, `nvf_settings_layout::mod_overlap`;
+  ruling against keeps the warnings.
+
+- **Blend meshes into ground is refused on RX 7000 and 9000 cards (#8607).** [design, #8607] A
+  stopgap: under Windows with AMD's driver 26.10.44 to 26.12.1 the row does nothing on RDNA3 and
+  RDNA4 cards, because the graphics device was lost there. *Rule otherwise on:* (1) the newest
+  driver: the next one is admitted until a loss is seen on it; an open end would refuse it too,
+  and every later one, until someone tests. (2) Players on FSR: two such runs lasted hours with
+  the blend on (#9542), and they lose it as well unless they set the key. (3) The key: it is the
+  ray-traced rows' `rt-ignore-known-crash`, so on a Radeon 780M it admits both.
+  [graphics-enhanced](design/graphics-enhanced.md) §3.14 "The known-crash rule".
+
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 
 
