@@ -833,6 +833,15 @@ impl Locomotion {
             self.prev_set = None;
         }
         self.bed_fade &= self.prev_set.is_some();
+        // A short correction can end before the gait has faded in. Reverse
+        // that same-set fade at its current weight instead of finishing it.
+        if remote && speed == 0.0 && self.prev_set.is_none() && cur.is_moving()
+            && self.blend.prev.is_some_and(|p| p.mv == choice.mv)
+        {
+            let blend = &mut self.blend;
+            std::mem::swap(&mut blend.cur, blend.prev.as_mut().unwrap());
+            blend.fade = blend.fade_time - blend.fade;
+        }
         let before = self.blend.cur.mv;
         // While the bed rest's change of set fades (`bed_fade`), a creature does not set
         // off at once (`Blend::set_off_at_once`): that would start the walk from the clip
@@ -1798,6 +1807,21 @@ mod tests {
         }
         assert_eq!(tick(&mut app), Some((Some("Forward"), 1)));
         assert_eq!(app.world().get::<Locomotion>(actor).unwrap().blend.cur.mv, Move::Forward);
+    }
+
+    #[test]
+    fn guest_npc_short_correction_fades_back_as_soon_as_it_stops() {
+        let mut lo = Locomotion::new(set(), 0.0);
+        lo.velocity = [0.0, 30.0];
+        for _ in 0..5 {
+            lo.step_body(0.02, true);
+        }
+        assert_eq!(lo.blend.cur.mv, Move::Forward);
+        let gait_weight = lo.blend.weight();
+        lo.velocity = [0.0; 2];
+        lo.step_body(0.02, true);
+        assert_eq!(lo.blend.cur.mv, Move::Idle);
+        assert!(1.0 - lo.blend.weight() < gait_weight);
     }
 
     #[test]
