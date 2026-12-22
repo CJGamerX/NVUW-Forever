@@ -1864,8 +1864,10 @@ impl RemotePose {
     /// [design, docs/spec-notes/guest-npc-gait.md] The last interval of a
     /// walk and catch-up can both move the body after MOVING goes false.
     /// Ignore small corrections and placements outside the catch-up range.
+    /// While the host says it moves, one long frame of a run is still a run, up to a jump.
     pub(crate) fn walks(&self, distance: f32, dt: f32) -> bool {
-        self.furniture.is_none() && dt > 0.0 && distance >= 15.0 * dt && distance <= CATCH_UP_MAX
+        let reach = if self.moving { crate::nav::JUMP_STEP } else { CATCH_UP_MAX };
+        self.furniture.is_none() && dt > 0.0 && distance >= 15.0 * dt && distance <= reach
     }
 
     /// What a guest takes the actor to be doing: there (its furniture wanted, so kept on

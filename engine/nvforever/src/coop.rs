@@ -6654,6 +6654,14 @@ mod tests {
     }
 
     #[test]
+    fn guest_npc_runs_on_through_a_long_frame() {
+        let pose = RemotePose { feet: [0.0; 3], heading: 0.0, moving: true, furniture: None, space: 7 };
+        assert!(pose.walks(955.0 * 0.2, 0.2));
+        assert!(!pose.walks(600.0, 0.2));
+        assert!(!RemotePose { moving: false, ..pose }.walks(955.0 * 0.2, 0.2));
+    }
+
+    #[test]
     fn guest_npc_small_corrections_stay_idle_even_with_the_moving_flag() {
         for speed in [5.0, 10.0] {
             let mut track = NpcTrack::default();
