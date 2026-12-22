@@ -146,7 +146,8 @@ build under Proton).
 ## 8. A vendor's stash from another plugin
 
 See barter-menu.md §5.2: Um Mounts III sells its mounts' deeds from a sack in Chet's store
-that Chet owns and that no faction, merchant container or script links to him.
+that Chet owns and that no faction, merchant container or script links to him. Such a
+container counts when a mod placed it, not the base game or an official add-on.
 
 ## 9. Not covered
 

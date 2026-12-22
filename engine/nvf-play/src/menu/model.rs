@@ -1358,6 +1358,27 @@ pub fn another_plugin(origin: impl Fn(FormId) -> Option<usize>, container: FormI
     matches!((origin(container), origin(merchant)), (Some(c), Some(m)) if c != m)
 }
 
+/// Whether `container` is a mod's stash for `merchant`: it comes from another plugin than
+/// the merchant's ([`another_plugin`]), and that plugin is not an official master, by
+/// `official` (of a load position) [design: maintainer decision 2026-12-22 on #9435, "yes
+/// for mods, no for the official DLC"]. A container that an add-on master places in a
+/// base-game vendor's cell, owned by that vendor, stays out.
+pub fn mod_placed(origin: impl Fn(FormId) -> Option<usize>, official: impl Fn(usize) -> bool, container: FormId, merchant: FormId) -> bool {
+    another_plugin(&origin, container, merchant) && origin(container).is_some_and(|c| !official(c))
+}
+
+/// Whether `plugin`, a file name, is an official master: the base game's or one of its
+/// add-ons' (`fnv_vfs::DEFAULT_PLUGINS`), in any case.
+pub fn official_master(plugin: &str) -> bool {
+    fnv_vfs::DEFAULT_PLUGINS.iter().any(|m| m.eq_ignore_ascii_case(plugin))
+}
+
+/// The load positions of the official masters in `load_order` ([`official_master`]): the
+/// plugins whose containers are no mod's stash ([`mod_placed`]).
+pub fn official_positions<S: AsRef<str>>(load_order: &[S]) -> Vec<usize> {
+    load_order.iter().enumerate().filter(|(_, p)| official_master(p.as_ref())).map(|(i, _)| i).collect()
+}
+
 /// Add `container`'s rows ([`listing`]) to the merchant's column: each to a row of the
 /// same units if there is one.
 fn add_listing(world: &mut World<'_>, container: FormId, l: &mut Listing) -> Result<(), SimError> {
