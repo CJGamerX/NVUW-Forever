@@ -1739,6 +1739,8 @@ pub struct Combat {
     pub debris: Vec<ObjectDebris>,
     /// Code Mods 0.4 Cut 4A bridge for live destructibles & custom VATS weakpoints.
     pub phase4b: Option<crate::codemod_p4b::Phase4bBridge>,
+    /// Code Mods 0.4 Cut 4C bridge for joint-bound rig hit proxies.
+    pub phase4c_world: Option<crate::codemod_p4c_world::Phase4cWorldBridge>,
     /// Active VATS custom weakpoint `(target_ref, weakpoint_token)` synced from `VatsMode`.
     /// `None` for all vanilla VATS body-part shots so custom parts can never hijack vanilla hits.
     pub active_vats_weakpoint: Option<(u32, u64)>,
@@ -1933,6 +1935,7 @@ impl Combat {
             mine_blasts: Vec::new(),
             debris: Vec::new(),
             phase4b: None,
+            phase4c_world: None,
             active_vats_weakpoint: None,
             cycle: None,
             kick: Kick::default(),
@@ -6696,9 +6699,14 @@ fn hit_actor_inner(
     // another `glow_message_vaultboy_*` face on criticals / sneak criticals is not yet
     // observed [hypothesis]. The words are ours (the original's are not in the master
     // data [design]); the player's Critical Hit Messages Name the Limb tweak adds the
-    // part struck [design: docs/design/tweaks.md].
+    // part struck [design: docs/design/tweaks.md]: a creature's part by its own name
+    // in its body-part data (BPTN), since several of a creature's parts can lower one
+    // human limb's condition (#9476: a radscorpion's Stinger lowers the head's); an
+    // NPC's, and a part without a name, by its limb condition.
+    // Inside the world: the reference's base is read from it.
+    let struck_part = with_world(rt, sim, |rt| rt.game.creature_part_name(target, info.location));
     if mine && info.critical && !r.immune {
-        let limb = r.limb.map(|(code, _)| limb_name(code)).filter(|_| rt.game.tweaks.crit_message_limb);
+        let limb = struck_part.as_deref().or_else(|| r.limb.map(|(code, _)| limb_name(code))).filter(|_| rt.game.tweaks.crit_message_limb);
         rt.game.emit(critical_hit_note(&name, limb));
     }
     if mine {
@@ -6747,7 +6755,11 @@ fn hit_actor_inner(
         feedback.disarms.push(target);
     }
     for &code in &crippled {
-        let limb = limb_name(code);
+        // The part struck by its own name when it is the one crippled (#9476).
+        let limb = match (r.limb, struck_part.as_deref()) {
+            (Some((struck, _)), Some(part)) if struck == code => part,
+            _ => limb_name(code),
+        };
         info!("combat: {name} {target}: {limb} crippled");
         if let Some(h) = hud.as_deref_mut().filter(|_| !r.died && mine) {
             h.show(format!("{name}: {limb} crippled"));
@@ -9211,7 +9223,14 @@ fn fly(
                 // A destructible object takes the hit's damage (no armour) (step C7).
                 let (ap, _) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, None);
                 let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
-                let dealt = resolve_projectile_vats_weakpoint_damage(c.phase4b.as_ref(), &p.by, r, d.dealt);
+                let mut dealt = resolve_projectile_vats_weakpoint_damage(c.phase4b.as_ref(), &p.by, r, d.dealt);
+                if let Some((scaled, _)) = c
+                    .phase4c_world
+                    .as_ref()
+                    .and_then(|w| w.apply_hit_to_rig_proxy(p.point, dealt))
+                {
+                    dealt = scaled;
+                }
                 damage_destructible(c, &mut sim, script.as_deref_mut(), r, dealt, Some(Cause::of(&p.by)));
                 // A loose object is knocked away.
                 let impulse = vec::scale(p.dir, p.force * OBJECT_PUSH * phys.world.params.units_per_metre);
@@ -9281,7 +9300,14 @@ fn fly(
         let items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, shooter, Some(id), None);
         note_hit_point(script.as_deref_mut(), target, p.point);
         note_armour(script.as_deref_mut(), target, &d);
-        let dealt = resolve_projectile_vats_weakpoint_damage(c.phase4b.as_ref(), &p.by, target, d.dealt);
+        let mut dealt = resolve_projectile_vats_weakpoint_damage(c.phase4b.as_ref(), &p.by, target, d.dealt);
+        if let Some((scaled, _)) = c
+            .phase4c_world
+            .as_ref()
+            .and_then(|w| w.apply_hit_to_rig_proxy(p.point, dealt))
+        {
+            dealt = scaled;
+        }
         let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, false, crit_effect(c, Some(id)), p.by.vats);
         armour_lines(script.as_deref_mut(), Some(shooter), target, &d, c.tuning.dt_floor);
         spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, target, &items, info.attacker);
@@ -10942,6 +10968,7 @@ mod tests {
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
             phase4b: None,
+            phase4c_world: None,
             active_vats_weakpoint: None,
                 cycle: Some(cycle.clone()),
                 kick: Kick::default(),
@@ -11231,6 +11258,7 @@ mod tests {
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
             phase4b: None,
+            phase4c_world: None,
             active_vats_weakpoint: None,
                 cycle: None,
                 kick: Kick::default(),
@@ -11626,6 +11654,7 @@ mod tests {
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
             phase4b: None,
+            phase4c_world: None,
             active_vats_weakpoint: None,
                 cycle: None,
                 kick: Kick::default(),
@@ -11976,6 +12005,7 @@ mod tests {
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
             phase4b: None,
+            phase4c_world: None,
             active_vats_weakpoint: None,
                 cycle: None,
                 kick: Kick::default(),
