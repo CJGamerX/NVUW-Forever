@@ -533,7 +533,7 @@ pub fn menu_keys(
     hud: Res<ScriptHud>,
     mut panel: ResMut<MessagePanel>,
     mut script: ResMut<ScriptState>,
-    creator: Option<Res<crate::creator::CreatorData>>,
+    (creator, form): (Option<Res<crate::creator::CreatorData>>, Option<Res<crate::pause::FormOver>>),
     taken: Option<ResMut<crate::pipboy::KeysTaken>>,
     (tile_click, tiles): (Option<ResMut<crate::tiles::input::MessageClick>>, Option<Res<crate::tiles::vanilla::TileMenus>>),
 ) {
@@ -541,6 +541,10 @@ pub fn menu_keys(
     use KeyCode::*;
     // A click on the box drawn from its tiles (T15a, `crate::tiles::input`), taken.
     let tile_click = tile_click.and_then(|mut c| c.0.take());
+    // A form over the menus has the keys: a box a script opens under it waits (#9500).
+    if form.is_some_and(|f| f.0) {
+        return;
+    }
     let Some(game) = script.rt.as_ref().map(|rt| &rt.game) else { return };
     let Some(code) = game.menu else { return };
     if let Some(mut taken) = taken.filter(|_| game.pipboy_under_message().is_some()) {
