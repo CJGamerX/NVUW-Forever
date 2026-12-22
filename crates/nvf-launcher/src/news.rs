@@ -25,7 +25,7 @@ pub const SITE: &str = "https://nv-forever.com";
 /// the list it leads to names the files under the new owner [observed: spf13/hugo, now
 /// gohugoio/hugo, 2026-12-22], so a launcher from before the move has to accept both.
 pub const REPO_DOWNLOADS: [&str; 2] =
-    ["https://github.com/LootJunkieAzza/NVForever/releases/download/", "https://github.com/NVForever/NVForever/releases/download/"];
+    ["https://github.com/LootJunkieAzza/NVForever/releases/download/", "https://github.com/Forever-Engine/NVForever/releases/download/"];
 const CACHE_FILE: &str = "launcher-news.json";
 /// The longest a news image may be; a bigger one is left out.
 #[cfg(feature = "desktop")]

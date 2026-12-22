@@ -133,7 +133,7 @@ pub fn from_wire(cands: &[WireCandidate]) -> Vec<Candidate> {
 pub const OFFICIAL_ORIGIN: &str = "lootjunkieazza/nvforever";
 
 /// What they report once the repository has moved to its organisation (#9647).
-pub const MOVED_ORIGIN: &str = "nvforever/nvforever";
+pub const MOVED_ORIGIN: &str = "forever-engine/nvforever";
 
 /// The origin of a build that sent none (one from before the field, #4939).
 pub const UNKNOWN_ORIGIN: &str = "unknown";

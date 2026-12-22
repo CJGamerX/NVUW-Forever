@@ -44,7 +44,7 @@ class CheckWorkflows(unittest.TestCase):
     def test_the_repositorys_own_jobs_run_before_and_after_its_move(self):
         # A job limited to one owner's name would stop, silently, when the repository moves to
         # its organisation (#9647).
-        owners = "contains(fromJSON('[\"LootJunkieAzza/NVForever\", \"NVForever/NVForever\"]'), github.repository)"
+        owners = "contains(fromJSON('[\"LootJunkieAzza/NVForever\", \"Forever-Engine/NVForever\"]'), github.repository)"
         for name in ("main-red", "mirror-gitlab", "nightly", "profiler"):
             text = (ROOT / ".github" / "workflows" / f"{name}.yml").read_text(encoding="utf-8")
             self.assertIn(owners, text, name)

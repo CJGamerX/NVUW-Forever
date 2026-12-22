@@ -900,7 +900,7 @@ mod tests {
         assert!(choose_asset(&assets, "v0.8.0", "aarch64-apple-darwin").is_none());
         assert_eq!(checksums_asset(&assets).unwrap().name, CHECKSUMS);
         // Under the present owner and under the organisation it moves to (#9647).
-        for owner in ["LootJunkieAzza", "NVForever"] {
+        for owner in ["LootJunkieAzza", "Forever-Engine"] {
             let ours = format!("https://github.com/{owner}/NVForever/releases/download/v0.8.0/NVForever-v0.8.0-x86_64-pc-windows-msvc.zip");
             assert!(fetchable(&ours, "v0.8.0", "NVForever-v0.8.0-x86_64-pc-windows-msvc.zip"), "{owner}");
             assert!(!fetchable(&ours, "v0.8.0", "SHA256SUMS.txt"), "the address must name the asset itself");
@@ -912,8 +912,8 @@ mod tests {
             format!("{base}v0.8.0/../v0.7.0/x.zip"),
             format!("{base}v0.8.0/"),
             format!("{moved}v0.7.0/x.zip"),
-            "https://github.com/NVForever/else/releases/download/v0.8.0/x.zip".to_string(),
-            "https://github.com/NVForever-x/NVForever/releases/download/v0.8.0/x.zip".to_string(),
+            "https://github.com/Forever-Engine/else/releases/download/v0.8.0/x.zip".to_string(),
+            "https://github.com/Forever-Engine-x/NVForever/releases/download/v0.8.0/x.zip".to_string(),
             "https://github.com/someone/else/releases/download/v0.8.0/x.zip".to_string(),
             "http://github.com/y.zip".into(),
             "file:///C:/y.zip".into(),

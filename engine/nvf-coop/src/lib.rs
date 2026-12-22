@@ -64,7 +64,7 @@ mod origin_tests {
     #[test]
     fn origins_from_elsewhere_are_unofficial() {
         assert!(!super::unofficial("lootjunkieazza/nvforever"));
-        assert!(!super::unofficial("nvforever/nvforever"), "after the move (#9647)");
+        assert!(!super::unofficial("forever-engine/nvforever"), "after the move (#9647)");
         assert!(!super::unofficial("unknown"));
         assert!(super::unofficial("source"));
         assert!(super::unofficial("someone/nvforever"));

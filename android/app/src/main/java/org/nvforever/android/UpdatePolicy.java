@@ -10,7 +10,7 @@ import java.util.Set;
 final class UpdatePolicy {
     static final String REPO_DOWNLOADS = "https://github.com/LootJunkieAzza/NVForever/releases/download/";
     /** The same repository's releases once it has moved to its organisation (#9647). */
-    static final String MOVED_DOWNLOADS = "https://github.com/NVForever/NVForever/releases/download/";
+    static final String MOVED_DOWNLOADS = "https://github.com/Forever-Engine/NVForever/releases/download/";
     static final long MAX_APK_BYTES = 512L * 1024L * 1024L;
     static final int MAX_REDIRECTS = 5;
 

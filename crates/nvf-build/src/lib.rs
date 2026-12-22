@@ -233,7 +233,7 @@ pub const MAIN_ORIGIN: &str = "lootjunkieazza/nvforever";
 
 /// The same repository once it has moved to its organisation (#9647;
 /// `nvf_signal::wire::MOVED_ORIGIN` is the same).
-pub const MOVED_ORIGIN: &str = "nvforever/nvforever";
+pub const MOVED_ORIGIN: &str = "forever-engine/nvforever";
 
 /// What made a build: the project's release or nightly workflow, a fork's copy of them, or
 /// anything else (a local build, which may hold changes of its own) [design: #5092].
@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(Provenance::of(false, None, Channel::Stable), Local);
         assert_eq!(Provenance::of(false, Some(MAIN_ORIGIN), Channel::Nightly), Local, "the origin alone makes nothing official");
         assert_eq!(Provenance::of(true, Some("LootJunkieAzza/NVForever"), Channel::Stable), Release);
-        assert_eq!(Provenance::of(true, Some("NVForever/NVForever"), Channel::Stable), Release, "after the move (#9647)");
+        assert_eq!(Provenance::of(true, Some("Forever-Engine/NVForever"), Channel::Stable), Release, "after the move (#9647)");
         assert_eq!(Provenance::of(true, Some(MOVED_ORIGIN), Channel::Nightly), Nightly);
         assert_eq!(Provenance::of(true, None, Channel::Stable), Release, "from before NVF_BUILD_ORIGIN");
         assert_eq!(Provenance::of(true, Some(MAIN_ORIGIN), Channel::Nightly), Nightly);

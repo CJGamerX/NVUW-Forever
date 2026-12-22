@@ -190,12 +190,12 @@ fn mods_edit_the_real_plugin_list_and_shared_new_game_fields() {
 fn check_update_takes_the_apk_from_the_organisation_and_from_no_other_owner() {
     let fixture = Fixture::new();
     let apk = "NVForever-v0.9.0-android-arm64.apk";
-    for (owner, taken) in [("LootJunkieAzza", true), ("NVForever", true), ("someone", false)] {
+    for (owner, taken) in [("LootJunkieAzza", true), ("Forever-Engine", true), ("someone", false)] {
         let base = format!("https://github.com/{owner}/NVForever/releases/download/v0.9.0");
         let releases = json!([{
             "tag_name": "v0.9.0",
             "draft": false,
-            "html_url": "https://github.com/NVForever/NVForever/releases/tag/v0.9.0",
+            "html_url": "https://github.com/Forever-Engine/NVForever/releases/tag/v0.9.0",
             "body": "",
             "assets": [
                 {"name": apk, "browser_download_url": format!("{base}/{apk}"), "size": 1},
