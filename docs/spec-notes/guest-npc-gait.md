@@ -14,3 +14,8 @@ the horizontal distance actually drawn even when the host has already stopped.
 Use 15 units/s as a buffer above 5–10 units/s corrections and below 30 units/s
 walking. Keep placement jumps and furniture separate. Let a followed NPC
 start a gait during a stance fade. Script animation reports follow playback.
+
+[observed] Two-player runs in the Atomic Wrangler on 2026-12-21, one guard
+watched from the guest: before the change it was moved during a stance fade 55
+times and had no walk each time; after the change it was moved then 24 times
+and walked each time. This confirms the stance fade as one cause.
