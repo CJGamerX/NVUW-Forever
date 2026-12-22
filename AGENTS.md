@@ -201,6 +201,10 @@ without `--data` that must start like a player's sets `NVF_REPORTS=0`.
   it is finished: `gh pr create --draft`, a title saying what it changes, `Fixes #n` (or
   `Part of #n`) naming the issue. Mark it ready (`gh pr ready`) when the push checks pass.
   A pushed branch with no pull request is invisible to contributors.
+  CI builds nothing for a draft (#9641): only the Python suites and cargo-deny run, and the
+  Rust jobs start when it is marked ready. So push to a draft as often as the work needs,
+  mark it ready once, when it is meant to be merged, and do not mark it ready to "see what
+  CI says": the push checks above are for that.
 - Comment on the issue that a pull request is under way (link it). Leaving work
   unfinished: say so in the draft's description and on the issue, or close it.
 
