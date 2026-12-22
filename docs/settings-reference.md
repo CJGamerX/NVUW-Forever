@@ -2499,7 +2499,9 @@ graphics preset leaves the switch off. Enhanced turns it on.
   video memory use. Textures may be seen sharpening. Takes effect at the next start.
 - In full: [design] On: a texture a world model asks for first loads two mip levels
   blurrier than Texture size allows (keeping at least 3 levels), and is reloaded sharper,
-  within about a second, once its object is seen big on screen; while video memory is tight
+  within about a second, once its object is seen big on screen; behind a loading screen (a
+  start, a door, a fast travel, a save load) the textures in view are reloaded before it
+  comes down, the screen waiting up to 3 s for them (#9020); while video memory is tight
   a texture not seen for 10 seconds steps back one level at a time. Landscape, interface,
   cube map, first-person and Pip-Boy textures load as before. On by default (the owner,
   2026-12-15, #8266; off by default from #7502 until then): a start with no saved row
