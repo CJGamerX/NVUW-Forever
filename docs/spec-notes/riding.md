@@ -52,6 +52,24 @@ build under Proton).
 - **SetAngle of an actor a group walks turns its walk** [design]: it is not a move by
   script, which sets the actor's AI afresh and takes its character away (a rider's turn
   keys call it every frame). SetPos, and SetAngle of any other actor, are as before.
+- **The official masters' scripts walk no actor this way** [observed, 2026-12-22:
+  `fnvtool sim playgroup-calls --schema schemas/fnv <Data> FalloutNV.esm DeadMoney.esm
+  HonestHearts.esm OldWorldBlues.esm LonesomeRoad.esm GunRunnersArsenal.esm ClassicPack.esm
+  MercenaryPack.esm TribalPack.esm CaravanPack.esm`, then the same plugins' SCRI, NAME,
+  XLKR, TNAM and CTDA subrecords read for the calls it leaves open]. 791 of their 978
+  `PlayGroup` and `IsAnimPlaying` calls play a movement group. Those whose object the tool
+  names play it on 217 activators, 3 doors, a talking activator, a container, a piece of
+  furniture and one NPC_, Dead Money's casino hologram dealer (`0x0100F40D`, one
+  reference). The dealer's script, which a roulette activator carries too, plays `Forward`
+  only when something other than the player activates it, and no record of the masters
+  does: the three scripts that name that reference set its subtitles or enable and ghost
+  it, and nine references have it as their enable parent. Of the 45 units the tool leaves
+  open, 4 scripts play the group on themselves (`GetSelf`), and only activators carry
+  them; 5 scripts and 15 Dead Money terminals' items play it on a linked reference, or on
+  that one's own, which is an activator or a static wherever their carrier is placed; one
+  Dead Money dialogue end script plays it on its speaker, a talking activator by its
+  condition; and 20 object scripts are carried by no record. So, with the masters alone,
+  the walk moves no actor [inference: from the counts above].
 
 ## 3. The player's moves in one frame
 
