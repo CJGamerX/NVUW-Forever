@@ -3406,4 +3406,8 @@ runs the tests.
     armour, and the body, and in first person the fists, back once the armour is off.
 - Found, older than this change: power armour's hands are not drawn in first person at
   all. It is the same with only FalloutNV.esm, and with the `nvu-f-0.10.1-49` dist.
-- Not done: playing.
+- Played, 2026-12-22, on Linux, with the dist built from this change: the owner put the
+  T-45d on three times and took it off once with the list, and the Pip-Boy menus took the
+  screen menu in the armour (11 times in the log). The owner reports the Holo Panel's
+  workaround works [observed: the owner's log of 20:38 to 20:55 UTC, which ended
+  normally].
