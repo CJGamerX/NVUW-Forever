@@ -723,6 +723,35 @@ fn fire(due: &mut Vec<f32>, now: f32) -> bool {
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Paused(pub bool);
 
+/// The Pip-Boy the pause menu is open over (#8986, an owner request: Esc in the Pip-Boy
+/// pauses, `crate::pipboy::esc_pauses`) [design]. The Pip-Boy stays open under the pause
+/// menu, its page, tab and selection as they were, and Continue goes back to it:
+/// - `Full`: the paused Pip-Boy (Tab). It holds `PlayState::Menu` already, so the pause
+///   menu leaves the state as it is and resumes by closing itself only ([`release_resume`]);
+///   leaving the state would close the Pip-Boy (`crate::menu::close_menu` on leaving `Menu`).
+/// - `Live`: the live Pip-Boy (`crate::pipboy::glance`), up while the game goes on: the pause
+///   menu holds the game (`Menu`) and it waits up meanwhile; `BackToLive` while Continue
+///   goes back to `Playing`, so the inventory it shows is kept (`crate::menu::close_menu`).
+///
+/// Anything else leaving the pause menu (a load, the main menu) closes the Pip-Boy with
+/// it, as a load closes any menu. Logged: `pause menu: open over the Pip-Boy (full|live),
+/// <page> <tab>`, `pause menu: back to the Pip-Boy (full|live), <page> <tab>`.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverPipBoy {
+    #[default]
+    No,
+    Full,
+    Live,
+    BackToLive,
+}
+
+impl OverPipBoy {
+    /// The live Pip-Boy waits under the pause menu, or is being gone back to.
+    pub fn live(self) -> bool {
+        matches!(self, OverPipBoy::Live | OverPipBoy::BackToLive)
+    }
+}
+
 /// A form of nvforever's own is up over the pause menu (the hand report,
 /// nvforever's `reports/form.rs`, player-reports.md §3.3): the pause menu takes no key or
 /// click while it is, and a text field has the keyboard ([`crate::bindings::KeyboardCapture`]).
@@ -2432,6 +2461,7 @@ impl Plugin for PausePlugin {
             .init_resource::<crate::tiles::mods::ModsPage>()
             .add_message::<MainMenuRequest>()
             .init_resource::<MenuPause>()
+            .init_resource::<OverPipBoy>()
             .init_resource::<crate::coop_hold::CoopHold>()
             .init_resource::<PlayClock>()
             .init_resource::<crate::graphics_resume::GraphicsResume>()
@@ -2448,13 +2478,22 @@ impl Plugin for PausePlugin {
                 Update,
                 // Esc pauses a conversation too; resuming goes back to it (`crate::dialogue`).
                 // Over a conversation, a barter menu takes Esc for itself (`crate::menu`).
+                // In the Pip-Boy, full or live, Esc pauses over it ([`OverPipBoy`]); after the
+                // pause menu's keys, so the Esc that opens it is not also its Back.
                 (
-                    open.run_if(in_state(PlayState::Playing).or_else(in_state(PlayState::Dialogue)).and_then(crate::menu::no_menu)),
+                    open.run_if(
+                        in_state(PlayState::Playing)
+                            .or_else(in_state(PlayState::Dialogue))
+                            .and_then(crate::menu::no_menu)
+                            .or_else(crate::pipboy::esc_pauses.and_then(crate::pipboy::takes_keys)),
+                    )
+                    .after(choose),
                     (crate::settings_view::update_hidden_rows, choose.run_if(no_form), finish_resume, show_status, draw).chain().run_if(in_state(PlayState::Menu)),
                 )
                     .in_set(PlaySet::Ui),
             )
-            .add_systems(OnExit(PlayState::Menu), close);
+            // After the menus' close, which keeps the live Pip-Boy going back to the game.
+            .add_systems(OnExit(PlayState::Menu), close.after(crate::menu::close_menu));
         restart_prompt::add(app);
         add_setting(
             app,
@@ -4125,6 +4164,9 @@ type PauseOpenBlocks<'w> = (
     Option<Res<'w, crate::codemod_p3g::Phase3gBridge>>,
 );
 
+/// The play state and the Pip-Boy a pause menu opens over ([`OverPipBoy`]).
+type PauseOpenUnder<'w> = (Option<Res<'w, State<PlayState>>>, PipBoyUnder<'w>, Option<ResMut<'w, OverPipBoy>>);
+
 #[allow(clippy::too_many_arguments)]
 fn open(
     keys: crate::pad::ActionButtons<KeyCode>,
@@ -4139,6 +4181,7 @@ fn open(
     (script, mut seen, mut request): (Option<Res<crate::script::ScriptState>>, Local<u64>, ResMut<PageRequest>),
     form: Option<Res<FormOver>>,
     (photo, live_tool, phase3f, phase3g): PauseOpenBlocks<'_>,
+    (state, under, over): PauseOpenUnder<'_>,
 ) {
     let keys = keys.snapshot();
     // The stage's clock: nothing is due before it starts (`AidTime::stage_secs`).
@@ -4184,6 +4227,15 @@ fn open(
         info!("test aid NVF_PLAY_TEST_PAUSE: Esc");
     }
     info!("pause menu: open");
+    let over_now = under.over();
+    if let Some(mut over) = over {
+        over.set_if_neq(over_now);
+    }
+    match (over_now, under.pip.as_deref()) {
+        (OverPipBoy::Full, Some(pip)) => info!("pause menu: open over the Pip-Boy (full), {}", pipboy_at(pip)),
+        (OverPipBoy::Live, Some(pip)) => info!("pause menu: open over the Pip-Boy (live), {}", pipboy_at(pip)),
+        _ => {}
+    }
     paused.0 = true;
     *page = Page::Main;
     view.main_selected = 0;
@@ -4193,7 +4245,32 @@ fn open(
     view.overwrite_ask = None;
     view.scroll = 0;
     *status = PauseStatus::default();
-    next.set(PlayState::Menu);
+    // The full Pip-Boy holds `Menu` already: going into it again would close the Pip-Boy.
+    if state.is_none_or(|s| *s.get() != PlayState::Menu) {
+        next.set(PlayState::Menu);
+    }
+}
+
+/// The Pip-Boy's page and tab, for the log ("ITEMS Weapons").
+fn pipboy_at(pip: &crate::pipboy::PipBoy) -> String {
+    format!("{} {}", pip.page.title(), pip.page.tabs()[pip.tab()])
+}
+
+/// The Pip-Boy open under a pause menu opening now ([`OverPipBoy`]).
+#[derive(bevy::ecs::system::SystemParam)]
+struct PipBoyUnder<'w> {
+    active: Option<Res<'w, crate::menu::ActiveMenu>>,
+    pip: Option<Res<'w, crate::pipboy::PipBoy>>,
+}
+
+impl PipBoyUnder<'_> {
+    fn over(&self) -> OverPipBoy {
+        let inventory = self.active.as_ref().and_then(|a| a.0.as_ref()).is_some_and(|m| m.mode == crate::menu::model::Mode::Inventory);
+        match self.pip.as_deref() {
+            Some(pip) if inventory && pip.opening() => if pip.live { OverPipBoy::Live } else { OverPipBoy::Full },
+            _ => OverPipBoy::No,
+        }
+    }
 }
 
 /// Inserted when the player pressed Back on the Load Game page (not when the page went to
@@ -7531,9 +7608,12 @@ fn draw(world: &mut World) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn close(mut commands: Commands, mut paused: ResMut<Paused>, mut page: ResMut<Page>, mut list: ResMut<LoadList>, mut view: ResMut<PauseView>, mut listening: ResMut<Listening>, roots: Query<Entity, With<PauseRoot>>, mut resume: ResMut<crate::graphics_resume::GraphicsResume>) {
+fn close(mut commands: Commands, mut paused: ResMut<Paused>, mut page: ResMut<Page>, mut list: ResMut<LoadList>, mut view: ResMut<PauseView>, mut listening: ResMut<Listening>, roots: Query<Entity, With<PauseRoot>>, (mut resume, over): (ResMut<crate::graphics_resume::GraphicsResume>, Option<ResMut<OverPipBoy>>)) {
     resume.reset();
     paused.0 = false;
+    if let Some(mut over) = over {
+        over.set_if_neq(OverPipBoy::No);
+    }
     *page = Page::Main;
     listening.0 = None;
     view.scope = SettingsScope::default();
@@ -7628,6 +7708,30 @@ fn cancel_resume(world: &mut World) {
 
 fn release_resume(world: &mut World) {
     info!("pause menu: resume");
+    let over = world.get_resource::<OverPipBoy>().copied().unwrap_or_default();
+    let menu_open = world.get_resource::<crate::menu::ActiveMenu>().is_some_and(|a| a.0.is_some());
+    // The press that resumed is not also the Pip-Boy's (a controller's B puts it away).
+    if over != OverPipBoy::No {
+        if let Some(mut taken) = world.get_resource_mut::<crate::pipboy::KeysTaken>() {
+            taken.take();
+        }
+    }
+    let at = world.get_resource::<crate::pipboy::PipBoy>().map(pipboy_at).unwrap_or_default();
+    match over {
+        // The full Pip-Boy keeps `Menu`: the pause menu closes itself only ([`OverPipBoy`]).
+        OverPipBoy::Full if menu_open && *world.resource::<State<PlayState>>().get() == PlayState::Menu => {
+            info!("pause menu: back to the Pip-Boy (full), {at}");
+            if let Err(e) = world.run_system_cached(close) {
+                warn!("pause menu: cannot close: {e}");
+            }
+            return;
+        }
+        OverPipBoy::Live if menu_open => {
+            info!("pause menu: back to the Pip-Boy (live), {at}");
+            *world.resource_mut::<OverPipBoy>() = OverPipBoy::BackToLive;
+        }
+        _ => {}
+    }
     world.resource_mut::<NextState<PlayState>>().set(PlayState::Playing);
 }
 
@@ -7660,6 +7764,10 @@ fn finish_resume(world: &mut World) {
 /// The Mods page's nine past blank pages, one test each (#7901).
 #[cfg(test)]
 mod mods_page_regressions;
+
+/// The pause menu over the Pip-Boy (#8986).
+#[cfg(test)]
+mod pipboy_tests;
 
 #[cfg(test)]
 mod tests {
