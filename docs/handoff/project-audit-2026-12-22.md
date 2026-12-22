@@ -65,19 +65,23 @@ Build timings taken for this audit on a 4-core, 15 GB machine (a hosted runner's
    reported like a smoke failure), or move the Windows-only code it covers (cursor warps,
    key layout, clipboard, memory figures, font lookup, folder picker) into a small crate
    whose tests build in a minute or two. The second is also the better structure.
-4. **No heavy jobs for a draft.** AGENTS.md has every session open a draft at its first
-   commit; `pull_request:` with no `types:` then runs all eight jobs on every push to it.
-   Add `ready_for_review` to the types and `github.event.pull_request.draft == false` to the
-   heavy jobs. 59 of 227 pull-request runs were cancelled by a newer push part-way: work
-   bought and thrown away.
-5. **Choose jobs by what changed.** `changes` knows only "code or docs". Of 191 recent
-   merges, 38% touched `engine/` and not `crates/` (the `core` job and the Windows core
-   lint could not fail), and 4% touched no Rust at all yet built everything. The paths are
-   already in `tools/smoke/suite.toml`'s `[[check]]` entries: let `changes` read them, so
-   CI and `python tools/smoke plan` cannot disagree.
-6. **A CI profile.** See the build numbers above for what optimisation level 1 on the
-   workspace's own crates saves; AGENTS.md already notes that timing-dependent tests can
-   differ between profiles, so try it on the test jobs with the release run kept nightly.
+4. **No heavy jobs for a draft (done: #9641).** AGENTS.md has every session open a draft
+   at its first commit; `pull_request:` with no `types:` ran all eight jobs on every push to
+   it. At least 51 of the 227 pull-request runs (22%) were on pull requests that are still
+   drafts, and 59 were cancelled by a newer push part-way: work bought and thrown away.
+5. **Choosing jobs by the folders changed: looked at, and not worth it as the tests stand.**
+   Of 191 recent merges, 38% touched `engine/` and not `crates/`, which suggests skipping
+   the `core` job for them. It cannot be skipped by folder: root-workspace tests read
+   `engine/` sources (nvf-launcher's settings and reports checks, `nvf-test-data/tests/
+   list.rs`, `fnv-game/tests/contested_rules.rs`, fnv-save's version check), and nvf-play's
+   tests read `tools/smoke/scenarios/`. Those cross-folder guards are worth more than the
+   saving, which would be about 4% of job-minutes for a reduced `core`, and as much again
+   for changes with no Rust at all. If it is wanted later: first declare which crate's
+   tests read which outside folders, in one table that a test holds true, then select from
+   that table.
+6. **A CI profile at a lower optimisation level: little to gain (measured, §1.4).**
+   `fnv-game`'s library compiles in 115 s at level 3 and 104 s at level 1: the time is in
+   the front end, not in LLVM. That points at item 7, not at profiles.
 7. **Split the three big crates** (§3.1). `nvforever` (533k lines), `nvf-play` (462k) and
    `fnv-game` (330k) each compile as one unit, front end on one core. Smaller crates build
    in parallel on the runner's four cores, and an edit rebuilds only what depends on it,
@@ -100,11 +104,13 @@ Build timings taken for this audit on a 4-core, 15 GB machine (a hosted runner's
 - **`ubuntu-latest` / `windows-latest`** in ci.yml: the move to Ubuntu 26.04 already broke
   apt and releases once. Name the image, as build.yml does.
 
-### 1.4 Build timings (measured, 4 cores, Rust 1.97.1, no debug info)
+### 1.4 Build timings (measured: 4 cores, 15 GB, Rust 1.97.1, no debug info)
 
-- `fnv-game`'s dependencies and library, from nothing: 170 s.
-- The library alone at two optimisation levels and the test build: being measured when
-  this was written; added in a later commit.
+| Build | Time |
+|---|---|
+| `fnv-game`'s dependencies and library, from nothing | 170 s |
+| The `fnv-game` library alone, optimisation level 3 | 115 s |
+| The same at level 1 | 104 s |
 
 ## 2. Process
 
@@ -270,7 +276,7 @@ Build timings taken for this audit on a 4-core, 15 GB machine (a hosted runner's
 
 ## 5. Order of work
 
-1. Organisation and merge queue; draft and per-area job selection; `windows-play-tests`
+1. Organisation and merge queue; no builds for drafts (#9641); `windows-play-tests`
    off the pull request; pinned toolchain. (Days; the largest effect on contributors.)
 2. The owner's private findings.
 3. One guarded, atomic write module; `NVForever.ini` through it.
