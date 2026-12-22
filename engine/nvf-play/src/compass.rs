@@ -1363,7 +1363,7 @@ mod tests {
     fn mark_through_the_door(sim: &SimState, bounds: Option<[i16; 6]>) -> [f32; 3] {
         let bounds: std::collections::HashMap<_, _> = bounds.map(|b| (FormId(0x100), b)).into_iter().collect();
         let loc = Location { world: 0x40, interior: None };
-        let (pos, door) = quest_mark_at(sim, Some(&bounds), &Default::default(), &loc, &DoorGraph::build(sim.refs), &mut Default::default(), FormId(0x30), None, false).unwrap();
+        let (pos, door) = quest_mark_at(sim, Some(&bounds), &Default::default(), &loc, &DoorGraph::build(sim.refs), &mut Default::default(), FormId(0x30), false).unwrap();
         assert_eq!(door, Some(FormId(0x10)));
         pos
     }
