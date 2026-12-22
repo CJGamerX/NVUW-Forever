@@ -28,7 +28,7 @@ name: ci
 #   failure reached main that way (#3059). Clippy only, no build and no tests: it checks
 #   every Windows item at a fraction of a build's time. A second, `windows-play-tests`,
 #   builds nvf-play's library tests and runs only the ones that reach Windows-only code
-#   (#7904). The rest of the tests on Windows and all of macOS are still covered by the
+#   (#7904), on main and not on pull requests (#9646, at the job). The rest of the tests on Windows and all of macOS are still covered by the
 #   local checks in CLAUDE.md before each push.
 # - a draft pull request runs `changes` and `tools` only (#9641): the Rust jobs (about 165
 #   job-minutes a run) start when it is marked ready (`ready_for_review` below) and on every
@@ -47,6 +47,10 @@ on:
   pull_request:
     # The default three, and the moment a draft is marked ready (#9641, header).
     types: [opened, synchronize, reopened, ready_for_review]
+  # A merge queue's run, on the batch it is about to merge (#9647): nothing sends this
+  # event until the repository has a queue, which needs an organisation as its owner.
+  # Such a run builds everything, `windows-play-tests` included.
+  merge_group:
   workflow_dispatch:
 
 # Pull requests from forks get a read-only token; keep pushes the same.
@@ -404,9 +408,14 @@ jobs:
   # command as engine-play-tests with test names after `--`, so the build is the one
   # cost (it is most of the Linux job too); the rest of the suite is platform-neutral
   # and runs on Linux.
+  # Not on pull requests (#9646): the build is 38 of the job's 39 minutes, a quarter of a
+  # run's job-minutes and its critical path, for about a dozen test groups. It runs on a
+  # push to main, on a run by hand and on a merge queue's run (`merge_group`), so a
+  # failure turns main's `ci` red and main-red.yml names the merges; `windows-clippy`
+  # still compiles every Windows item on every pull request.
   windows-play-tests:
     needs: changes
-    if: needs.changes.outputs.build == 'true'
+    if: needs.changes.outputs.build == 'true' && github.event_name != 'pull_request'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7

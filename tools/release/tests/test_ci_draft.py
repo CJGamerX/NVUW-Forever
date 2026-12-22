@@ -36,12 +36,19 @@ class Workflow(unittest.TestCase):
         self.assertEqual(sorted(types), ["opened", "ready_for_review", "reopened", "synchronize"])
 
     def test_every_job_that_runs_cargo_waits_on_build(self):
-        gated = "    if: needs.changes.outputs.build == 'true'\n"
+        gated = "    if: needs.changes.outputs.build == 'true'"
         cargo = [n for n, text in jobs().items() if re.search(r"(?m)^\s+(run: )?cargo (test|clippy|build)\b", text)]
         self.assertIn("core", cargo)
         self.assertIn("windows-play-tests", cargo)
         for name in cargo:
             self.assertIn(gated, jobs()[name], f"{name} runs cargo on a draft")
+
+    def test_the_windows_tests_run_on_main_and_in_a_merge_queue_only(self):
+        # #9646: not on pull requests; still one of the jobs `ci` waits for.
+        job = jobs()["windows-play-tests"]
+        self.assertIn("    if: needs.changes.outputs.build == 'true' && github.event_name != 'pull_request'\n", job)
+        self.assertRegex(jobs()["ci"], r"needs: \[.*\bwindows-play-tests\b.*\]")
+        self.assertRegex(CI, r"(?m)^  merge_group:$")
 
     def test_the_required_check_and_the_quick_job_always_run(self):
         for name in ("tools", "ci"):
@@ -87,8 +94,8 @@ class Decision(unittest.TestCase):
         got = self.run_step("docs/x.md", "pull_request", "false")
         self.assertEqual(got, {"wasm": "false", "code": "false", "build": "false"})
 
-    def test_a_push_to_main_and_a_run_by_hand_build(self):
-        for event in ("push", "workflow_dispatch"):
+    def test_a_push_to_main_a_run_by_hand_and_a_merge_queue_build(self):
+        for event in ("push", "workflow_dispatch", "merge_group"):
             got = self.run_step("docs/x.md", event, "")
             self.assertEqual(got, {"wasm": "true", "code": "true", "build": "true"}, event)
 
