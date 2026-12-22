@@ -526,7 +526,7 @@ pub(crate) mod tests {
     use nvf_play::hitvol::ActorBoundsCandidate;
     use bevy::ecs::system::RunSystemOnce;
 
-    const ARMOUR: FormId = FormId(1);
+    pub(crate) const ARMOUR: FormId = FormId(1);
     const WEAPON: FormId = FormId(2);
     pub(crate) const OTHER: FormId = FormId(3);
 

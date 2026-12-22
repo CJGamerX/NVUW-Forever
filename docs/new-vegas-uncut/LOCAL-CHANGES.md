@@ -5,7 +5,8 @@ made on `fed199e` (2026-12-11) and changes 8 to 33 on `82dd533` (2026-12-13, the
 version 0.9.2); both were moved over (see "Moved to the nightly" and "Moved to 0.10.0"
 below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 44 on `35e88d78f`
 (see "Moved to 0.10.1 at 20e437a6d"). Changes 45 and 46 were made on `20e437a6d`
-(2026-12-20), and changes 47 to 49 on `17d82951d` (2026-12-21).
+(2026-12-20), changes 47 to 49 on `17d82951d` (2026-12-21), and change 50 on `fd5593084`
+(2026-12-22).
 
 Each change gets a number and four things: what was changed (with the file and function),
 why, the evidence (tagged `[documented]`, `[observed]` or `[hypothesis]`, as the charter
@@ -2720,6 +2721,145 @@ held. Whether the owner's X presses were all on weapons without slots is not kno
 **Checked.** `nvf-play` `pipboy::item_mod::tests::no_offer_says_why`; the smoke scenario
 `tiles-pipboy-mod-x-key`.
 
+### 50. Power armour put on and taken off in the Pip-Boy leaves the body drawn
+
+**What.**
+
+- `engine/nvforever/src/player_body.rs` (`build_rig`): only the first-person (arms) rig's
+  shapes get a `BipedShape`. So the mask of `ToggleBipedSlotVisibility`
+  (`sync_hidden_biped_slots`) hides parts of the arms rig only, and the third-person body
+  keeps every slot.
+- `crates/fnv-game/src/functions/items.rs` (`unequip_item`): when a script unequips a worn
+  armour whose biped slots mask is 0 (SetEquipmentSlotsMask 0 after it went on), the armour
+  stays on and nothing else happens.
+- `engine/nvf-play/src/pipboy.rs` (`device_pipboy`, used by `follow_menu` and
+  `follow_frame`): the menus take the screen menu while the worn Pip-Boy cannot hold them on
+  the arm. That is the case when a script gave it a model other than its record's
+  (`fnv_game::Game::biped_model_swapped`, new, in `crates/fnv-game/src/nvse.rs`), or set its
+  slot mask to 0. The log says why: `pipboy: frame Screen (the worn Pip-Boy: OtherModel)`.
+- `engine/nvf-play/src/menu.rs` (`close_menu`): when the Pip-Boy goes away, its menu-close
+  event reads GetPipBoyMode 4 (closing), in both frames. In the screen menu, the scripts
+  after the event read 0 again. A page left inside the Pip-Boy still reads 3.
+- `engine/nvforever/src/player_body.rs` (`equipped`): a worn armour whose slot mask a script
+  set to 0 is not drawn, in either rig.
+- `engine/nvf-play/src/script.rs` (`engine_menu_opened_in`, `engine_menu_closed_in`): the
+  inventory, container and barter menus' open and close events run with the played world
+  in place (`menu.rs` `open_menus` and `close_menu`, and `pipboy/glance.rs` when the glance
+  becomes the full Pip-Boy). Before, JIP's menu handlers ran on the runtime's stand-in world
+  between frames.
+- Tests:
+  - `nvforever` `player_body::hidden_biped_slots_tests::hidden_slots_leave_the_third_person_body_drawn`
+    and `a_worn_armour_whose_mask_a_script_cleared_is_not_drawn`. The module's other tests now
+    give the mask to the arms rig only.
+  - `fnv-game` `armo_overrides::worn_armour_whose_mask_a_script_cleared_stays_on_through_unequip_item`
+    and `w6d13_controls_biped_parity_tests::a_worn_model_other_than_the_records_is_a_swap_and_the_records_own_path_set_back_is_not`.
+  - `nvf-play` `pipboy::mode_transition_tests::the_pipboy_menu_close_event_reads_closing_mode_four_in_both_frames`
+    (its handler also finds the worn Pip-Boy, so it ran in the played world) and
+    `a_pipboy_a_script_cleared_or_gave_another_model_takes_the_screen_menu`.
+  - The smoke scenarios `tools/smoke/scenarios/04811-player-hidden-slots-third-person.toml`
+    (third person) and `04812-pipboy-swapped-model-screen-menu.toml` (a Pip-Boy given
+    another model takes the screen menu, and the menus go back on the arm once the path is
+    cleared). `04810-player-hidden-biped-slots.toml` now says it checks the arms rig.
+- Spec and design:
+  - `docs/spec-notes/actors.md`: the player's biped slots, and the armour with a cleared mask.
+  - `docs/spec-notes/ext-last-core.md`: the zero biped slots mask.
+  - `docs/spec-notes/ext-jg9.md`: GetPipBoyMode at the close.
+  - `docs/spec-notes/jip-events.md`: the menu events' world.
+  - `docs/design/screen-menu.md`: the frame in use.
+
+**Why.** The owner's report (2026-12-22): putting power armour on and taking it off "is
+causing the entire body to vanish". A headless run of the owner's list showed it. The run
+had 755 mod folders and put on and took off the T-45d with the inventory's own use, as a
+click does. Once the armour was off, only the head was left in third person. The log said
+`player body: hidden biped slots 0x0001c`: the upper body and both hands were hidden.
+
+Pipboy Holo Panel ESPless does this, in short:
+
+- When power armour goes on with the Pip-Boy up, the mod clears every Pip-Boy's slots mask.
+  It takes the worn Pip-Boy off and puts it back the next frame.
+- It then waits until GetEquipped says the Pip-Boy is worn. When the wait ends, the mod
+  gives the mask back, and a frame later hides the upper body and both hands behind its
+  panel.
+- When the armour comes off, the mod gives the mask back, puts the Pip-Boy on again, shows
+  the three slots and reloads the models.
+
+Here the Pip-Boy came off and could not go back on, because a zero-mask armour cannot be
+put on. So the wait was still running when the armour came off. When the Pip-Boy went back
+on, the wait ended and hid the three slots, one frame after the mod had shown them. Nothing
+showed them again until a load. The engine hid them on both rigs, so the third-person body
+went too.
+
+With the first two fixes, the Pip-Boy menu in power armour came up on the mod's panel. The
+owner asked to "keep the original workaround we had for pipboy holopanel implementation
+that borrows from Azza's functionality that makes it so that it uses his alternative hud"
+(2026-12-22). Before this change, the mod's Pip-Boy came off in power armour, so the menus
+were upstream's screen menu (`docs/design/screen-menu.md`). This change keeps that.
+
+Two more faults showed in the headless runs:
+
+- In first person, the power armour's arms stayed hidden once the Pip-Boy had closed. The
+  mod hides them while the Pip-Boy is up, and its menu-close handler shows them again only
+  when GetPipBoyMode is above 3. Here the event read 0. Titans of the New West's close
+  handler waits for the same, to put back its own power armour arms.
+- Outside the Pip-Boy, the mod's panel sat on the power armour's arm. The mod clears its
+  Pip-Boy's mask while the Pip-Boy is down, which the body did not follow. The mask did not
+  even reach the played world: the mod clears it in its menu-close handler, and those
+  handlers ran on the runtime's stand-in world.
+
+**Evidence.**
+
+- [documented] GECK wiki ToggleBipedSlotVisibility, the page as the owner gave it on
+  2026-12-22 (the wiki refuses automated reads). The function "Toggles the visibility of
+  the specified Armor Biped Slot when in 1st person POV". Normally only UpperBody,
+  Left/RightHand and PipBoy show in first person.
+- [observed] The headless runs of 2026-12-22:
+  - With only FalloutNV.esm, the console's equip and unequip of the T-45d left the body
+    drawn.
+  - With the owner's list and the console's equip, the body was also left drawn. Nothing
+    unequipped the Pip-Boy, so it stayed on with its mask cleared.
+  - With the owner's list and the equip from the inventory, the body went, and the log
+    showed the mask 0x1c one frame after the mod's own restore.
+  - The owner's three logs of 2026-12-22 show the same sequence.
+- [observed] The mod's script files, read for the order of its calls. Nothing of them is
+  copied here.
+- [hypothesis] The original leaves a worn armour whose mask is 0 on through UnequipItem.
+  Otherwise the mod's wait could never end, since a zero-mask armour cannot be equipped
+  (`w6d7p2_31`). The player would then stay at the actor alpha of 0 that the mod sets before
+  the wait and undoes when it ends. Not captured: the probe took its armour off before it
+  cleared the mask.
+- [design: owner, 2026-12-22] The screen menu for a Pip-Boy that a script gave another
+  model, as the Holo Panel does in power armour.
+- [documented: GECK wiki GetPipBoyMode] 0 closed, 1 and 2 opening, 3 open, 4 and 5 closing.
+- [hypothesis] The original sends the Pip-Boy's menu-close event as the Pip-Boy starts
+  down, so the event reads 4. Two mods written for the original act on a Pip-Boy close only
+  above 3: Pipboy Holo Panel and Titans of the New West. A page change, which they leave
+  alone, reads 3.
+- [hypothesis] The original hangs a worn model by its biped slots, so a worn armour whose
+  mask is 0 is not drawn. The Holo Panel clears its Pip-Boy's mask in power armour while the
+  Pip-Boy is down, and gives it back as the Pip-Boy comes up.
+
+**Known limits.**
+
+- The mask still takes hold at once. The wiki says a change waits for the next model
+  reload. The getter answers 1 for every slot no script hid, where the wiki shows only 2,
+  3, 4 and 6 by default. Neither matters to this mod.
+- The player's own click in the inventory still takes off an armour whose mask is 0.
+- A worn armour whose mask a script cleared goes from the body at once. The original may
+  wait for the model reload, which the mod asks for anyway. Only the player's body follows
+  the mask, not other actors'.
+- Any script that gives the worn Pip-Boy another model brings the screen menu. With the Holo
+  Panel's `PowerArmorOnly` set to 0 (default 1), that is also out of power armour.
+- The screen menu has no way down, so GetPipBoyMode reads 4 only during the close event.
+- Some menu closes still run their handlers without the played world: a script's recipe
+  menu taking the Pip-Boy's place, VATS's, and a refused barter request's.
+- In first person, power armour's hands and arms are not drawn at all, with only
+  FalloutNV.esm too and in the previous release (`nvu-f-0.10.1-49`). That is older than this
+  change and not fixed here.
+- The mod's console lines name forms by the Editor IDs it gave its clones at run time
+  (`SetEditorID`). The console does not find them: five script errors at each change.
+
+**Checked.** See "Change 50, checked" below.
+
 ## Moved to the nightly (2026-12-13)
 
 The base moved from `fed199e` (2026-12-11) to upstream `main` at `82dd533` (2026-12-13,
@@ -3201,3 +3341,69 @@ The split branches now build in a target folder of their own.
     fails.
 - Not done: playing. The climb off a built floor, and the two notes, have to be seen in
   the game; the smoke scenario 23330 runs the X key through the tiled InventoryMenu.
+
+## Change 50, checked (2026-12-22, Linux)
+
+With changes 1 to 50 in place on upstream `main` `20e437a6d`, in release, as upstream's CI
+runs the tests.
+
+- The new tests pass: `nvforever` `hidden_slots_leave_the_third_person_body_drawn` and
+  `a_worn_armour_whose_mask_a_script_cleared_is_not_drawn` with the module's other five
+  (7 passed); `fnv-game` `worn_armour_whose_mask_a_script_cleared_stays_on_through_unequip_item`
+  and `a_worn_model_other_than_the_records_is_a_swap_and_the_records_own_path_set_back_is_not`;
+  `nvf-play` `the_pipboy_menu_close_event_reads_closing_mode_four_in_both_frames` and
+  `a_pipboy_a_script_cleared_or_gave_another_model_takes_the_screen_menu`, with the
+  `mode_transition_tests` and `menu_open_tests` around them (9 passed).
+- Root workspace: 7,294 passed in 177 test programs (30 ignored), 0 failed, counting one
+  result line a program: `sup5` re-runs a test of its own in a child, whose line is left
+  out. Clippy with `-D warnings`: clean.
+- `nvforever`'s library: 5,618 passed (5 ignored). `nvf-play`'s library, with its test
+  features: 4,891 passed (9 ignored). Two more each than for changes 47 to 49: the new
+  tests. Lines that tests print when they re-run themselves in a child are left out.
+- The engine workspace's own tests, all 40 programs (run with `--no-fail-fast`; CI's run
+  stops at the first failing program): 1,297 pass (5 ignored), and one fails, upstream's:
+  `nvf-coop`'s feature 7759 has no name, fixed on upstream `main` by #9335. Engine clippy
+  with `-D warnings`: clean, but for the vendored `gilrs`'s two warnings.
+- Upstream CI's Python self-tests (codemod_wasm 10, parity-lab 66, capture 506, smoke 322
+  with 5 skipped, stress 113 with 2 skipped, profile 12, codemods 17, release 107) and
+  `tools/smoke verify` (2,442 scenarios): fine. The game-data guard's four steps, on the
+  tracked files and the two new scenarios: fine.
+- Mutation checks, ten in six builds, each file put back byte for byte afterwards:
+  - `UnequipItem` takes a worn zero-mask armour off again:
+    `worn_armour_whose_mask_a_script_cleared_stays_on_through_unequip_item` fails (the
+    Pip-Boy is no longer worn).
+  - `biped_model_swapped` compares paths as written: the swap test fails at "the record's
+    own path, spelt another way". Answering no swap at all: it fails at "the female model
+    is another".
+  - The body draws a worn zero-mask armour:
+    `a_worn_armour_whose_mask_a_script_cleared_is_not_drawn` fails.
+  - The mask goes to both rigs again: `hidden_slots_leave_the_third_person_body_drawn`
+    fails (the third-person shape hidden), and so does
+    `empty_mask_keeps_appearance_and_rig_roots`.
+  - No mode 4 at the close: the close test fails at "Device: the close reads closing" (0).
+  - Mode 4 left in place after a screen-menu close: it fails at "Screen: the arm goes
+    down, the screen menu is gone" (4).
+  - The close event run without the played world: it fails at "Device: the handler sees
+    the played world" (0).
+  - No screen menu for a zero-mask Pip-Boy, or for one with another model: the frame test
+    fails at each (`Ok(())` for `Err(NoSlots)`; `Device` for `Screen`).
+- Headless, masters only: the smoke scenarios 04810, 04811 (third person) and 04812 (a
+  Pip-Boy given another model takes the screen menu, and the menus go back on the arm once
+  the path is cleared) pass.
+- Headless with the owner's list (755 mod folders, the Linux install's load order), in the
+  Goodsprings General Store. The armour was put on and taken off with the inventory's own
+  use, as a click does, with Power Armor Training given by the console:
+  - All eight power armour sets the Holo Panel serves (T-45d, Brotherhood T-45d, T-51b,
+    Brotherhood T-51b, Remnants, Remnants Tesla, Gannon Family Tesla, Prototype Medic).
+    Put on with the Pip-Boy up, the menus move to the screen menu (`pipboy: frame Screen
+    (the worn Pip-Boy: NoSlots)`), and the mod's hide (0x1c) holds in first person while
+    they are up. At the close the hide goes (0x00000) and the Pip-Boy is no longer drawn
+    on the armour. Opened again in the armour: the screen menu. Taken off: the Pip-Boy is
+    back on the arm (`frame Device`).
+  - NCR Salvaged, which the mod's own config leaves out, keeps the Pip-Boy on the arm both
+    ways.
+  - The pictures show the whole armour drawn in third person, the screen menu in the
+    armour, and the body, and in first person the fists, back once the armour is off.
+- Found, older than this change: power armour's hands are not drawn in first person at
+  all. It is the same with only FalloutNV.esm, and with the `nvu-f-0.10.1-49` dist.
+- Not done: playing.

@@ -1,0 +1,20 @@
+[[scenario]]
+name = "pipboy-swapped-model-screen-menu"
+source = "docs/design/screen-menu.md, a worn Pip-Boy that cannot hold the menus (NVU-F local change 50)"
+note = "With only FalloutNV.esm, a script gives the worn Pip-Boy another model, as Pipboy Holo Panel does in power armour. The Pip-Boy then opens as the screen menu. Once the script sets the model back, it opens on the arm again."
+areas = ["pipboy"]
+paths = ["engine/nvf-play/src/pipboy.rs", "engine/nvf-play/src/pipboy/mode_transition_tests.rs", "crates/fnv-game/src/nvse.rs", "docs/design/screen-menu.md"]
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice", "--no-music", "--no-messages", "--size", "1280x720", "--plugins", "FalloutNV.esm"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = '8:SetBipedModelPathAlt PipBoy 0 "Characters\_Male\LeftHandPipboyGlove.NIF";SetBipedModelPathAlt PipBoy 1 "Characters\_Male\LeftHandPipboyGlove.NIF";8.5:close;15:SetBipedModelPathAlt PipBoy 0 "";SetBipedModelPathAlt PipBoy 1 "";15.5:close', NVF_PLAY_TEST_PIPBOY = "10:open,13:close,18:open,22:close", NVF_PLAY_TEST_SHOTS = "12:screen-menu.png,21:on-the-arm.png" }
+run_seconds = 25
+order = [[
+  "pipboy: frame Screen (the worn Pip-Boy: OtherModel)",
+  "pipboy: down",
+  "pipboy: frame Device",
+  "pipboy: the menus are on the model's screen",
+  "pipboy: down",
+]]
+forbid = [
+  { text = "up, but the menus are not on the arm", label = "the arm up with nowhere to show the menus" },
+]
+manual = "screen-menu.png shows the menus full screen over the darkened world, with no arm; on-the-arm.png shows them on the Pip-Boy's screen on the arm"

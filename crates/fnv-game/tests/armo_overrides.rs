@@ -481,6 +481,26 @@ fn armor_with_zero_equipment_slots_mask_cannot_be_equipped() {
 }
 
 #[test]
+fn worn_armour_whose_mask_a_script_cleared_stays_on_through_unequip_item() {
+    // NVU-F local change 50 [hypothesis]: a Pip-Boy mod clears its worn Pip-Boy's mask, takes it
+    // off and puts it back the next frame, then waits for GetEquipped. The item stays on,
+    // so the wait ends; with its mask back, UnequipItem takes it off.
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "player.AddItem TestArmorA 1\nplayer.EquipItem TestArmorA 0 1");
+    assert_eq!(num(&mut g, "player.GetEquipped TestArmorA"), 1.0);
+    q(&mut g, "SetEquipmentSlotsMask 0 TestArmorA\nplayer.UnequipItem TestArmorA 0 1");
+    assert_eq!(num(&mut g, "player.GetEquipped TestArmorA"), 1.0);
+    q(&mut g, "player.EquipItem TestArmorA 0 1");
+    assert_eq!(num(&mut g, "player.GetEquipped TestArmorA"), 1.0);
+    q(&mut g, &format!("SetEquipmentSlotsMask {SLOT_UPPER_BODY} TestArmorA\nplayer.UnequipItem TestArmorA 0 1"));
+    assert_eq!(num(&mut g, "player.GetEquipped TestArmorA"), 0.0);
+    // Off, a zero mask still keeps it off (`armor_with_zero_equipment_slots_mask_cannot_be_equipped`).
+    q(&mut g, "SetEquipmentSlotsMask 0 TestArmorA\nplayer.EquipItem TestArmorA 0 1");
+    assert_eq!(num(&mut g, "player.GetEquipped TestArmorA"), 0.0);
+}
+
+#[test]
 fn worn_armour_counts_in_combat_strength() {
     // #5542: the threat ratios' health counts the actor's armour rating,
     // health / (1 − rating / 100) [documented: GECK wiki Confidence, Health Calculation].

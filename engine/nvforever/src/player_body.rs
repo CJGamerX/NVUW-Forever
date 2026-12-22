@@ -2902,7 +2902,13 @@ fn report(mut exit: MessageReader<AppExit>, body: Res<PlayerBody>) {
 fn equipped(sim: &SimState, world: &ActorWorld) -> (Vec<FormId>, Option<FormId>, u8) {
     let Some(inv) = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()) else { return (Vec::new(), None, 0) };
     let eq = inv.equipped();
-    let mut worn: Vec<FormId> = eq.iter().copied().filter(|id| world.actors.armors.contains_key(id)).collect();
+    // A worn armour whose slot mask a script set to 0 has no place on the body and is not
+    // drawn [hypothesis: the original hangs a worn model by its biped slots. Pipboy Holo
+    // Panel, written for it, sets its Pip-Boy's mask to 0 in power armour while the
+    // Pip-Boy is down, and gives it back as the Pip-Boy comes up]. Drawn anyway, its
+    // panel stayed on the power armour's arm (NVU-F local change 50).
+    let cleared = |id: &FormId| sim.world.item_override(*id).and_then(|o| o.slots) == Some(0);
+    let mut worn: Vec<FormId> = eq.iter().copied().filter(|id| world.actors.armors.contains_key(id) && !cleared(id)).collect();
     let weapon = eq.iter().copied().find(|id| world.actors.weapons.contains_key(id));
     // A weapon with "Hide Backpack" goes with the armour: while it is equipped the body is
     // dressed without the pieces in the Backpack slot (`Resolver::resolve_wearing`).
@@ -3825,10 +3831,15 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
             }
         }
     }
-    let slots: Vec<_> = part_index.iter().map(|&i| biped_part_slots(&world.actors, &a.parts[i])).collect();
-    for (&entity, &part) in spawned.drawn.iter().zip(&spawned.part_of) {
-        if slots[part] != 0 {
-            commands.entity(entity).insert(BipedShape::new(slots[part]));
+    // ToggleBipedSlotVisibility hides a slot "when in 1st person POV" [documented: GECK
+    // wiki ToggleBipedSlotVisibility, page as the owner gave it 2026-12-22], so only the
+    // arms rig takes the mask: the third-person body keeps every slot (NVU-F local change 50).
+    if view == View::First {
+        let slots: Vec<_> = part_index.iter().map(|&i| biped_part_slots(&world.actors, &a.parts[i])).collect();
+        for (&entity, &part) in spawned.drawn.iter().zip(&spawned.part_of) {
+            if slots[part] != 0 {
+                commands.entity(entity).insert(BipedShape::new(slots[part]));
+            }
         }
     }
     // `SwapTexture Player …` draws on these (texture_swap.rs).

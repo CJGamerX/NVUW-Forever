@@ -322,6 +322,19 @@ pub fn equip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 pub fn unequip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let actor = ctx.subject()?;
     let item = a.form(0)?;
+    // A worn armour whose biped slots mask a script set to 0 stays on, and the call does
+    // nothing else [hypothesis: Pipboy Holo Panel, written for the original, clears its
+    // Pip-Boy's mask, unequips and re-equips it, then waits for GetEquipped before it gives
+    // the mask back; armour with a zero mask cannot be put on (`fnv_sim::World::equip_check`,
+    // w6d7p2_31), so the wait only ends if the Pip-Boy never came off]. Taken off here, the
+    // Pip-Boy did not come back and the wait ran once the power armour was off, hiding the
+    // player's arms (NVU-F local change 50).
+    if g.world.resolve_item(item).is_some_and(|it| it.kind == ItemKind::Armor)
+        && g.world.effective_slots(item) == Some(0)
+        && g.world.get(actor).ok().and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.is_equipped(item))
+    {
+        return none();
+    }
     // Scripted UnequipItem dispatches ShowOff:OnPreActivateInventoryItemAlt (with
     // bEquipping = 1) and honors SetFunctionValue 0 veto [observed: 2026-11-24,
     // Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, ShowOffNVSE 184, GSDocMitchellHouse

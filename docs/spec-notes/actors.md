@@ -178,8 +178,18 @@ actor meshes`]:
   the Pip-Boy off the arms had no forearm sleeve and the body shown in first person kept
   `PipBoyOff…` in the air where its hidden arm was (#2173).
   Before 2026-10-10 both sleeves were drawn on everyone, and none in first person.
-- [design, #5474] Both player rigs hide a resolved armor or add-on part if any of its
-  BMDT slots is hidden by `ToggleBipedSlotVisibility`. Race body and hand meshes use their
+- `ToggleBipedSlotVisibility` "Toggles the visibility of the specified Armor Biped Slot
+  when in 1st person POV". Normally only UpperBody, Left/RightHand and PipBoy show in first
+  person, the rest hidden. A call has no immediate effect on items already equipped:
+  `player.ReloadEquippedModels` applies it. With the second argument left out the call only
+  answers whether the slot is shown [documented: GECK wiki ToggleBipedSlotVisibility, page
+  as the owner gave it 2026-12-22].
+- [design, #5474; first person only since NVU-F local change 50] The arms rig hides a
+  resolved armor or add-on part if any of its BMDT slots is hidden by
+  `ToggleBipedSlotVisibility`; the third-person body keeps every slot. Until change 50 both
+  rigs took the mask, and a Pip-Boy mod that hides the upper body and both hands while the
+  Pip-Boy is up in power armour left the third-person player a floating head once the
+  armour came off (the owner's report, 2026-12-22). Race body and hand meshes use their
   corresponding body slots. Race head shapes and extra head parts use Head, and hair
   uses Hair. The upper-body part owns the outfit's sleeve shapes, including
   `PipBoyOn…`. The device model uses slot 6 independently. Hiding a slot preserves equipped
@@ -191,6 +201,14 @@ actor meshes`]:
   eligibility cancels pending pointer
   input from the old presentation. The display and hit testing return on the same
   restoration frame. Later script writes take effect with the next frame's sample.
+- [hypothesis: NVU-F local change 50] A worn armour whose slot mask a script set to 0
+  (`SetEquipmentSlotsMask`) is not drawn on the player's body, in either rig. The original
+  hangs a worn model by its biped slots, and Pipboy Holo Panel, written for it, hides its
+  Pip-Boy this way in power armour while the Pip-Boy is down. The body leaves it out at
+  once (`nvforever` `player_body::equipped`); the mod also reloads the models. A worn
+  Pip-Boy so cleared gives the screen menu ([screen-menu](../design/screen-menu.md)).
+  [gap] The mask takes hold at once, not at the next model reload, and the getter answers 1
+  for every slot no script hid, where the page shows only 2, 3, 4 and 6 by default.
 - Outfits with no `Arms…` shape (#2457). The NCR Trooper Fatigues (`OutfitTrooperFatigues`
   0x0010D2CD: BMDT biped flags Upper Body only; MODL `armor\troupers\ArmorNVNCRTrooperPlain.NIF`,
   MOD3 `…Plain_F.NIF`) [observed: `fnvtool esm decode`] name no shape `Arms…`. Their

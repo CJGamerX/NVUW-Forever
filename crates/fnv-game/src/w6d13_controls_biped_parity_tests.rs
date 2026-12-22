@@ -191,6 +191,32 @@ fn getbipedmodelpath_code_4_reads_male_icon_path() {
 }
 
 #[test]
+fn a_worn_model_other_than_the_records_is_a_swap_and_the_records_own_path_set_back_is_not() {
+    // NVU-F local change 50: the Pip-Boy menus take the screen menu while the worn
+    // Pip-Boy wears a model a script put in its place (`Game::biped_model_swapped`).
+    let bytes = [
+        tes4(),
+        top(b"ARMO", &record(b"ARMO", 0, 0xD02, &[
+            sub(b"EDID", z("W6D13Wrist")),
+            sub(b"MODL", z(r"Armor\Wrist\Device.nif")),
+        ])),
+    ].concat();
+    let (data, forms, refs) = build_fixture(&bytes, "W6D13Wrist.esm");
+    let mut g = new_game(&data, &forms, &refs);
+    let wrist = FormId(0xD02);
+    let set = |g: &mut Game<'_>, args: &str| qn_body(g, &format!("SetBipedModelPathAlt W6D13Wrist {args}\nSetFunctionValue 0"));
+    assert!(!g.biped_model_swapped(wrist), "no script set a path");
+    set(&mut g, r#"1 "panels\wrist\panel.nif""#);
+    assert!(g.biped_model_swapped(wrist), "the female model is another");
+    set(&mut g, r#"1 "meshes/ARMOR/wrist/device.NIF""#);
+    assert!(!g.biped_model_swapped(wrist), "the record's own path, spelt another way");
+    set(&mut g, r#"0 "panels\wrist\panel.nif""#);
+    assert!(g.biped_model_swapped(wrist), "the male model is another");
+    set(&mut g, r#"0 """#);
+    assert!(!g.biped_model_swapped(wrist), "an empty path clears the swap");
+}
+
+#[test]
 fn togglebipedslotvisibility_rejects_out_of_range_slots() {
     let (data, forms, refs) = minimal_fixture("W6D13BipVis.esm");
     let mut g = new_game(&data, &forms, &refs);

@@ -603,7 +603,7 @@ pub(crate) fn open_menus(
             // ShowBarterMenu already dispatched its open callback, which can open
             // a tutorial over Barter before this request reaches the engine.
             if !barter.is_some_and(|request| request.opened_in_game) {
-                crate::script::engine_menu_opened(script, m.mode);
+                crate::script::engine_menu_opened_in(script, Some(&mut *sim), m.mode);
             }
             // The player's tweak: the world (and the player) runs on while the Pip-Boy comes
             // up; `keep_menu_state` stops it once the arm is up [design: docs/design/tweaks.md].
@@ -752,21 +752,35 @@ fn command_moves_items(m: &MenuModel, cmd: Command) -> bool {
     }
 }
 
-fn close_menu(
+pub(crate) fn close_menu(
     mut commands: Commands,
     mut active: ResMut<ActiveMenu>,
     roots: Query<Entity, With<MenuRoot>>,
     script: Option<ResMut<crate::script::ScriptState>>,
     sim: Option<ResMut<crate::sim::SimState>>,
+    pip: Option<Res<crate::pipboy::PipBoy>>,
 ) {
     if let Some(m) = active.0.take() {
         let mut script = script.map(|s| s.into_inner());
+        let mut sim = sim.map(|s| s.into_inner());
         // A companion whose outfit was taken or who was given armour puts on the best he
         // carries (#6092).
-        if let (Mode::Container(c), true, Some(rt), Some(mut sim)) = (m.mode, m.moved_items, script.as_mut().and_then(|s| s.rt.as_mut()), sim) {
-            crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::review_after_trade(&mut rt.game, c));
+        if let (Mode::Container(c), true, Some(rt), Some(sim)) = (m.mode, m.moved_items, script.as_mut().and_then(|s| s.rt.as_mut()), sim.as_deref_mut()) {
+            crate::script::with_world(rt, sim, |rt| fnv_game::functions::review_after_trade(&mut rt.game, c));
         }
-        crate::script::engine_menu_closed(script, m.mode);
+        // The Pip-Boy's menu-close event reads GetPipBoyMode 4, closing, in both frames
+        // [documented: GECK wiki GetPipBoyMode, 4/5 closing; hypothesis: the original sends
+        // the event as the Pip-Boy starts down. Pipboy Holo Panel and Titans of the New West,
+        // written for the original, put the power armour's arms back from it only above 3].
+        // Read as 0 here, the arms stayed hidden in power armour (NVU-F local change 50).
+        // The arm's way down keeps the 4 (`crate::pipboy::sync_pipboy_mode`). The screen
+        // menu has none, so the scripts after the event read 0 again.
+        let closing = pip.as_deref().filter(|p| m.mode == Mode::Inventory && crate::pipboy::closes_shown(p)).map(|p| p.frame);
+        let before = closing.and(script.as_mut().and_then(|s| s.rt.as_mut())).map(|rt| rt.game.ui.pipboy_mode.replace(4));
+        crate::script::engine_menu_closed_in(script.as_deref_mut(), sim, m.mode);
+        if let (Some(crate::pipboy::Frame::Screen), Some(before), Some(rt)) = (closing, before, script.and_then(|s| s.rt.as_mut())) {
+            rt.game.ui.pipboy_mode = before;
+        }
     }
     for e in &roots {
         commands.entity(e).despawn();

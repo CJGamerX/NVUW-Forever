@@ -5,7 +5,8 @@ use fnv_actor::resolve::{slot, Part};
 use fnv_game::game::RunCtx;
 use fnv_script::vm::XVal;
 
-fn fixture() -> (App, [[Entity; 5]; 2], [Entity; 2]) {
+/// The arms rig's shapes: `build_rig` gives a [`BipedShape`] to the first-person rig only.
+fn fixture() -> (App, [Entity; 5], Entity) {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -42,39 +43,35 @@ fn fixture() -> (App, [[Entity; 5]; 2], [Entity; 2]) {
         );
     }
     let world = app.world_mut();
-    let roots = std::array::from_fn(|_| {
+    let root = world
+        .spawn((Transform::IDENTITY, Visibility::Inherited))
+        .id();
+    let shapes = [
+        ("armor", 1, "UpperBody"),
+        ("armor", 1, "pipboyonTNW1"),
+        ("armor", 2, "LeftGlove"),
+        ("body:right_hand", 4, "RightHand"),
+        ("armor", 3, "pipboyscreen:0"),
+    ]
+    .map(|(role, form, shape)| {
+        let part = Part {
+            role: role.into(),
+            form: FormId(form),
+            model: String::new(),
+            texture: None,
+        };
         world
-            .spawn((Transform::IDENTITY, Visibility::Inherited))
+            .spawn((
+                BipedShape::new(biped_part_slots(&actors, &part)),
+                Transform::IDENTITY,
+                Visibility::Inherited,
+                ChildOf(root),
+                Name::new(shape),
+            ))
             .id()
     });
-    let shapes = roots.map(|root| {
-        [
-            ("armor", 1, "UpperBody"),
-            ("armor", 1, "pipboyonTNW1"),
-            ("armor", 2, "LeftGlove"),
-            ("body:right_hand", 4, "RightHand"),
-            ("armor", 3, "pipboyscreen:0"),
-        ]
-        .map(|(role, form, shape)| {
-            let part = Part {
-                role: role.into(),
-                form: FormId(form),
-                model: String::new(),
-                texture: None,
-            };
-            world
-                .spawn((
-                    BipedShape::new(biped_part_slots(&actors, &part)),
-                    Transform::IDENTITY,
-                    Visibility::Inherited,
-                    ChildOf(root),
-                    Name::new(shape),
-                ))
-                .id()
-        })
-    });
     app.update();
-    (app, shapes, roots)
+    (app, shapes, root)
 }
 
 pub(super) fn toggle(app: &mut App, slots: &[u32], shown: bool) {
@@ -101,12 +98,10 @@ fn visible(app: &App, shapes: [Entity; 5]) -> [bool; 5] {
 }
 
 #[test]
-fn hides_armor_sleeve_and_hands_in_both_rigs_with_the_screen_still_visible() {
+fn hides_armor_sleeve_and_hands_with_the_screen_still_visible() {
     let (mut app, shapes, _) = fixture();
     toggle(&mut app, &[2, 3, 4], false);
-    for rig in shapes {
-        assert_eq!(visible(&app, rig), [false, false, false, false, true]);
-    }
+    assert_eq!(visible(&app, shapes), [false, false, false, false, true]);
 }
 
 fn mirror_fixture() -> (App, crate::outfits::tests::TestFiles, [Entity; 2]) {
@@ -122,9 +117,11 @@ fn mirror_fixture() -> (App, crate::outfits::tests::TestFiles, [Entity; 2]) {
                 Visibility::Inherited,
                 ChildOf(root),
                 Name::new("Sleeve"),
-                BipedShape::new(slot::UPPER_BODY),
             ))
             .id();
+        if name == "FirstRoot" {
+            world.entity_mut(mesh).insert(BipedShape::new(slot::UPPER_BODY));
+        }
         let rig = crate::limbs::ActorRig {
             reference: FormId::PLAYER_REF.0,
             base: FormId::PLAYER_BASE.0,
@@ -215,8 +212,10 @@ fn the_published_hierarchy_survives_hide_and_restore_in_both_rigs() {
         assert_sleeve_tree(&mut app);
         for (sleeve, parent) in sleeves.into_iter().zip(parents) {
             assert_eq!(app.world().get::<ChildOf>(sleeve).unwrap().parent(), parent);
-            assert_eq!(*app.world().get::<Visibility>(sleeve).unwrap(), visibility);
         }
+        // Only the arms rig's sleeve takes the mask.
+        let [third, first] = sleeves.map(|e| *app.world().get::<Visibility>(e).unwrap());
+        assert_eq!((third, first), (Visibility::Inherited, visibility));
     }
 }
 
@@ -286,35 +285,86 @@ fn insert_node_and_script_visibility_edits_while_hidden_survive_restoration() {
 fn hides_the_device_without_hiding_the_armor() {
     let (mut app, shapes, _) = fixture();
     toggle(&mut app, &[6], false);
-    for rig in shapes {
-        assert_eq!(visible(&app, rig), [true, true, true, true, false]);
-    }
+    assert_eq!(visible(&app, shapes), [true, true, true, true, false]);
 }
 
 #[test]
 fn empty_mask_keeps_appearance_and_rig_roots() {
-    let (mut app, shapes, roots) = fixture();
+    let (mut app, shapes, root) = fixture();
     app.update();
-    for (rig, root) in shapes.into_iter().zip(roots) {
-        assert_eq!(visible(&app, rig), [true; 5]);
-        assert!(rig
-            .into_iter()
-            .all(|e| app.world().get::<ChildOf>(e).unwrap().parent() == root));
-    }
+    assert_eq!(visible(&app, shapes), [true; 5]);
+    assert!(shapes
+        .into_iter()
+        .all(|e| app.world().get::<ChildOf>(e).unwrap().parent() == root));
 
     let (mut app, _files) = super::tests::player_refresh_fixture();
     let player = app.world().resource::<PlayerBody>();
     let roots = player.roots();
     let body = player.body.as_ref().unwrap();
-    assert!(body.third.drawn.iter().any(|shape| {
-        app.world()
-            .get::<BipedShape>(shape.entity)
-            .is_some_and(|slots| slots.slots == slot::UPPER_BODY)
-    }));
+    // The third-person body takes no slot mask (NVU-F local change 50).
+    assert!(!body.third.drawn.is_empty());
+    assert!(body
+        .third
+        .drawn
+        .iter()
+        .all(|shape| app.world().get::<BipedShape>(shape.entity).is_none()));
     app.add_systems(
         PostUpdate,
         sync_hidden_biped_slots.before(VisibilitySystems::VisibilityPropagate),
     );
     app.update();
     assert_eq!(app.world().resource::<PlayerBody>().roots(), roots);
+}
+
+/// The owner's report (2026-12-22): power armour put on and taken off in the Pip-Boy left
+/// the third-person body gone but for the head. A Pip-Boy mod had hidden the upper body and
+/// both hands, a first-person setting [documented: GECK wiki ToggleBipedSlotVisibility,
+/// page as the owner gave it 2026-12-22] (NVU-F local change 50).
+#[test]
+fn hidden_slots_leave_the_third_person_body_drawn() {
+    let (mut app, _files) = super::tests::player_refresh_fixture();
+    app.add_systems(
+        PostUpdate,
+        sync_hidden_biped_slots.before(VisibilitySystems::VisibilityPropagate),
+    );
+    app.update();
+    // The fixture's shapes carry no visibility of their own: give them one to keep.
+    let shapes: Vec<Entity> = app.world().resource::<PlayerBody>().body.as_ref().unwrap().third.drawn.iter().map(|s| s.entity).collect();
+    assert!(!shapes.is_empty());
+    for &e in &shapes {
+        app.world_mut().entity_mut(e).insert(Visibility::Inherited);
+    }
+    // Each third-person shape: whether it is there, and its visibility.
+    let drawn = |app: &App| -> Vec<(bool, Option<Visibility>)> {
+        shapes
+            .iter()
+            .map(|&e| {
+                let e = app.world().get_entity(e).ok();
+                (e.is_some(), e.and_then(|e| e.get::<Visibility>().copied()))
+            })
+            .collect()
+    };
+    let before = drawn(&app);
+    assert!(before.iter().all(|&v| v == (true, Some(Visibility::Inherited))), "{before:?}");
+    toggle(&mut app, &[2, 3, 4], false);
+    assert_ne!(hidden_biped_mask(Some(app.world().resource::<ScriptState>())), 0);
+    assert_eq!(drawn(&app), before);
+}
+
+/// Pipboy Holo Panel sets its Pip-Boy's slot mask to 0 in power armour while the Pip-Boy
+/// is down: the body leaves a worn armour so cleared undrawn, and draws it again once the
+/// mask is back (NVU-F local change 50).
+#[test]
+fn a_worn_armour_whose_mask_a_script_cleared_is_not_drawn() {
+    let (mut app, _files) = super::tests::player_refresh_fixture();
+    let armour = crate::outfits::tests::ARMOUR;
+    let worn = |app: &App| app.world().resource::<PlayerBody>().body.as_ref().unwrap().worn.clone();
+    assert!(worn(&app).contains(&armour));
+    app.world_mut().resource_mut::<SimState>().world.mutate_item_override(armour, |o| o.slots = Some(0));
+    app.update();
+    assert!(!worn(&app).contains(&armour), "{:?}", worn(&app));
+    let own = app.world().resource::<SimState>().forms.item(armour).and_then(|i| i.slots);
+    app.world_mut().resource_mut::<SimState>().world.mutate_item_override(armour, |o| o.slots = own);
+    app.update();
+    assert!(worn(&app).contains(&armour));
 }

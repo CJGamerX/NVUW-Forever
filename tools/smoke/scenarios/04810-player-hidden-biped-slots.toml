@@ -16,7 +16,7 @@ order = [[
   "pipboy: the menus are on the model's screen",
 ]]
 expect = [
-  { text = "player body: hidden biped slots 0x00044", count = 1, label = "both hidden bits reach the player rigs" },
+  { text = "player body: hidden biped slots 0x00044", count = 1, label = "both hidden bits reach the arms rig" },
   { text = "player body: hidden biped slots 0x00000", count = 1, label = "the mask clears on restoration" },
   { text = "pipboy: the menus are on the model's screen", count = 1, label = "only the restored opening claims the device" },
 ]

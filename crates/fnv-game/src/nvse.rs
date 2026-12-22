@@ -290,6 +290,30 @@ fn weapon_field(name: &str) -> Option<(&'static str, &'static str)> {
 }
 
 impl Game<'_> {
+    /// Whether a script gave `armor` a worn model (SetBipedModelPathAlt, male MODL or
+    /// female MOD3) other than its record's, compared as the body loads them: case,
+    /// slashes and a leading `meshes\` aside. A path set back to the record's is none.
+    /// The Pip-Boy menus take the screen menu while the worn Pip-Boy has one
+    /// (`nvf_play::pipboy::device_pipboy`, NVU-F local change 50).
+    pub fn biped_model_swapped(&self, armor: FormId) -> bool {
+        fn authored<'d>(data: &'d crate::data::GameData, form: FormId, sub: &str) -> Option<&'d str> {
+            ["", "model"].into_iter().find_map(|path| match data.record_field(form, sub, path) {
+                Some(serde_json::Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            })
+        }
+        fn norm(path: &str) -> String {
+            let p = path.trim().replace('/', "\\").to_ascii_lowercase();
+            p.strip_prefix("meshes\\").map(str::to_owned).unwrap_or(p)
+        }
+        let original = self.unclone(armor);
+        let own_male = authored(self.data, original, "MODL");
+        let own_female = authored(self.data, original, "MOD3").or(own_male);
+        let [male, female] = self.biped_model_path_overrides(armor);
+        let differs = |set: Option<&str>, own: Option<&str>| set.is_some_and(|s| own.is_none_or(|o| norm(s) != norm(o)));
+        differs(male, own_male) || differs(female, own_female)
+    }
+
     /// The session's male (MODL) and female (MOD3) worn-model paths. World models
     /// (MOD2 and MOD4) are separate fields. An empty string clears that sex's override
     /// for appearance, while script getters continue to read back the written value.

@@ -378,7 +378,7 @@ fn allowed(glance: &Glance, state: PlayState, paused: bool, use_pipboy: &UsePipB
 pub(super) fn update(
     input: ControlInput,
     gate: Gate,
-    sim: Option<ResMut<SimState>>,
+    mut sim: Option<ResMut<SimState>>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
     (mut active, mut fresh, mut live): (ResMut<ActiveMenu>, ResMut<FreshMenu>, ResMut<LiveMenu>),
     mut pip: ResMut<PipBoy>,
@@ -424,7 +424,7 @@ pub(super) fn update(
             taken.take();
             // The scripts see the Pip-Boy as a menu now, as when it is opened the usual way.
             if let Some(m) = active.0.as_ref().map(|m| m.mode) {
-                crate::script::engine_menu_opened(script.as_deref_mut(), m);
+                crate::script::engine_menu_opened_in(script.as_deref_mut(), sim.as_deref_mut(), m);
             }
             // A glance kept in third person (`super::keeps_view`): the full Pip-Boy is on the arm in first person,
             // as from Tab, and the view goes back to third person when it is put down.

@@ -40,7 +40,9 @@
 //!   the device's three buttons as a header in place of the page's title. It is the
 //!   frame in use ([`Frame`]) whenever the player wears no Pip-Boy, so the inventory never
 //!   needs one, and when the Gameplay setting Use Pip-Boy is off, which also takes the
-//!   Pip-Boy and its glove off (on puts them back on) [design: owner, 2026-10-31].
+//!   Pip-Boy and its glove off (on puts them back on) [design: owner, 2026-10-31]. A worn
+//!   Pip-Boy that cannot hold the menus on the arm gets it too: one a script gave another
+//!   model or a zero slot mask ([`device_pipboy`]; NVU-F local change 50).
 //!   Nothing moves the arm, the view or the blur then; the pages do not know which frame
 //!   they are in.
 //! - **Drawing.** [`frame`] draws what every page shares (the background, the tab line)
@@ -305,9 +307,10 @@ pub const SETTING_KEY: &str = "UsePipBoy";
 const PIPBOY_GLOVE: u32 = 0x0002_5B83;
 const PIPBOY: u32 = 0x0001_5038;
 
-/// The frame the menus use: the screen when the setting says so or no Pip-Boy is worn.
-pub fn frame_for(on_screen: bool, wears_pipboy: bool) -> Frame {
-    if on_screen || !wears_pipboy {
+/// The frame the menus use: the screen when the setting says so or no worn Pip-Boy can
+/// hold them on the arm ([`device_pipboy`]).
+pub fn frame_for(on_screen: bool, device: bool) -> Frame {
+    if on_screen || !device {
         Frame::Screen
     } else {
         Frame::Device
@@ -318,10 +321,57 @@ pub fn frame_for(on_screen: bool, wears_pipboy: bool) -> Frame {
 /// bit as `fnv_actor::resolve::slot::PIPBOY`, which the body draws on the arm].
 const PIPBOY_SLOT: u32 = 1 << 6;
 
+/// The worn Pip-Boy: an equipped item in the Pip-Boy's body slot by its record.
+pub fn worn_pipboy(sim: &crate::sim::SimState) -> Option<fnv_sim::FormId> {
+    let inv = sim.world.peek(fnv_sim::FormId::PLAYER_REF).and_then(|r| r.inventory.as_ref())?;
+    inv.equipped().into_iter().find(|&id| sim.forms.item(id).and_then(|i| i.slots).is_some_and(|s| s & PIPBOY_SLOT != 0))
+}
+
 /// Whether the player wears a Pip-Boy: an equipped item in the Pip-Boy's body slot.
 pub fn wears_pipboy(sim: &crate::sim::SimState) -> bool {
-    let Some(inv) = sim.world.peek(fnv_sim::FormId::PLAYER_REF).and_then(|r| r.inventory.as_ref()) else { return false };
-    inv.equipped().into_iter().any(|id| sim.forms.item(id).and_then(|i| i.slots).is_some_and(|s| s & PIPBOY_SLOT != 0))
+    worn_pipboy(sim).is_some()
+}
+
+/// Why the worn Pip-Boy cannot hold the menus on the arm, if it cannot ([`device_pipboy`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoDevice {
+    /// None is worn.
+    NoneWorn,
+    /// A script set its slot mask to 0: the body does not draw it (nvforever
+    /// `player_body::equipped`).
+    NoSlots,
+    /// A script gave it another model (`fnv_game::Game::biped_model_swapped`).
+    OtherModel,
+}
+
+/// Whether the worn Pip-Boy can hold the menus on the arm (`Ok`), or why not: one is
+/// worn, the body draws it and it has its own model. A Pip-Boy that a script gave another model, as Pipboy Holo
+/// Panel does in power armour, gets the screen menu instead. That keeps the screen menu
+/// the Holo Panel had in power armour before NVU-F local change 50 kept its Pip-Boy on
+/// [design: owner, 2026-12-22, "keep the original workaround ... uses his alternative
+/// hud"]. Change 50 also stops drawing a Pip-Boy whose slot mask a script set to 0,
+/// so the arm would have nothing to hold the menus.
+pub fn device_pipboy(sim: &crate::sim::SimState, game: Option<&fnv_game::Game>) -> Result<(), NoDevice> {
+    let id = worn_pipboy(sim).ok_or(NoDevice::NoneWorn)?;
+    if sim.world.item_override(id).and_then(|o| o.slots) == Some(0) {
+        return Err(NoDevice::NoSlots);
+    }
+    if game.is_some_and(|g| g.biped_model_swapped(id)) {
+        return Err(NoDevice::OtherModel);
+    }
+    Ok(())
+}
+
+/// [`device_pipboy`] from the systems' resources, logged as `pipboy: frame …` gives it.
+fn device_frame(sim: Option<&crate::sim::SimState>, script: Option<&crate::script::ScriptState>) -> Result<(), NoDevice> {
+    sim.map_or(Err(NoDevice::NoneWorn), |s| device_pipboy(s, script.and_then(|s| s.rt.as_ref()).map(|rt| &rt.game)))
+}
+
+/// Whether the menu closing now takes the Pip-Boy away from the view. It is up or coming
+/// up, and is not the live one (no menu to the scripts), the hidden warm-up or a test's
+/// pose. Its menu-close event reads `GetPipBoyMode` 4, closing (`crate::menu::close_menu`).
+pub(crate) fn closes_shown(pip: &PipBoy) -> bool {
+    matches!(pip.phase, Phase::Raising | Phase::Up) && !pip.manual_pose && !pip.live && !pip.warming.as_ref().is_some_and(|w| w.covered)
 }
 
 /// Where the Pip-Boy is.
@@ -863,13 +913,7 @@ fn sync_pipboy_lowering_before_scripts(
 ) {
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     let inventory_open = active.as_deref().and_then(|a| a.0.as_ref()).is_some_and(|m| m.mode == Mode::Inventory);
-    if !inventory_open
-        && pip.frame == Frame::Device
-        && !pip.manual_pose
-        && !pip.live
-        && !pip.warming.as_ref().is_some_and(|w| w.covered)
-        && matches!(pip.phase, Phase::Raising | Phase::Up)
-    {
+    if !inventory_open && pip.frame == Frame::Device && closes_shown(&pip) {
         rt.game.ui.pipboy_mode = Some(4);
     }
 }
@@ -961,7 +1005,15 @@ fn setup_screen(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 
 /// The Pip-Boy is up while the player's inventory is open, and in first person (on the
 /// arm; the screen menu leaves the view alone).
-fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
+fn follow_menu(
+    active: Res<ActiveMenu>,
+    mut pip: ResMut<PipBoy>,
+    mut control: ResMut<PlayerControl>,
+    use_pipboy: Res<UsePipBoy>,
+    sim: Option<Res<crate::sim::SimState>>,
+    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    script: Option<Res<crate::script::ScriptState>>,
+) {
     if pip.manual_pose { return; }
     let inventory = active.0.as_ref().is_some_and(|m| m.mode == Mode::Inventory);
     if inventory && !matches!(pip.phase, Phase::Raising | Phase::Up) {
@@ -975,8 +1027,12 @@ fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: Re
                 pip.page = page;
                 pip.tabs[page.index()] = tab;
             }
-            pip.frame = frame_for(!use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy));
-            info!("pipboy: frame {:?}", pip.frame);
+            let device = device_frame(sim.as_deref(), script.as_deref());
+            pip.frame = frame_for(!use_pipboy.on, device.is_ok());
+            match device {
+                Err(why @ (NoDevice::NoSlots | NoDevice::OtherModel)) if use_pipboy.on => info!("pipboy: frame {:?} (the worn Pip-Boy: {why:?})", pip.frame),
+                _ => info!("pipboy: frame {:?}", pip.frame),
+            }
             if pip.frame == Frame::Device && !keeps_view(&pip, &control) {
                 pip.saved_pov = Some(control.pov);
             }
@@ -1009,16 +1065,20 @@ pub fn keeps_view(pip: &PipBoy, control: &PlayerControl) -> bool {
 /// (ITEMS > Apparel): to the screen menu, the view goes back to what it was and the arm
 /// is gone; to a warm device, the arm is up at once. A cold device raises from the
 /// bottom so the hidden hold can precede it [design: nvforever/pipboy_arm.rs, #1803].
-fn follow_frame(mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>) {
+fn follow_frame(mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, script: Option<Res<crate::script::ScriptState>>) {
     if pip.phase != Phase::Up {
         return;
     }
-    let want = frame_for(!use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy));
+    let device = device_frame(sim.as_deref(), script.as_deref());
+    let want = frame_for(!use_pipboy.on, device.is_ok());
     if want == pip.frame {
         return;
     }
     pip.frame = want;
-    info!("pipboy: frame {want:?}");
+    match device {
+        Err(why @ (NoDevice::NoSlots | NoDevice::OtherModel)) if use_pipboy.on => info!("pipboy: frame {want:?} (the worn Pip-Boy: {why:?})"),
+        _ => info!("pipboy: frame {want:?}"),
+    }
     match want {
         Frame::Screen => {
             if let Some(p) = pip.saved_pov.take() {

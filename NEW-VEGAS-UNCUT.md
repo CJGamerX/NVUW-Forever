@@ -3,7 +3,7 @@
 > **Unofficial.** This fork is not made or supported by the NVForever project or by the
 > authors of the mods in the list. Please do not take its bugs to them.
 
-**Status: forty-six local engine changes; builds on Linux and, cross-compiled, for Windows;
+**Status: fifty local engine changes; builds on Linux and, cross-compiled, for Windows;
 not yet played through.** This branch is NVForever upstream `main` at commit `20e437a6d`
 (2026-12-20, version 0.10.1) plus the changes in
 [`LOCAL-CHANGES.md`](docs/new-vegas-uncut/LOCAL-CHANGES.md) and the files listed below.

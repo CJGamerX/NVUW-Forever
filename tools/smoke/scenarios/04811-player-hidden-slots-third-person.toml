@@ -1,0 +1,17 @@
+[[scenario]]
+name = "player-hidden-slots-third-person"
+source = "docs/spec-notes/actors.md, player biped slots; docs/spec-notes/ext-last-core.md, zero biped slots mask (NVU-F local change 50)"
+note = "With only FalloutNV.esm, do what a Pip-Boy mod does around power armour: clear the Pip-Boy's slots mask and unequip it (it stays on), give the mask back, hide the upper body and both hands, then take T-45d off and look at the player in third person."
+areas = ["actors", "pipboy"]
+paths = ["engine/nvforever/src/player_body.rs", "engine/nvforever/src/player_body/hidden_biped_slots_tests.rs", "crates/fnv-game/src/functions/items.rs", "crates/fnv-game/tests/armo_overrides.rs", "docs/spec-notes/actors.md", "docs/spec-notes/ext-last-core.md"]
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice", "--no-music", "--no-messages", "--size", "1280x720", "--plugins", "FalloutNV.esm"]
+env = { RUST_LOG = "info,nvforever::player_body=debug", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONTROL = "6:view", NVF_PLAY_TEST_CONSOLE = '8:player.AddPerk PowerArmorTraining;player.AddItem ArmorPowerT45d 1;player.EquipItem ArmorPowerT45d;SetEquipmentSlotsMask 0 PipBoy;player.UnequipItem PipBoy 0 1;PrintC "slotless pipboy equipped %g", (player.GetEquipped PipBoy);SetEquipmentSlotsMask 64 PipBoy;9:ToggleBipedSlotVisibility 2 0;ToggleBipedSlotVisibility 3 0;ToggleBipedSlotVisibility 4 0;player.UnequipItem ArmorPowerT45d;PrintC "arms hidden %g/%g/%g armour %g", (ToggleBipedSlotVisibility 2), (ToggleBipedSlotVisibility 3), (ToggleBipedSlotVisibility 4), (player.GetEquipped ArmorPowerT45d);10:close', NVF_PLAY_TEST_SHOTS = "14:third-person-arms-hidden.png" }
+run_seconds = 18
+order = [[
+  "slotless pipboy equipped 1",
+  "arms hidden 0/0/0 armour 0",
+]]
+expect = [
+  { text = "player body: hidden biped slots 0x0001c", count = 1, label = "the upper body and both hands are hidden" },
+]
+manual = "third-person-arms-hidden.png shows the whole body, arms and hands too: the hidden slots hide only the first-person arms"

@@ -635,13 +635,26 @@ fn secs(since: Instant) -> f64 {
 /// The container or inventory menu opened (menu.rs): it is the runtime's open menu
 /// (`Game::open_menu`), MenuMode 1008 / 1002 from the next frame.
 pub fn engine_menu_opened(script: Option<&mut ScriptState>, mode: Mode) {
-    if let Some(rt) = script.and_then(|s| s.rt.as_mut()) {
+    engine_menu_opened_in(script, None, mode);
+}
+
+/// [`engine_menu_opened`] with the played world in place when one is given. JIP's
+/// menu-open handlers run at once and act on that world: on the stand-in world the runtime
+/// holds between frames, their changes were lost. Pipboy Holo Panel's slot masks were
+/// among them (NVU-F local change 50).
+pub fn engine_menu_opened_in(script: Option<&mut ScriptState>, sim: Option<&mut SimState>, mode: Mode) {
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return };
+    let open = |rt: &mut Runtime| {
         let code = menu_code(mode);
         rt.game.open_menu(code);
         // The container's OnOpen, next frame with the world in place (`Game::queue_ref_event`).
         if let Mode::Container(c) = mode {
             rt.game.queue_ref_event(c, event::ON_OPEN, Some(FormId::PLAYER_REF));
         }
+    };
+    match sim {
+        Some(sim) => with_world(rt, sim, open),
+        None => open(rt),
     }
 }
 
@@ -650,11 +663,22 @@ pub fn engine_menu_opened(script: Option<&mut ScriptState>, mode: Mode) {
 /// meanwhile then opens), or forgotten when it waits under the tutorial menu
 /// (`Game::engine_menu_closed`).
 pub fn engine_menu_closed(script: Option<&mut ScriptState>, mode: Mode) {
-    if let Some(rt) = script.and_then(|s| s.rt.as_mut()) {
+    engine_menu_closed_in(script, None, mode);
+}
+
+/// [`engine_menu_closed`] with the played world in place when one is given, for JIP's
+/// menu-close handlers, as [`engine_menu_opened_in`] (NVU-F local change 50).
+pub fn engine_menu_closed_in(script: Option<&mut ScriptState>, sim: Option<&mut SimState>, mode: Mode) {
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return };
+    let close = |rt: &mut Runtime| {
         rt.game.engine_menu_closed(menu_code(mode));
         if let Mode::Container(c) = mode {
             rt.game.queue_ref_event(c, event::ON_CLOSE, Some(FormId::PLAYER_REF));
         }
+    };
+    match sim {
+        Some(sim) => with_world(rt, sim, close),
+        None => close(rt),
     }
 }
 

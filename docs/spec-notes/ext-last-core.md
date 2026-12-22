@@ -480,6 +480,15 @@ module's session-only lifetime.
 
 ### Zero biped slots mask (`w6d7p2_31`)
 - **`SetEquipmentSlotsMask 0` makes armor unequippable** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `ShowOffNVSE Plugin 184`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, committed probe `w6d7p2_31_set_equipment_slots_mask_settled` in `tools/capture/nvse/catalogs/wave6d7_zero_slot_armor.json`]: clearing an `ARMO`'s biped slots mask to `0` prevents equipping it (`m0=0(eq=0,occ=72)`), while moving it to another non-zero slot (`128`, slot 7) allows equipping alongside an UpperBody armor (`PROBE|w6d7p2_31_set_equipment_slots_mask_settled|orig=4|m80=128(l=1,c=1,s7=1,s2=1,occ=204)|m0=0(eq=0,occ=72)`).
+- **A worn armour whose mask a script set to 0 stays on through `UnequipItem`**, and the call
+  does nothing else [hypothesis: NVU-F local change 50; the probe above took the armour off
+  before clearing its mask, so this case was never captured]. Pipboy Holo Panel, written for
+  the original, clears its worn Pip-Boy's mask when power armour goes on, takes the Pip-Boy
+  off and puts it back the next frame, and waits for `GetEquipped` before it gives the mask
+  back. A zero-mask armour cannot be put on, so the wait only ends if the Pip-Boy never came
+  off. Taken off here, the Pip-Boy stayed off, and the wait ran once the armour came off,
+  hiding the player's arms (`fnv_game::functions::items::unequip_item`). The player's own
+  inventory click still takes such an item off.
 
 ## 12. Read-only INI getters (`GetNumericINISetting`, `GetStringINISetting`)
 

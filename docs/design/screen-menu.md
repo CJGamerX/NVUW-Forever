@@ -67,6 +67,15 @@ The inventory, and every other page, must not depend on a Pip-Boy being equipped
   BMDT]. It is chosen when the menus open and followed while they are up: taking the
   Pip-Boy off in ITEMS > Apparel moves the menus to the screen at once, putting it on (with
   the setting off) brings the arm up.
+- **A worn Pip-Boy that cannot hold the menus** gets the screen menu too
+  (`pipboy::device_pipboy`, NVU-F local change 50). That is the case when a script gave it
+  a model other than its record's (`fnv_game::Game::biped_model_swapped`). It is also the
+  case when a script set its slot mask to 0, because the body then does not draw it. Pipboy
+  Holo Panel does both in power armour: it puts its panel model on the Pip-Boy and clears
+  the mask while the Pip-Boy is down. Before change 50, the mod's Pip-Boy came off in power
+  armour, so the menus were the screen menu. The owner asked to keep that [design: owner,
+  2026-12-22, "keep the original workaround ... uses his alternative hud"]. A model set back
+  to the record's brings the arm back.
 - So the player can unequip the Pip-Boy (from ITEMS > Apparel, a mod that removes or
   replaces it, or a script's `UnequipItem`) and Tab still opens the full inventory.
 - All pages work without it: STATS, ITEMS, and DATA with the maps, quests, notes and the
