@@ -207,6 +207,19 @@ without `--data` that must start like a player's sets `NVF_REPORTS=0`.
   CI says": the push checks above are for that.
 - Comment on the issue that a pull request is under way (link it). Leaving work
   unfinished: say so in the draft's description and on the issue, or close it.
+- **Small fixes travel together** (owner decision 2026-12-22, #9641): a CI run costs the
+  same for one fix as for five, and runs wait hours for runners. A session that takes
+  small issues takes up to five in the same area (one crate or one subsystem), comments on
+  each as above, and puts them in one pull request: one commit per issue, each naming its
+  issue, and a `Fixes #n` line for each in the description, whose title names the area.
+  - Small means a bug fix that changes no default, needs no yes from the owner
+    ("Graphics board", "Settings rows") and touches no contested rule. Anything else gets
+    a pull request of its own, as does one part of a bigger issue.
+  - A fix that stalls (a failing check it cannot explain, a question for the owner) leaves
+    the batch for a pull request of its own; it does not hold the others.
+  - Merge a batch with a merge commit, never squashed, so each fix stays one commit that
+    can be reverted alone.
+  - Outside contributors keep one pull request per change (CONTRIBUTING.md).
 
 ## Graphics board (rendering and graphics options)
 
