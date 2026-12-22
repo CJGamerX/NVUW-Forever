@@ -111,6 +111,13 @@ Build timings taken for this audit on a 4-core, 15 GB machine (a hosted runner's
 | `fnv-game`'s dependencies and library, from nothing | 170 s |
 | The `fnv-game` library alone, optimisation level 3 | 115 s |
 | The same at level 1 | 104 s |
+| `cargo test -p fnv-game --no-run` after that (the library with its tests, and 34 test binaries) | 503 s |
+
+In the test build the library compiled with its unit tests took 229 s, twice the library
+alone, and the largest test binaries 155 s (`integration`), 82 s (`synthetic`) and 80 s
+(`ysi_filename_source`); 1,283 s of compiler time ran in 503 s on four cores. Test code is
+56% of the crate's lines, so the test build, not the library, is what the `core` job waits
+for: splitting the crate helps its tests most, and fewer test binaries (§3.4) fewer links.
 
 ## 2. Process
 
