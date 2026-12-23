@@ -582,7 +582,7 @@ impl Game<'_> {
     /// [`Game::kill`], with the hit that killed if one did (`RefExtra::killing_hit`, set
     /// before anything of the death runs). The player's own death is no kill to count, by
     /// anyone's hand [design: nobody has looked at what the original counts].
-    fn die(
+    pub(crate) fn die(
         &mut self,
         r: FormId,
         killer: Option<FormId>,
@@ -979,6 +979,10 @@ impl Game<'_> {
         if !actor::actor_value(self, r, HEALTH).is_ok_and(|v| v <= 0.0) {
             return;
         }
+        // Another Kick in the Head's hold keeps the player up (`crate::kick_in_the_head`).
+        if player && self.kick_keeps_up() {
+            return;
+        }
         if self.is_essential(r) && !player {
             self.knock_out(r, crate::unconscious::Cause::Essential, None);
         } else {
@@ -1089,7 +1093,13 @@ impl Game<'_> {
             return HitResult { health: before, max_health, ..HitResult::default() };
         }
         let essential = self.is_essential(target);
-        let floor = if essential || immortal == 1 { 1.0 } else { 0.0 };
+        // Another Kick in the Head's hold: a hit that would kill the player leaves 1 Health
+        // for the mod's next look (`crate::kick_in_the_head`, NVU-F local change 52).
+        let held = target == FormId::PLAYER_REF && !essential && immortal == 0 && {
+            let hit = crate::game::LastHit { attacker: info.attacker, weapon: info.weapon, location: info.location, critical: info.critical, explosion: info.explosion };
+            self.kick_holds(before, damage, info.attacker, hit)
+        };
+        let floor = if essential || immortal == 1 || held { 1.0 } else { 0.0 };
         let dealt = damage.max(0.0).min((before - floor).max(0.0));
         // JIP's hit record, then its hit handlers, before the damage [documented:
         // SetOnHitEventHandler; observed: jip-hits, Health in the handler is the value
@@ -1198,6 +1208,8 @@ impl Game<'_> {
         }
         let health = actor::actor_value(self, target, HEALTH).unwrap_or(before - dealt);
         self.hits_running.pop();
+        // The hold keeps the player at 1 Health whatever the hit's own scripts took.
+        let health = if held && self.kick_keeps_up() { actor::actor_value(self, target, HEALTH).unwrap_or(health) } else { health };
         let mut out = HitResult { dealt, health, max_health, ..HitResult::default() };
         if let Some(l) = info.limb {
             let (condition, crippled) = self.hit_limb(target, l, max_health);
@@ -1213,8 +1225,8 @@ impl Game<'_> {
             let part = crate::challenges::body_part(info.limb.map(|l| l.condition), info.location);
             self.coop_kills.hits_out.push(crate::coop_kills::HitCredit { player: guest, target, weapon: info.weapon, part, dealt, critical: info.critical, crippled: out.crippled });
         }
-        // Immortal mode 1 holds the player at 1 HP: no death, no knockout.
-        if health <= floor && !self.is_dead(target) && immortal == 0 {
+        // Immortal mode 1 holds the player at 1 HP: no death, no knockout; so does the hold.
+        if health <= floor && !self.is_dead(target) && immortal == 0 && !held {
             if essential {
                 // Said its KOed line when knocked out now (`Game::knock_out`).
                 out.knocked_out = self.knock_out(target, crate::unconscious::Cause::Essential, info.attacker);

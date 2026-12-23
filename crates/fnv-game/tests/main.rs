@@ -119,6 +119,7 @@ mod jip6;
 mod jip7;
 mod jip8;
 mod jip9;
+mod kick_in_the_head;
 mod knockdowns;
 mod lighting_session;
 mod itr_actor_landed;

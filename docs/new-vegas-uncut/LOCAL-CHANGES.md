@@ -6,7 +6,8 @@ version 0.9.2); both were moved over (see "Moved to the nightly" and "Moved to 0
 below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 44 on `35e88d78f`
 (see "Moved to 0.10.1 at 20e437a6d"). Changes 45 and 46 were made on `20e437a6d`
 (2026-12-20), changes 47 to 49 on `17d82951d` (2026-12-21), change 50 on `fd5593084`
-(2026-12-22), and change 51 on `4cf797a6e` (2026-12-22).
+(2026-12-22), change 51 on `4cf797a6e` (2026-12-22), and change 52 on `5540658a8`
+(2026-12-22).
 
 Each change gets a number and four things: what was changed (with the file and function),
 why, the evidence (tagged `[documented]`, `[observed]` or `[hypothesis]`, as the charter
@@ -2991,6 +2992,90 @@ hide or meat is taken):
 
 **Checked.** See "Change 51, checked" below.
 
+### 52. Another Kick in the Head's knockout comes in place of a one-hit death
+
+**What.**
+
+- `crates/fnv-game/src/kick_in_the_head.rs` (new): while Another Kick in the Head is ready
+  to knock the player out, a hit that would kill the player leaves 1 Health instead. This
+  is the hold. It lasts until the mod's watching quest has looked again:
+  - The mod's knockout spell, cast on the player, ends the hold before the spell's start
+    runs, so just before the screen blacks out. The mod then sets the Health itself.
+  - A pass of the watching quest that cast nothing ends the hold, and the hit held lands:
+    all the Health the hold kept off is taken. So the player dies of the hit, its attacker
+    the killer, unless healed meanwhile by more than that. A pass that put the knockout
+    off for later (its `iActivate`, while the player's controls are off) keeps the hold.
+  - The watching quest stopping ends the hold the same way.
+  - While the hold is on, nothing takes the player below 1 Health: another hit, a hit's
+    script, a script's DamageActorValue. Healing goes on.
+  - Ready means the watching quest (RobARFastDamageQuest) runs and the main quest's
+    (RobARQuest's) `iHeroValue` is 0. The records are found by their Editor IDs. Without
+    them, or while the mod cools down, a hit kills as before.
+- `crates/fnv-game/src/combat.rs` (`Game::hit`, `health_lowered`): the hold's floor of 1,
+  and the Health raised back to 1 while it lasts. `die` is callable within the crate.
+- `crates/fnv-game/src/game.rs` (`run_blocks`, `stop_quest`, `apply_magic_item_with`):
+  the three ends above.
+- Tests: `fnv-game` `integration`'s `kick_in_the_head`, seven tests on records of our own
+  under the mod's Editor IDs: the knockout ends the hold; it ends it whatever the knockout
+  does with the Health; a no from the mod kills, by the shooter; a knockout put off keeps
+  the hold; a no lands the hit held on the Health healed meanwhile (a heal of 30 after a
+  hit 10 past death leaves 20, a regeneration's half point leaves the player dead); during
+  the cool-down or without the watching quest a hit kills; and the watching quest
+  stopping kills.
+
+**Why.** The owner asked on 2026-12-22: "I want another kick in the head mod to freeze the
+health value and then unfreeze it just before blacking out, so that the death alternative
+part of that mod actually works right instead of killing the player immediately after
+shooting player in the head."
+
+Headless with the list, a head hit from Doc Mitchell, far over the player's Health, left
+the player at -14 of 94 Health, and the player died. About 4 s later the mod's knockout ran
+on the dead player. A hit to 11% instead was seen by the mod. "Blacking Out" came about 2 s
+later, and the next hit knocked the player out: a dream, the player's items taken, the
+Health made whole.
+
+The mod looks at the Health from a quest script, every half second in combat and every two
+seconds out of it. A hit that takes the player from above its thresholds to 0 is over
+before it looks.
+
+**Evidence.**
+
+- [observed] The headless runs of 2026-12-22 with the list (above), with a probe script of
+  ours that printed the mod's quest variables as they changed.
+- [observed] The mod's plugin, read with `fnvtool` (nothing of it is copied here):
+  - its watching quest's delays and tests, in their order;
+  - its knockout spell's start: the fade to black, then a dream or a rescue;
+  - its main quest's hero value: 0 while the knockout is ready, set at the knockout, other
+    values during the cool-down.
+- [design: the owner, 2026-12-22, "freeze the health value and then unfreeze it just
+  before blacking out"] The hold, and its end when the knockout is cast.
+- [design] When the mod's roll says no, the hit held lands, as the hit would have killed.
+  The mod's knockout chance still decides, as it does for the hits it sees.
+  [observed: the mod's readme, its FAQ] A death stays possible on purpose, the chance is
+  set in its MCM page, and the mod stays off in some places and for a while after a
+  knockout.
+- [design] The floor of 1 Health is ToggleImmortalMode 1's.
+- [observed] In the list's headless run the player's Health rose during the hold
+  (GetHealthPercentage 0.013, then 0.016 a second later): something in the list
+  regenerates it. Under a first rule, any heal during the hold saved the player, so every
+  no from the mod would have been passed by. The hit held now lands in full.
+- [design] The hold is not saved.
+
+**Known limits.**
+
+- Not yet played.
+- A hit held leaves the player at 1 Health until the mod's next look: up to half a second
+  in combat, two seconds out of it. Whatever tests the Health in that time sees 1.
+- When the mod's roll says no (its knockout chance, 50% in the headless runs, is set in its
+  MCM page), the player dies of the hit a moment later than before, unless a heal in that
+  moment outweighed it.
+- A lethal fall or drowning is a hit here too, so it is held as well. A script's
+  DamageActorValue starts no hold and kills as before.
+- A game saved during the hold loads with the player alive at 1 Health.
+- An essential player, or one under ToggleImmortalMode, is as before: no hold.
+
+**Checked.** See "Change 52, checked" below.
+
 ## Moved to the nightly (2026-12-13)
 
 The base moved from `fed199e` (2026-12-11) to upstream `main` at `82dd533` (2026-12-13,
@@ -3629,3 +3714,58 @@ runs the tests.
   again (the Quick Loot test renamed), both clippy runs clean, the Python suites,
   `tools/smoke verify` and the guard fine; the thirteenth mutation check, and the fridge
   and gecko runs, above.
+
+## Change 52, checked (2026-12-22, Linux)
+
+With changes 1 to 52 in place on upstream `main` `20e437a6d`, in release, as upstream's CI
+runs the tests.
+
+- The new tests pass: `fnv-game` `integration`'s seven `kick_in_the_head` tests.
+- Root workspace: 7,305 passed in 177 test programs (30 ignored), 0 failed, counting one
+  result line a program; seven more than for change 51, the new tests. Clippy with
+  `-D warnings`: clean.
+- `nvforever`'s library: 5,618 passed (5 ignored). `nvf-play`'s library, with its test
+  features: 4,897 passed (9 ignored). Both as for change 51.
+- The engine workspace's own tests, all 40 programs (run with `--no-fail-fast`): 1,297 pass
+  (5 ignored), and one fails, upstream's: `nvf-coop`'s feature 7759 has no name, fixed on
+  upstream `main` by #9335. Engine clippy with `-D warnings`: clean, but for the vendored
+  `gilrs`'s two warnings.
+- Upstream CI's Python self-tests (codemod_wasm 10, parity-lab 66, capture 506, smoke 322
+  with 5 skipped, stress 113 with 2 skipped, profile 12, codemods 17, release 107) and
+  `tools/smoke verify` (2,442 scenarios): fine. The game-data guard's steps, on the
+  tracked files and the new ones: fine.
+- Mutation checks, eleven in eleven builds, each file put back byte for byte afterwards:
+  - No hold: the first test fails at "the hit is held".
+  - The knockout's cast does not end the hold: it fails at "the knockout set the Health
+    itself" (-401: the hit held landed after the pass).
+  - Nothing is decided after the watching quest's pass: the no test fails at "the
+    watching quest's pass cast nothing".
+  - A knockout put off is a no: its test fails at "the mod waits for the player's
+    controls".
+  - A heal during the hold saves nobody: the heal test fails at "healed by more than the
+    hold kept off".
+  - The watching quest's stop does nothing: its test fails, the player alive and held.
+  - The cool-down is not looked at: the cool-down test fails at "cooling down".
+  - A script's damage during the hold is not kept off: the first test fails at "nor a
+    script's damage".
+  - The hit held still kills at its floor: the first test fails at "the hit is held".
+  - Any heal during the hold saves the player (the first rule, which the list's
+    regeneration passed, Evidence above): the heal test fails at "a regeneration's bit of
+    Health does not outweigh the hit".
+  - The hit held does not land when the hold ends without the knockout: the heal test
+    fails at "100 - 110 + 30" (31).
+- Headless with the owner's list (755 mod folders, the Linux install's load order), in
+  Goodsprings, out of combat, with the mod's knockout chance set by the console and a
+  probe script of ours printing the mod's quest variables:
+  - Chance 100: Doc Mitchell's head hit of 9,999 (4,999.5 after the difficulty) is held:
+    "health 1/94", the player alive. 1.6 s later the mod's pass casts its knockout and the
+    hold ends. The screen fades to black (FadeToBlackPermanent), the mod moves the player
+    to its cell (0x23004536), the Health is whole again and the hero value is 2. Nobody
+    dies. Before this change the same hit killed the player, and the knockout ran on the
+    dead player about 4 s later.
+  - Chance 0: the same hit is held, and the Health rises meanwhile (GetHealthPercentage
+    0.013, then 0.016). At the mod's next pass, 1.9 s after the hit, the hit held lands:
+    the player dies, and the death camera plays.
+  - The mod's own path, a hit to 9 of 94 Health and a small one 7 s later: as before
+    this change. "BLACKING OUT" 1.8 s after the first, the knockout 1 s after the second,
+    the player moved to a dream (0x2300637E).

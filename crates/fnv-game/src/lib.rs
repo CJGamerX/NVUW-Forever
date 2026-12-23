@@ -204,6 +204,7 @@ pub mod nvse_jg7;
 pub mod nvse_jg8;
 pub mod nvse_jg9;
 pub mod karma_titles;
+pub mod kick_in_the_head;
 pub mod item_text;
 pub mod nvse_jg10;
 pub mod nvse_lutana;

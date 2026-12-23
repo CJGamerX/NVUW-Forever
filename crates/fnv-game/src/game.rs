@@ -3257,6 +3257,9 @@ pub struct Game<'a> {
     pub next_effect: u32,
     /// Player self-casts queued until the calling quest's GameMode pass ends.
     pub(crate) quest_self_casts: Vec<FormId>,
+    /// Another Kick in the Head's hold on a hit that would kill the player
+    /// (`crate::kick_in_the_head`, NVU-F local change 52).
+    pub(crate) kick: crate::kick_in_the_head::Kick,
     /// VM depth and event of the quest block whose direct casts can be deferred.
     pub(crate) quest_self_cast_block: Option<(u32, u16)>,
     /// Player self-casts from quest MenuMode under a message box. Pending casts
@@ -4575,6 +4578,7 @@ impl<'a> Game<'a> {
             effects: Vec::new(),
             next_effect: 1,
             quest_self_casts: Vec::new(),
+            kick: Default::default(),
             quest_self_cast_block: None,
             message_menu_self_casts: VecDeque::new(),
             syncing_effects: false,
@@ -4837,6 +4841,7 @@ impl<'a> Game<'a> {
             s.running = false;
             self.emit(EventKind::QuestStopped { quest: q });
             self.quest_event(q, false);
+            self.kick_quest_stopped(q);
         }
         true
     }
@@ -7086,6 +7091,9 @@ impl<'a> Game<'a> {
         let defer_self_cast = matches!(key, InstKey::Quest { .. })
             && (event == event::GAME_MODE || message_mode);
         let queued_casts = self.quest_self_casts.len();
+        // A quest's GameMode pass that begins during Another Kick in the Head's hold is
+        // the mod's look, when it is its watching quest's (`crate::kick_in_the_head`).
+        let kick_look = matches!(key, InstKey::Quest { .. }) && event == event::GAME_MODE && self.kick_holding();
         let coded = |b: &&Block| !coded_only || b.params.as_ref().is_some_and(|p| !p.is_empty());
         for (i, b) in unit.program.blocks.iter().enumerate().filter(|(_, b)| b.event == event && coded(b)) {
             if !self.block_accepts(unit, key, b, subject) {
@@ -7133,6 +7141,9 @@ impl<'a> Game<'a> {
             for spell in self.quest_self_casts.split_off(queued_casts) {
                 self.cast_on_self(FormId::PLAYER_REF, spell);
             }
+        }
+        if let (true, InstKey::Quest { quest }) = (kick_look, key) {
+            self.kick_after_pass(quest);
         }
         ran
     }
@@ -10424,6 +10435,11 @@ impl<'a> Game<'a> {
     /// `mods.rads` (perks; `crate::aid::Mods`). Returns the effects started and extended,
     /// with their value changes as applied.
     pub fn apply_magic_item_with(&mut self, target: FormId, source: FormId, caster: Option<FormId>, permanent: bool, mods: &crate::aid::Mods) -> Vec<crate::aid::Applied> {
+        // Another Kick in the Head's knockout ends its hold before its effects start
+        // (`crate::kick_in_the_head`).
+        if target == FormId::PLAYER_REF {
+            self.kick_cast(source);
+        }
         let data = self.data;
         // With AddNewEffect's entries after the record's (`crate::nvse_jip14`).
         let items = {

@@ -91,6 +91,7 @@ again. Each could become a code mod (route 3) where the API can express it.
 | Script Runner files and user-defined functions (the active mods' loose `NVSE` files) | 1 | 75 Script Runner files and 49 user-defined functions compile; restart, new game and exit ran | 5 |
 | Climbing: the `Climbing` user-defined functions in the game's `Data\NVSE` (no plugin), ClimbingNV.esp (mod folder `Rappel`), ATE_LetMeClimbThat.esp | 1 | All compile; ClimbingNV's wall check `GetVATSFrontAreaFree` is answered; the no-plugin mod's lift is made, holds off a built floor (2026-12-21), and its contact check answered | 6, 9, 15, 47 |
 | Another Kick in the Head's dream conversation | 1 | `GetVATSFrontTargetVisible` is answered | 6 |
+| Another Kick in the Head's knockout (`Another-Kick-in-the-Head.esm`) | 2 | A hit that would kill the player while the mod is ready is held at 1 Health until the mod's watching quest looks again, so the mod's knockout comes in place of the death (the owner's choice). When its roll says no, the player dies of that hit after all, unless a heal in that moment outweighed it. Checked headless with the list: a head hit far over the player's Health is held, and the mod's knockout follows 1.6 s later; with its chance at 0, the player dies at its look. Not yet played | 52 |
 | Um Mounts III (`UmMountsIII.esp`) | 2 | Its scripts run headless: buying a mount, getting on, turning, getting off. The mount walks by the movement groups its script plays. The rider stays on it while it walks, kept at the mount's bone, on all four mounts (mole rat, bighorner, giant ant, giant cazador). Chet sells the mounts' deeds from the mod's sack in his store. The giant cazador flies: running lowers its gravity, holding B lifts it as it runs on, and its glide down lands as a fall at that gravity (played: it climbs as it runs and lands alive; on 2026-12-20, with changes 1 to 44 on 0.10.0, the owner: cazador flying works) | 25, 26, 27, 28, 31 |
 | Illyism's rideable creatures ported to NV (`IllyismRideableCreaturesNV.esp`) | 2 | The same; the rider is carried from the mount's character. `RideableCreatureFO3.esp` needs Fallout3.esm and stays off | 25, 27 |
 | NV Animated Portable Bed (`NVxAnimatedPortableBed.esp`) | 2 | Its item sets the bed down; the bed unfolds, Sleep uses it, and Pick up folds it and gives the item back (played, all three) | 10, 19, 29, 30 |
@@ -478,3 +479,9 @@ Each was followed headless with the list, step by step, until its effect showed:
   and ran one statement at a time.
 - Hit - B42 Interact - Weapons and Saxxons Quest Pack - B42 Interact write their
   conditions the same way, so the Console fix covers them (table above).
+
+Asked on 2026-12-22: Another Kick in the Head's knockout in place of the death that a head
+shot dealt (change 52). The mod looks at the player's Health from a quest script, every
+half second in combat. A hit from above its thresholds to 0 killed the player before it
+looked, and its knockout then ran on the dead player. A hit that would kill now waits at 1
+Health for that look, while the mod is ready.
