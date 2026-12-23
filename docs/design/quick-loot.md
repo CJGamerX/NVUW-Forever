@@ -75,7 +75,18 @@ the pickpocket's `Steal` (rules, both Sneak skills, its seeded rolls) included. 
 - a pocket: each take rolls the stack's chance (`Steal::chance` for the whole stack, the
   figure the list shows); a failure is caught (`pickpocket::Pickpocketed`), the list closes
   and stays closed on that person;
-- a body's dropped weapon is a row and is picked up from the ground when taken.
+- a body's dropped weapon is a row and is picked up from the ground when taken;
+- the first take from a body's or container's list is the activation the list stands in
+  for: the OnActivate handlers, a script's refusal and ShowOff:OnPreActivate run first,
+  as before the menu opens (`Game::list_take_begins`). When a script refuses it, nothing
+  is taken (logged `quick loot: … a script refused the activation, nothing taken`) and
+  the script's own activation goes on. B42 Interact refuses it for every container and
+  body it animates: it plays its looting animation, then activates the target itself,
+  which opens the container menu, and it notes that target as the source of what is
+  taken (the skinning of a looted animal needs it) [design, NVU-F local change 51;
+  observed: the mod's script, and headless with the owner's list]. With that mod on,
+  such a list's E opens the menu after the animation instead of taking. A pocket's takes
+  are not an activation.
 
 Only a take is sounded as one: while the list shows the game runs on, and a shot's spent
 ammo or a hotkeyed Stimpak is not a take. A take raises no "X added" corner message, as the

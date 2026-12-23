@@ -9917,6 +9917,18 @@ impl<'a> Game<'a> {
         self.queue_code_mod_event(crate::code_mod::Event::Activate { target, by: actor });
     }
 
+    /// Quick Loot's first take from its list on `target` (`nvf_play::quick_loot`): what the
+    /// player's hand activation runs before its default action ([`Game::activation_begins`]:
+    /// the OnActivate handlers, a refusal, ShowOff:OnPreActivate); whether the take goes on.
+    /// The list stands in for the menu that activation opens, so a script that refuses the
+    /// activation is not passed by, and one that notes what was activated hears it [design;
+    /// B42 Interact refuses it to play its looting animation and activates the body itself
+    /// after, and notes the body as the source of the items taken: observed, the mod's
+    /// script].
+    pub fn list_take_begins(&mut self, target: FormId) -> bool {
+        !self.player_interaction_disabled(target) && self.activation_begins(FormId::PLAYER_REF, target)
+    }
+
     /// [`Game::activation_begins`] after the handlers: whether the activation goes on.
     fn activation_goes_on(&mut self, actor: FormId, target: FormId) -> bool {
         if self.activation_refused(target) {
@@ -10135,6 +10147,22 @@ impl<'a> Game<'a> {
     pub fn open_water(&self, target: FormId) -> bool {
         let activator = functions::base_of(self, target).is_some_and(|b| self.data.drink_waters.contains_key(&b));
         !activator && self.drink_water(target).and_then(|w| self.water_effect(w)).is_some()
+    }
+
+    /// ShowOff:OnPreActivate before the player drinks from open water `target`
+    /// ([`Game::open_water`]), as before an activator's default action: a placed water's
+    /// reference is the calling reference, cell water (a water type, with no reference)
+    /// gives none. Whether the drink goes on: a handler's SetFunctionValue 0 stops it
+    /// [hypothesis: the original raises the event for the water the crosshair is on as for
+    /// an activator; Bottle the Water fills bottles from open water in its handler and
+    /// returns 0 for the player not to drink, observed: the mod's script].
+    pub fn open_water_activation_allowed(&mut self, target: FormId) -> bool {
+        use fnv_script::vm::XVal;
+        let on = (self.data.sig(target) != Some(*b"WATR")).then_some(target);
+        let actor = FormId::PLAYER_REF;
+        self.dispatch_pre_event("ShowOff:OnPreActivate", on, Some(actor), true, |allowed| {
+            vec![XVal::Ref(actor.0), XVal::Num(if allowed { 1.0 } else { 0.0 })]
+        })
     }
 
     /// `actor` drinks from open water ([`Game::open_water`]: a placed water or cell water),

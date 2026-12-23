@@ -664,6 +664,10 @@ pub struct Vm<'t, 'h> {
     /// Statement lists and extended expressions being run inside each other
     /// ([`VM_NESTING`]).
     nest: usize,
+    /// TestExpr expressions being evaluated inside each other, and the calls made on an
+    /// empty reference variable meanwhile: such a call fails TestExpr ([`Vm::xeval_in`]).
+    testing: u32,
+    empty_ref_calls: u32,
 }
 
 impl<'t, 'h> Vm<'t, 'h> {
@@ -684,6 +688,8 @@ impl<'t, 'h> Vm<'t, 'h> {
             loop_labels: Vec::new(),
             in_stray_arm: 0,
             nest: 0,
+            testing: 0,
+            empty_ref_calls: 0,
         }
     }
 
@@ -2272,7 +2278,22 @@ impl Vm<'_, '_> {
                 self.element(&a, &XVal::Str(key.clone()))?
             }
             XExpr::Lambda { .. } => self.host.make_lambda(e).map_err(VmError::Host)?,
-            XExpr::Call { call } => self.xcall(call)?,
+            XExpr::Call { call } => {
+                // Inside TestExpr, a call on an empty reference variable fails it, whatever
+                // the function [observed: nvse-leftovers, `TestExpr (rObj.GetName)` with
+                // rObj unset 0; o5_00, the call itself gives 0 and the script goes on.
+                // hypothesis: the engine refuses the empty reference before the function
+                // runs, so every function alike; Bottle the Water tells cell water under
+                // the crosshair by `TestExpr (looked.GetType)` failing].
+                if self.testing > 0 {
+                    if let Some(on @ (XExpr::Var { .. } | XExpr::Ref { .. })) = call.on.as_deref() {
+                        if self.xeval(on)?.value()?.as_form().is_none() {
+                            self.empty_ref_calls += 1;
+                        }
+                    }
+                }
+                self.xcall(call)?
+            }
             XExpr::Unary { op: XUnary::Not, e } => {
                 XVal::Num(if self.xeval_truthy(e)?.1 { 0.0 } else { 1.0 })
             }
@@ -4446,10 +4467,14 @@ impl Vm<'_, '_> {
             // the end 0, an unset reference's GetName 0, ar_Size of an unassigned array 1]
             // 1 when the expression evaluates without an error.
             "testexpr" => {
+                self.testing += 1;
+                let before = self.empty_ref_calls;
                 let ok = match c.args.first() {
                     Some(e) => self.xeval(e).is_ok(),
                     None => false,
                 };
+                self.testing -= 1;
+                let ok = ok && self.empty_ref_calls == before;
                 Ok(XVal::Num(f64::from(u8::from(ok))))
             }
             // [documented: Let; observed: JustAssortedMods.esp, `eval x && let s += "+"`]

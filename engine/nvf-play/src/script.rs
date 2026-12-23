@@ -1493,6 +1493,13 @@ impl Runtime {
             info!("activate: {} offers the perks' choices {labels:?} and its default action", self.game.data.name(target));
             return Ok(ByHand::Choices);
         }
+        // Open water's ShowOff:OnPreActivate comes first: a handler may take the press for
+        // itself (Bottle the Water fills bottles) and stop the drink, and its crime with it
+        // (`Game::open_water_activation_allowed`).
+        if self.game.open_water(target) && !self.game.open_water_activation_allowed(target) {
+            info!("activate: a ShowOff:OnPreActivate handler stopped the drink from {}", self.game.data.name(target));
+            return Ok(ByHand::Refused);
+        }
         // A drink from water someone else owns is a crime, judged before the script runs:
         // the Kings' valve's own script gives the valve back to them after a paid drink
         // (`Game::player_drinks_owned_water`, docs/spec-notes/crime-karma.md §3.8, #5911).

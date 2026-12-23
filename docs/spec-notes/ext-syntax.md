@@ -171,7 +171,14 @@ reads the tokens after `eval` as one expression (`Kw::Eval`).
 **TestExpr** `TestExpr expr` (NVSE 4.1): evaluates the expression, side effects
 included, and returns 1 if it ran without an extender error, 0 if it raised one; the
 error is not printed [documented: TestExpr]. `if TestExpr a[k] += 1` increments when the
-key exists and is false otherwise.
+key exists and is false otherwise. A call on an empty reference variable fails it,
+whatever the function: `TestExpr (r.GetName)` with `r` unset is 0, while the same call
+outside TestExpr gives 0 and the script goes on [observed: the nvse-leftovers capture
+and `o5_00`; hypothesis: the engine refuses the empty reference before the function
+runs, so every function alike]. Bottle the Water tells that the crosshair is on cell
+water by `TestExpr (looked.GetType)` failing [observed: the mod's script]. NVU-F local
+change 51 (`fnv_script::vm`, `testing` and `empty_ref_calls`); before, only a function
+that raised its own error failed it.
 
 **Inline declaration** (xNVSE 6.1.0): a type may stand before the first use instead of
 in the variable list at the top: `let int i := 10`, `int i = 10`, `foreach array_var it

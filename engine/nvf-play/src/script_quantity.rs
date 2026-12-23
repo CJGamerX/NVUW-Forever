@@ -78,10 +78,15 @@ fn keys(
         st.open = None;
         return;
     };
-    let (amount, _) = *st.open.get_or_insert_with(|| {
+    if st.open.is_none() {
         info!("script: quantity menu open, {initial} of up to {most}");
-        (initial, most)
-    });
+        st.open = Some((initial, most));
+        // The key that made the script ask (E on open water, Bottle the Water's) is still
+        // "just pressed" in the frame the menu opened, and E is Cancel: the keys wait for
+        // the next frame, as the item menus' (`crate::menu::FreshMenu`) [design].
+        return;
+    }
+    let Some((amount, _)) = st.open else { return };
     let mut to = amount;
     let (mut ok, mut cancel) = (false, false);
     for (i, b) in &buttons {
@@ -217,5 +222,42 @@ mod tests {
         press(&mut app, KeyCode::ArrowRight);
         assert_eq!(app.world().resource::<ScriptQuantity>().progress(), None);
         assert_eq!(drawn(&mut app), 0);
+    }
+
+    /// The E that made a script ask (an activation's pre-activate handler, as Bottle the
+    /// Water's on open water) is still down in the frame the menu opens: it does not
+    /// cancel the menu; the next E does. The same for Enter and Ok. (The callback, a frame
+    /// later, is `fnv_game`'s: `Game::finish_quantity`.)
+    #[test]
+    fn the_key_that_made_a_script_ask_does_not_answer_its_quantity_menu() {
+        fn game(app: &mut App) -> &mut fnv_game::game::Game<'static> {
+            &mut app.world_mut().resource_mut::<ScriptState>().into_inner().rt.as_mut().unwrap().game
+        }
+        let mut app = app();
+        let ask = |app: &mut App| {
+            let g = game(app);
+            g.run_source("ShowQuantityMenu (Begin Function {int i}\nSetModLocalData \"q\" i\nEnd) 3", Default::default()).unwrap();
+            assert_eq!(g.menu, Some(menus::QUANTITY));
+        };
+        let progress = |app: &App| app.world().resource::<ScriptQuantity>().progress();
+
+        ask(&mut app);
+        press(&mut app, KeyCode::KeyE);
+        assert_eq!(progress(&app), Some((3, 3)), "the opening E cancels nothing");
+        assert_eq!(game(&mut app).menu, Some(menus::QUANTITY));
+        press(&mut app, KeyCode::ArrowLeft);
+        assert_eq!(progress(&app), Some((2, 3)));
+        press(&mut app, KeyCode::KeyE);
+        assert_eq!(progress(&app), None, "a later E cancels");
+        assert_ne!(game(&mut app).menu, Some(menus::QUANTITY));
+        assert!(game(&mut app).quantity_ask().is_none(), "answered");
+
+        ask(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(progress(&app), Some((3, 3)), "the opening Enter is no Ok");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(progress(&app), None);
+        assert_ne!(game(&mut app).menu, Some(menus::QUANTITY));
+        assert!(game(&mut app).quantity_ask().is_none(), "the later Enter answers");
     }
 }

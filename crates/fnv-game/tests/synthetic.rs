@@ -5399,6 +5399,38 @@ fn script_console_formats_its_line_with_the_values_after_it() {
     assert_eq!(back, XVal::Num(1.0));
 }
 
+/// NVU-F local change 51: a line built at run time with the format codes `%r` and `%q`
+/// (B42 Interact reads its lines from INI files) runs as one script: a local declared on
+/// the first line is there on the next, and `%q` makes the quotes of a string.
+#[test]
+fn script_console_reads_line_breaks_and_quotes_in_a_line_built_at_run_time() {
+    use fnv_script::vm::XVal;
+    let f = udf_fixture();
+    let mut g = game(&f);
+    g.world.set_global(FormId(0x800), 3.0).unwrap();
+    let raw = "int iOwnBase = TestGlobal + 2%rref rOwnWho = player%reval iOwnBase && (rOwnWho.AuxVarSetFlt %q*_OwnMark%q iOwnBase)%rset TestGlobal to iOwnBase * 10";
+    fnv_game::nvse::call(&mut g, &Default::default(), "console", None, &[XVal::Str(raw.into())]).unwrap().unwrap();
+    assert!(g.console_out.is_empty(), "{:?}", g.console_out);
+    assert_eq!(g.world.global(FormId(0x800)).unwrap(), 50.0, "the last line sees the first line's local");
+    let mark = g.run_query("Begin Function {}\nSetFunctionValue (player.AuxVarGetFlt \"*_OwnMark\")\nEnd", Default::default()).unwrap();
+    assert_eq!(mark, XVal::Num(5.0), "%q made the variable's name a string");
+    // A first line the word reader would take alone still runs with the lines after it.
+    fnv_game::nvse::call(&mut g, &Default::default(), "console", None, &[XVal::Str("sgtm 0.5%rset TestGlobal to 3".into())]).unwrap().unwrap();
+    assert!(g.console_out.is_empty(), "{:?}", g.console_out);
+    let slow = g.run_query("Begin Function {}\nSetFunctionValue (GetGlobalTimeMultiplier)\nEnd", Default::default()).unwrap();
+    assert_eq!((slow, g.world.global(FormId(0x800)).unwrap()), (XVal::Num(0.5), 3.0), "both lines ran");
+    g.world.set_global(FormId(0x800), 50.0).unwrap();
+    // One line with `%q` goes on as one line.
+    fnv_game::nvse::call(&mut g, &Default::default(), "console", None, &[XVal::Str("player.AuxVarSetFlt %q*_OwnMark%q 9".into())]).unwrap().unwrap();
+    let mark = g.run_query("Begin Function {}\nSetFunctionValue (player.AuxVarGetFlt \"*_OwnMark\")\nEnd", Default::default()).unwrap();
+    assert_eq!(mark, XVal::Num(9.0));
+    // A line that fails to compile is the script's error, and the caller goes on.
+    fnv_game::nvse::call(&mut g, &Default::default(), "console", None, &[XVal::Str("int iOwnBad =%rset TestGlobal to 1".into())]).unwrap().unwrap();
+    assert_eq!(g.console_out.len(), 1, "{:?}", g.console_out);
+    assert!(g.console_out[0].starts_with("Script error: console:"), "{:?}", g.console_out);
+    assert_eq!(g.world.global(FormId(0x800)).unwrap(), 50.0, "nothing of a script that does not compile runs");
+}
+
 #[test]
 fn script_console_classic_set_accepts_single_token_expressions() {
     use fnv_script::vm::XVal;

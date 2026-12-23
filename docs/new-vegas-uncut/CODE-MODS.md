@@ -99,12 +99,14 @@ again. Each could become a code mod (route 3) where the API can express it.
 | Legendary NPCs and Weapons (and its update plugin) | 2 | Its effect scripts' `GameMode` blocks run each frame. Not yet played | 36 |
 | Agonize, HumanizeBrutalize | 2 | All their units compile from source: both write `Flee` for ForceFlee | 38 |
 | Stealth Takedown Framework (loose `NVSE` files) | 2 | Its slow motion is set and undone: `Console` with a format string and a value | 39 |
-| Bottle the Water (loose `NVSE` files) | 2 | An activator's or placeable water's water is found from the reference at the crosshair. Open water: not yet (scripts are told only of an activator's water; since 0.10.1 the engine's own crosshair finds open water, #8435) | 40 |
+| Bottle the Water (loose `NVSE` files) | 2 | An activator's or placeable water's water is found from the reference at the crosshair. Open water too since change 51: scripts are told of the water the crosshair is on, and the mod's E with Z held takes the place of the drink. Its quantity menu is no longer cancelled by that E. Checked headless with the list at a Goodsprings trough: 3 empty Nuka-Cola bottles and 3 caps for 3 Purified Water. Not yet played | 40, 51 |
 | Oven Cooker (loose `NVSE` files, with KEYWORDS) | 1 | Works headless: Z at an oven tagged by KEYWORDS gives the mod's repair message, and a repaired oven opens the campfire recipes. Animated Workbench is not in the list, so no idle plays | |
 | Desert Ranger Interface | 2 | Its interface sheet and HUD pictures show: with them, the HUD, menus and minigames keep the game's look under Menu Font Sharp. Not yet played | 34 |
 | Stimpak Hotcontrol (loose `NVSE` files and its INI) | 2 | Its key (Q in the owner's INI) finds the player's stimpaks: it counts a cloned list built from its INI, which read 0 before. It uses one with `EquipItem2`, which B42 Inject animates. Checked headless, not yet played | 41 |
 | B42 Inject 0.15b and its item add-ons (loose `NVSE` files, animations; Hit's packs among them) | 2 | Its script's steps work headless: the item list from its animation folders, the use-item handler filtered by that list, the consume sound and the animation path set on cloned forms, and the path built from the item's EditorID. The play build applies a cloned idle's path and a cloned sound's file, and runs the animations' `ScriptLine:` keys. Over the list, all 130 items the packs name that a plugin has are used and animated headless, from the Pip-Boy (with Ingestible Queue or without) and as a hotkey uses them; the other 35 name items of mods not in the list. All 223 of the packs' animations run their keys to the end headless. A key of an animation still playing after the view is turned to third person now runs. Played on 2026-12-20 (the Windows build under Proton, changes 1 to 44 on 0.10.0): the owner, "b42 inject" works | 41, 42, 44 |
-| Hit - B42 Interact Skinning (animations for B42 Interact) | 2 | Its 40 skinning animations' keys join two lines with `%r`, which kNVSE reads as a line break: they compile and run now (118 keys, five different lines; before, none ran). With a reference in B42 Interact's store, the four that cut off a limb or push it act on that reference. Headless; B42 Interact itself not looked at; not yet played | 43 |
+| Hit - B42 Interact Skinning (animations for B42 Interact) | 2 | Its 40 skinning animations' keys join two lines with `%r`, which kNVSE reads as a line break: they compile and run now (118 keys, five different lines; before, none ran). With a reference in B42 Interact's store, the four that cut off a limb or push it act on that reference. Since change 51 the skinning plays: B42 Interact's looting animation plays at the body, and Quick Loot takes nothing in its place (with B42 Interact on, a Quick Loot list's E at any container or body it animates opens the container menu after its animation), and taking the hide or meat plays the skinning, as its condition line (run by `Console`) now passes. Checked headless with the list on a Vault 19 fire gecko: its hide, 2.67 s, with the mod's meat mesh and blood. Not yet played | 43, 51 |
+| Hit - B42 Interact - Weapons (animations for B42 Interact) | 2 | Its 90 weapons' first-pick-up animations play out of combat: its condition line, run by `Console`, now passes. Checked headless with the list: a baseball bat added in Doc Mitchell's house plays its 6.7 s animation; in Vault 19, with a fight on, the mod's own condition says no. Not yet played | 51 |
+| Saxxons Quest Pack - B42 Interact (animations for B42 Interact) | 2 | Its five condition lines have the same shape as the skinning's and run the same way. Not checked headless: it needs the quest pack's NPCs | 51 |
 | Ingestible Queue (loose `NVSE` file) | 2 | Its Pip-Boy hook is filtered by an array it frees right after, and the filter still matches (the array is kept). The item it holds is given back and used once the Pip-Boy closes: its event's handler runs on the player, where it keeps the item (before, the item was lost). Checked headless with B42 Inject's items. Played on 2026-12-20: B42 Inject works, and the log shows Ingestible Queue finishing its queue five times | 42 |
 | Pipboy Holo Panel ESPless (loose `NVSE` files, its panel meshes) | 2 | Power armour put on and taken off in the Pip-Boy leaves the body drawn. Its hide of the upper body and hands acts in first person only. Its Pip-Boy stays on through the unequip it makes with the mask cleared, so its wait for the Pip-Boy ends while the armour is on. In power armour the menus are the screen menu, as before change 50 (the owner's choice), and not on its panel. Its close handler sees the Pip-Boy closing (mode 4) and shows the arms again. It now runs in the played world, so the mask it clears there reaches the worn Pip-Boy, and that Pip-Boy is not drawn on the armour's arm while down. Checked headless with the list, all eight power armour sets it serves. Played on Linux, 2026-12-22: the T-45d on and off, and the screen menu in it, work. Its console lines name clones by Editor IDs set at run time, which the console does not find | 50 |
 | Titans of the New West (its power armour, first person) | 2 | Its Pip-Boy close handler acts only while the Pip-Boy is closing (GetPipBoyMode above 3), which the close now reads (mode 4). What it then does, putting its power armour arms back in first person, has not been seen: power armour's hands are not drawn in first person at all, an older fault that is not fixed | 50 |
@@ -396,7 +398,8 @@ list's other animation, kNVSE and loose-file (ESP-less) mods work on 0.10.0.
   catalogue functions that take a calling reference and an optional form found no others
   that ignored it.
 - Still open: ICE's hit handler (its script keeps its bytes, and the handler is refused as
-  not a function script), Charisma Plus (a syntax error), Bottle the Water at open water.
+  not a function script), Charisma Plus (a syntax error), Bottle the Water at open water
+  (since done, change 51).
 
 Asked on 2026-12-20: make B42 Inject work; Q, which should use a stimpak, said there were
 none.
@@ -458,3 +461,20 @@ animation it plays understood and played.
   - In third person only the stimpak has an animation, and in power armour none has one.
 - Not read yet: kNVSE's `Script:` keys (a user function called by editor ID). NPCs Use
   Chems in Combat has them in 12 animations; B42 Inject has none.
+
+Asked on 2026-12-22: make Bottle the Water and B42 Interact Skinning work (change 51).
+Each was followed headless with the list, step by step, until its effect showed:
+
+- Bottle the Water at open water: its crosshair handler asks GetCrosshairWater and tells
+  cell water by `TestExpr` failing on the empty reference. Neither answered here: scripts
+  were told only of an activator's water, and TestExpr failed only on a function's own
+  error. Its E handler (ShowOff:OnPreActivate) never ran before a drink. Then its quantity
+  menu closed in the frame it opened, as the E that opened it is the menu's Cancel.
+- B42 Interact at a dead animal: Quick Loot took the items without the activation, so
+  B42's refusal (to play its looting animation first) was passed by. With the corpse
+  lying at the edge of reach, the crosshair reference was none: the prompt was on the
+  body by its box, and the collision ray missed it. Last, each add-on's condition line,
+  which B42 runs with `Console`, never passed: the console read neither `%r` nor `%q`,
+  and ran one statement at a time.
+- Hit - B42 Interact - Weapons and Saxxons Quest Pack - B42 Interact write their
+  conditions the same way, so the Console fix covers them (table above).

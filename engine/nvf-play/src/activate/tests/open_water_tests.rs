@@ -5,7 +5,7 @@ use super::*;
 use crate::script::ScriptState;
 use fnv_phys::WaterArea;
 
-const WATER: u32 = 0xF01;
+pub(super) const WATER: u32 = 0xF01;
 const DRINK: u32 = 0xF02;
 /// A water type with no actor effect and a leftover test name.
 const PLAIN_WATER: u32 = 0xF05;
@@ -13,7 +13,7 @@ const PLAIN_WATER: u32 = 0xF05;
 /// The scene's player, 100 north of the origin (off the cell's edge at y 0), looking down
 /// 45° east over cell water of `water` at height 40: the ray meets the surface 60 east of
 /// the player, 84.85 along it.
-fn over_water(water: u32) -> App {
+pub(super) fn over_water(water: u32) -> App {
     let header = rec(*b"TES4", 0, &[(*b"HEDR", [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x1000u32.to_le_bytes()].concat())]);
     let spel = rec(*b"SPEL", DRINK, &[(*b"EDID", b"WaterHeal1Purified\0".to_vec()), (*b"SPIT", vec![0; 16])]);
     let waters = [

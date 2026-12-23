@@ -265,9 +265,10 @@ End
 /// functions otherwise take (NVU-F local change 40): `rRef.GetActivatorWaterType` reads
 /// the reference's base, a placeable water's water is its DNAM's, and
 /// `rChest.BaseAddItem item count` changes the reference's base container.
-#[test]
-fn activator_water_sounds_and_base_items_read_the_calling_references_base() {
-    use fnv_game::game::RunCtx;
+/// A pump (an activator with water 0xF01), a box (an activator without), a placed pool
+/// (a placeable water of water 0xF02), a chest and three water types, each with a
+/// reference in one cell.
+fn owned_water_refs() -> (GameData, FormStore, RefTable) {
     let refr = |id: u32, edid: &str, base: u32| {
         record(b"REFR", 0, id, &[sub(b"EDID", z(edid)), sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])])
     };
@@ -324,6 +325,13 @@ fn activator_water_sounds_and_base_items_read_the_calling_references_base() {
     let forms = FormStore::build(&lo, &schema);
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &json, &refs);
+    (data, forms, refs)
+}
+
+#[test]
+fn activator_water_sounds_and_base_items_read_the_calling_references_base() {
+    use fnv_game::game::RunCtx;
+    let (data, forms, refs) = owned_water_refs();
     let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
     let w = |g: &mut Game, body: &str| query(g, &format!("SetFunctionValue ({body})"));
     // The argument, as before.
@@ -352,4 +360,82 @@ fn activator_water_sounds_and_base_items_read_the_calling_references_base() {
     query(&mut g, "OwnedChestRef.BaseRemoveItem OwnedJunk 1");
     let entries = g.world.base_entries(FormId(0xF14)).unwrap_or_default();
     assert_eq!(entries.iter().map(|e| (e.item, e.count)).collect::<Vec<_>>(), vec![(FormId(0xF15), 2)]);
+}
+
+#[test]
+fn open_water_the_engine_tells_is_the_crosshair_water_and_its_events_run() {
+    let (data, forms, refs) = owned_water_refs();
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
+    let w = |g: &mut Game, body: &str| query(g, &format!("SetFunctionValue ({body})"));
+    query(
+        &mut g,
+        r#"SetEventHandler "OnCrosshairOn" (Begin Function {ref looked}
+SetModLocalData "w.on" ((GetModLocalData "w.on") + 1)
+SetModLocalData "w.looked" looked
+SetModLocalData "w.water" GetCrosshairWater
+End)
+SetEventHandler "OnCrosshairOff" (Begin Function {ref left}
+SetModLocalData "w.off" ((GetModLocalData "w.off") + 1)
+SetModLocalData "w.left" left
+End)"#,
+    );
+    // Cell water (a water type, no reference): an invalid reference, the water asked.
+    g.set_crosshair_with_water(None, Some(FormId(0xF03)), None);
+    assert_eq!(w(&mut g, "GetCrosshairWater"), XVal::Ref(0xF03));
+    assert_eq!(w(&mut g, "GetCrosshairRef"), XVal::Ref(0));
+    assert_eq!(w(&mut g, "GetModLocalData \"w.on\""), XVal::Num(1.0));
+    assert_eq!(w(&mut g, "GetModLocalData \"w.looked\""), XVal::Ref(0));
+    assert_eq!(w(&mut g, "GetModLocalData \"w.water\""), XVal::Ref(0xF03), "the handler sees the water");
+    // The same again runs nothing; another cell water is a new look.
+    g.set_crosshair_with_water(None, Some(FormId(0xF03)), None);
+    assert_eq!(w(&mut g, "GetModLocalData \"w.on\""), XVal::Num(1.0));
+    g.set_crosshair_with_water(None, Some(FormId(0xF02)), None);
+    assert_eq!((w(&mut g, "GetModLocalData \"w.on\""), w(&mut g, "GetModLocalData \"w.off\"")), (XVal::Num(2.0), XVal::Num(1.0)));
+    // A placed water: its reference, and its water.
+    g.set_crosshair_with_water(Some(FormId(0xF23)), Some(FormId(0xF02)), None);
+    assert_eq!(w(&mut g, "GetCrosshairRef"), XVal::Ref(0xF23));
+    assert_eq!(w(&mut g, "GetCrosshairWater"), XVal::Ref(0xF02));
+    assert_eq!(w(&mut g, "GetModLocalData \"w.looked\""), XVal::Ref(0xF23));
+    assert_eq!(w(&mut g, "GetModLocalData \"w.left\""), XVal::Ref(0), "left the cell water: an invalid reference");
+    // An activator's own water wins; off everything, none.
+    g.set_crosshair_ref(Some(FormId(0xF20)));
+    assert_eq!(w(&mut g, "GetCrosshairWater"), XVal::Ref(0xF01));
+    g.set_crosshair_ref(None);
+    assert_eq!(w(&mut g, "GetCrosshairWater"), XVal::Ref(0));
+    assert_eq!(w(&mut g, "GetModLocalData \"w.left\""), XVal::Ref(0xF20));
+
+    // ShowOff:OnPreActivate before a drink from open water: the player, the calling
+    // reference a placed water's or none, and a 0 stops the drink.
+    query(
+        &mut g,
+        r#"SetEventHandlerAlt "ShowOff:OnPreActivate" (Begin Function {ref who, int allowed}
+SetModLocalData "w.who" who
+SetModLocalData "w.self" GetSelf
+SetFunctionValue 0
+End)"#,
+    );
+    assert!(!g.open_water_activation_allowed(FormId(0xF03)), "the handler's 0 stops the drink");
+    assert_eq!(w(&mut g, "GetModLocalData \"w.who\""), XVal::Ref(FormId::PLAYER_REF.0));
+    assert_eq!(w(&mut g, "GetModLocalData \"w.self\""), XVal::Ref(0), "cell water has no reference");
+    assert!(!g.open_water_activation_allowed(FormId(0xF23)));
+    assert_eq!(w(&mut g, "GetModLocalData \"w.self\""), XVal::Ref(0xF23));
+}
+
+#[test]
+fn testexpr_fails_on_a_call_on_an_empty_reference_whatever_the_function() {
+    let (data, forms, refs) = owned_water_refs();
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
+    let run = |g: &mut Game, set: &str, body: &str| {
+        let source = format!("ref r\nfloat after\nBegin Function {{}}\n{set}\nSetFunctionValue ({body})\nEnd\n");
+        g.run_query(&source, Default::default()).unwrap_or_else(|e| panic!("{body}: {e}"))
+    };
+    for call in ["r.GetName", "r.GetType", "r.GetBaseObject", "r.GetDistance player", "r.GetActivatorWaterType"] {
+        let test = format!("TestExpr ({call})");
+        assert_eq!(run(&mut g, "", &test), XVal::Num(0.0), "{call} on an empty reference");
+        assert_eq!(run(&mut g, "let r := OwnedPumpRef", &test), XVal::Num(1.0), "{call} on a reference");
+    }
+    assert_eq!(run(&mut g, "", "TestExpr (OwnedPumpRef.GetType)"), XVal::Num(1.0), "a named reference");
+    assert_eq!(run(&mut g, "", "TestExpr (GetType OwnedPump)"), XVal::Num(1.0), "no calling reference");
+    // Outside TestExpr the call gives 0 and the script goes on, as before (o5_00).
+    assert_eq!(run(&mut g, "let after := r.GetType\nlet after := after + 7", "after"), XVal::Num(7.0));
 }

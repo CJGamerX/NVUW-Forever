@@ -785,7 +785,7 @@ impl TargetPicker<'_,'_,'_>{
     // from (#8372): what floats above the surface or stands in front of it keeps the
     // crosshair [hypothesis: the original's crosshair can be on cell water, GECK wiki
     // GetCrosshairRefEx; that something sunk under the surface yields to the water is
-    // ours]. GetCrosshairRef stays the collision hit above.
+    // ours]. The crosshair is then on the water, below.
     let chosen = match (water, script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
         (Some((id, distance)), Some(rt)) if raw_hit.is_none_or(|h| distance < h.distance) && chosen.as_ref().is_none_or(|c| distance < c.distance) => {
             water_target(rt, sim, id, distance).or(chosen)
@@ -798,14 +798,69 @@ impl TargetPicker<'_,'_,'_>{
             // resolved target (covering promoted targets like door_behind/boxes/beds
             // and excluding refused, culled, interaction-disabled, or hostile targets).
             rt.game.senses.activation_prompt_shown = Some(chosen.as_ref().is_some_and(Targeted::prompted));
-            // The events after the flag (see `publish` above).
+            // The events after the flag (see `publish` above). On open water the crosshair
+            // is on the water: GetCrosshairRef is the placed water's reference, none on cell
+            // water, which has none, and GetCrosshairWater the water's type [hypothesis:
+            // GECK wiki GetCrosshairRefEx, "an invalid reference if the crosshair ref is Cell
+            // Water"; IsWaterObject, what is activated "is Placeable Water"]. Bottle the
+            // Water and ySI Contextual Prompts ask GetCrosshairWater in their OnCrosshairOn
+            // handlers [observed: the mods' scripts].
             if let Some((now, preview)) = publish {
-                rt.game.set_crosshair_ref_with_prompt(now, preview.as_ref());
+                match chosen.as_ref().filter(|t| t.source == Source::Water) {
+                    Some(t) => {
+                        let w = FormId(t.form_id);
+                        let water = rt.game.drink_water(w);
+                        let on = (rt.game.data.sig(w) != Some(*b"WATR")).then_some(w);
+                        let fresh = on != rt.game.senses.crosshair_ref || water != rt.game.senses.crosshair_water;
+                        let shown = fresh.then(|| {
+                            let prompt = crate::reticle::Prompt::bound(t, sim, self.bindings);
+                            fnv_game::ui_hud::CrosshairPromptPreview {
+                                name: prompt.name.clone(),
+                                verb: prompt.action.clone(),
+                                key: prompt.key_text().to_string(),
+                                lock_text: "Locked".into(),
+                                figures: None,
+                            }
+                        });
+                        rt.game.set_crosshair_with_water(on, water, shown.as_ref());
+                    }
+                    None => match chosen.as_ref().filter(|t| body_by_box(t, sim)).map(|t| (FormId(t.form_id), t)) {
+                        // An actor the prompt is on by its box is the crosshair reference
+                        // too: the collision ray missed the body (a corpse lying at the edge
+                        // of reach, a limb outside the capsule) where the original's ray
+                        // meets its collision [hypothesis: the original's prompt and
+                        // GetCrosshairRef come from one pick, docs/spec-notes/hud.md "the
+                        // activation target is the reference GetCrosshairRef returns";
+                        // B42 Interact reads GetCrosshairRef to know the body looted, as
+                        // its source, observed: the mod's script].
+                        Some((id, t)) if now != Some(id) => {
+                            let shown = (rt.game.senses.crosshair_ref != Some(id)).then(|| {
+                                let prompt = crate::reticle::Prompt::bound(t, sim, self.bindings);
+                                fnv_game::ui_hud::CrosshairPromptPreview {
+                                    name: prompt.name.clone(),
+                                    verb: prompt.action.clone(),
+                                    key: prompt.key_text().to_string(),
+                                    lock_text: "Locked".into(),
+                                    figures: prompt.figures,
+                                }
+                            });
+                            rt.game.set_crosshair_ref_with_prompt(Some(id), shown.as_ref());
+                        }
+                        _ => rt.game.set_crosshair_ref_with_prompt(now, preview.as_ref()),
+                    },
+                }
             }
         }
     }
     (chosen, note)
     }
+}
+
+/// Whether target `t` is an actor the prompt is on by its box (`Source::Bounds`), not
+/// through bars ([`see_through`], where scripts keep the bars): the crosshair reference is
+/// then the actor (`TargetPicker::at`'s publish).
+fn body_by_box(t: &Targeted, sim: &SimState) -> bool {
+    t.source == Source::Bounds && t.through.is_none() && sim.is_actor(t.form_id)
 }
 
 /// The crosshair's target on open water `id` (a placed water's reference, or a water type

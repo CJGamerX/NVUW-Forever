@@ -623,12 +623,27 @@ controller type, with the models, bases and references whose sequences have one:
   GetCellWaterForm]. Cell water has no reference: the target is its water type
   (`Game::drink_water` takes a WATR as itself) [design]. Drink is offered only when the
   water names an actor effect [design: one with none would offer a drink that does
-  nothing]. GetCrosshairRef stays the collision hit.
+  nothing].
 - The drink (`Game::drink_open_water`) is the activator drink without an activation:
   the water's effect with the Adjust Drinking Radiation perks, IsWaterObject and so the
   drinking idle, the sip pace and an owned placed water's crime as above [hypothesis:
   drinking from a lake is the same act as from a sink]. No OnActivate runs (a PWAT has
   no script).
+- While the crosshair is on open water, GetCrosshairRef is the placed water's
+  reference, and none on cell water, which has no reference. GetCrosshairWater is the
+  water's type (`Senses::crosshair_water`, `Game::set_crosshair_with_water`).
+  OnCrosshairOn and OnCrosshairOff run as the crosshair moves onto open water or off it,
+  with an invalid reference (0) for cell water; a look from one cell water to another is
+  a change too [hypothesis: GECK wiki GetCrosshairRefEx gives "an invalid reference if
+  the crosshair ref is Cell Water"; Bottle the Water and ySI Contextual Prompts ask
+  GetCrosshairWater in their OnCrosshairOn handlers, observed: the mods' scripts].
+  NVU-F local change 51; before, GetCrosshairRef stayed the collision hit.
+- ShowOff:OnPreActivate runs before the drink, as before an activator's default
+  action. The player is the actor, the placed water's reference is the calling
+  reference (none for cell water), and a handler's SetFunctionValue 0 stops the drink
+  and its crime (`Game::open_water_activation_allowed`) [hypothesis: Bottle the Water
+  fills bottles in its handler and returns 0 so the player does not drink, observed: the
+  mod's script]. NVU-F local change 51.
 - An eye under the surface meets none of it: the player swimming with the head under
   water is offered no drink; wading, or swimming with the eye above the surface, is
   [hypothesis].
@@ -660,6 +675,11 @@ It follows the existing target publication lifetime rather than inventing separa
 visibility, deletion or distance policies. Drinking, water remapping, HUD hiding,
 provider/version reporting and event dispatch are unchanged. Full surface-water
 and native timing behavior remain unqualified.
+
+[design, NVU-F local change 51] When the reference is not an activator with a water
+type, GetCrosshairWater gives the open water the engine says the crosshair is on
+(§9.1): a placed water's type, or the cell's. With that, Bottle the Water fills its
+bottles at a trough, a lake or a river.
 
 [validation plan] Independently authored file-backed CompileScript source chooses
 the injected image using the real query; a real setter/getter pair checks effective

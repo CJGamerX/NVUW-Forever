@@ -5,8 +5,8 @@ made on `fed199e` (2026-12-11) and changes 8 to 33 on `82dd533` (2026-12-13, the
 version 0.9.2); both were moved over (see "Moved to the nightly" and "Moved to 0.10.0"
 below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 44 on `35e88d78f`
 (see "Moved to 0.10.1 at 20e437a6d"). Changes 45 and 46 were made on `20e437a6d`
-(2026-12-20), changes 47 to 49 on `17d82951d` (2026-12-21), and change 50 on `fd5593084`
-(2026-12-22).
+(2026-12-20), changes 47 to 49 on `17d82951d` (2026-12-21), change 50 on `fd5593084`
+(2026-12-22), and change 51 on `4cf797a6e` (2026-12-22).
 
 Each change gets a number and four things: what was changed (with the file and function),
 why, the evidence (tagged `[documented]`, `[observed]` or `[hypothesis]`, as the charter
@@ -2860,6 +2860,131 @@ Two more faults showed in the headless runs:
 
 **Checked.** See "Change 50, checked" below.
 
+### 51. Bottle the Water fills bottles at open water, and B42 Interact's add-ons play
+
+**What.**
+
+- Open water under the crosshair:
+  - `crates/fnv-game/src/crosshair_events.rs` (`set_crosshair_with_water`, new): the
+    crosshair can be on open water. GetCrosshairRef is then the placed water's reference,
+    or none on cell water, and the water's type is kept in `Senses::crosshair_water`
+    (`functions/senses.rs`). OnCrosshairOn and OnCrosshairOff run when that changes, with
+    an invalid reference (0) for cell water. A look from one cell water to another is a
+    change too.
+  - `engine/nvf-play/src/activate.rs` (`TargetPicker::at`): when the target is open water
+    (`Source::Water`), the engine tells it so.
+  - `crates/fnv-game/src/nvse_gaps.rs` (GetCrosshairWater): an activator's own water, as
+    before, else the open water the engine tells.
+- `crates/fnv-game/src/game.rs` (`open_water_activation_allowed`, new) and
+  `engine/nvf-play/src/script.rs` (`activate_by_hand`): ShowOff:OnPreActivate runs before a
+  drink from open water. A handler's 0 stops the drink, and its crime.
+- `crates/fnv-script/src/vm.rs`: inside TestExpr, a call on an empty reference variable
+  fails it, whatever the function (`testing`, `empty_ref_calls`).
+- `engine/nvf-play/src/script_quantity.rs` (`keys`): a script's quantity menu reads no key
+  in the frame it opens.
+- `engine/nvf-play/src/activate.rs` (`body_by_box`, new): an actor the prompt is on by its
+  box is GetCrosshairRef too.
+- `crates/fnv-game/src/game.rs` (`list_take_begins`, new) and
+  `engine/nvf-play/src/quick_loot.rs` (`take_may_go_on`, `Shown::begun`): Quick Loot's first
+  take from a body's or a container's list runs what the hand activation runs before its
+  default action: the OnActivate handlers, a refusal, ShowOff:OnPreActivate. A refusal
+  takes nothing. A pocket's takes are not an activation.
+- `crates/fnv-game/src/nvse_console.rs` (`Console`): `%r` and `%q` in the line are read
+  first, and two or more lines run as one script.
+- Tests:
+  - `fnv-game`: `crosshair_water`'s
+    `open_water_the_engine_tells_is_the_crosshair_water_and_its_events_run` and
+    `testexpr_fails_on_a_call_on_an_empty_reference_whatever_the_function`; `integration`'s
+    `list_take::a_list_take_begins_as_the_activation_and_a_pre_activate_zero_refuses_it`;
+    `synthetic`'s `script_console_reads_line_breaks_and_quotes_in_a_line_built_at_run_time`.
+  - `nvf-play`: `activate::tests::open_water_scripts_tests` (two tests: cell water's
+    events and GetCrosshairWater, and a pre-activate 0 that stops the drink);
+    `activate::tests::crosshair_body_tests` (two tests: an actor by its box, and an item by
+    its box, which keeps the collision hit);
+    `quick_loot::tests::the_first_take_from_a_list_is_the_activation_once`;
+    `script_quantity::tests::the_key_that_made_a_script_ask_does_not_answer_its_quantity_menu`.
+- Spec and design:
+  - `docs/spec-notes/activators.md`: §9.1 and "Object water under the crosshair".
+  - `docs/spec-notes/cells-refs.md`: an actor by its box.
+  - `docs/spec-notes/ext-syntax.md`: TestExpr.
+  - `docs/spec-notes/jip-world-12.md`: ShowQuantityMenu.
+  - `docs/spec-notes/script-console-dispatch.md`: a line with line breaks.
+  - `docs/design/quick-loot.md` §3: the first take.
+
+**Why.** The owner asked on 2026-12-22: "I want to try getting bottle that water and b42
+interact skinning to work." Each mod was followed headless with the list (755 mod
+folders), step by step, until its effect showed. In order, these stood in its way.
+
+Bottle the Water (hold Z and press E at water):
+
+- Its crosshair handler first tests the reference's type with TestExpr. Where that fails,
+  as on cell water, which has no reference, it asks GetCrosshairWater. Neither answered
+  here. Scripts were told only of an activator's water, and TestExpr failed only when a
+  function raised its own error.
+- Its ShowOff:OnPreActivate handler fills the bottles and stops the drink. It never ran
+  before a drink from open water.
+- Its quantity menu ("how many bottles") closed in the frame it opened. The E that opened
+  it was still "just pressed" in that frame, and E is the menu's Cancel.
+
+B42 Interact Skinning (B42 Interact's looting of a dead animal; the skinning plays as its
+hide or meat is taken):
+
+- Quick Loot took from the body without the activation. B42 Interact refuses that
+  activation, plays its looting animation, then activates the body itself. So its
+  refusal was passed by, and it never noted which body the items came from.
+- With the body lying at the edge of reach, GetCrosshairRef was none: the prompt was on the
+  body by its box, but the collision ray passed over it. B42 Interact reads
+  GetCrosshairRef for the body.
+- Each add-on's condition, which B42 Interact reads from the add-on's `cnd.ini` with
+  GetINIString and runs with `Console`, never passed. Console read neither `%r` nor `%q`
+  in it, and took the line as one statement. The skinning waits for the variable that
+  the condition's last statement sets.
+
+**Evidence.**
+
+- [observed] The headless runs of 2026-12-22 with the list: the logs, the script traces,
+  and a probe script of ours that printed what B42 Interact's events carry.
+- [observed] The mods' script files and `cnd.ini` files, read for the order of their calls
+  and the shape of their lines. Nothing of them is copied here.
+- [documented: GECK wiki GetCrosshairRefEx] It gives "an invalid reference if the
+  crosshair ref is Cell Water". [documented: GECK wiki IsWaterObject] What is activated
+  "is Placeable Water".
+- [documented: String Formatting] `%r` is a line break and `%q` a double quote.
+- [hypothesis] On open water, the original's crosshair reference is the placed water, or
+  invalid on cell water. GetCrosshairWater gives the water's type, and OnCrosshairOn runs
+  for it. Bottle the Water and ySI Contextual Prompts ask for it in their handlers.
+- [hypothesis] ShowOff:OnPreActivate runs before a drink from open water, as before an
+  activator's default action.
+- [observed] TestExpr: `TestExpr (r.GetName)` with `r` unset is 0 (nvse-leftovers), and
+  the same call outside TestExpr gives 0 and the script goes on (`o5_00`).
+- [hypothesis] Every function on an empty reference fails TestExpr alike: the engine
+  refuses the reference before the function runs.
+- [design] The quantity menu's keys wait for the next frame, as the item menus' do
+  (`crate::menu::FreshMenu`).
+- [hypothesis] The original's prompt and GetCrosshairRef come from one pick
+  (`docs/spec-notes/hud.md`: "the activation target" is "the reference GetCrosshairRef
+  returns").
+- [design] Quick Loot's first take is the activation that its list stands in for.
+- [hypothesis] The original's Console reads the two codes in a line built at run time
+  and runs the lines as one script. The add-ons are written for it; the Console page
+  could not be read here.
+
+**Known limits.**
+
+- Not yet played.
+- `NVF_PLAY_TEST_SCRIPT_MENUS` closes a script's quantity menu without answering it, so
+  the script's callback never runs. The headless checks pressed Enter instead, as a
+  player does.
+- Saxxons Quest Pack - B42 Interact was not run headless: it needs the quest pack's NPCs.
+  Its condition lines have the same shape as the others.
+- A Quick Loot take that a script refuses shows nothing on screen; the log says why.
+- With B42 Interact on, E on a Quick Loot list takes nothing from any container or body
+  that B42 Interact animates (every container, and dead NPCs and creatures, by its
+  `Type` folders). B42 Interact refuses the activation, plays its animation, then opens
+  the container menu. Before, Quick Loot took the item and B42 Interact played nothing.
+
+**Checked.** See "Change 51, checked" below.
+
 ## Moved to the nightly (2026-12-13)
 
 The base moved from `fed199e` (2026-12-11) to upstream `main` at `82dd533` (2026-12-13,
@@ -3411,3 +3536,81 @@ runs the tests.
   screen menu in the armour (11 times in the log). The owner reports the Holo Panel's
   workaround works [observed: the owner's log of 20:38 to 20:55 UTC, which ended
   normally].
+
+## Change 51, checked (2026-12-22, Linux)
+
+With changes 1 to 51 in place on upstream `main` `20e437a6d`, in release, as upstream's CI
+runs the tests.
+
+- The new tests pass: `fnv-game` `open_water_the_engine_tells_is_the_crosshair_water_and_its_events_run`
+  and `testexpr_fails_on_a_call_on_an_empty_reference_whatever_the_function` (with the
+  `crosshair_water` program's other two), `a_list_take_begins_as_the_activation_and_a_pre_activate_zero_refuses_it`,
+  and `script_console_reads_line_breaks_and_quotes_in_a_line_built_at_run_time` with the
+  other 13 `script_console` tests; `nvf-play` `open_water_scripts_tests` (2),
+  `crosshair_body_tests` (2), `the_first_take_from_a_list_is_the_activation_once` and
+  `the_key_that_made_a_script_ask_does_not_answer_its_quantity_menu`, with the
+  `crosshair`, `quick_loot`, `open_water`, `script_quantity` and `activate::tests` tests
+  around them.
+- Root workspace: 7,298 passed in 177 test programs (30 ignored), 0 failed, counting one
+  result line a program; four more than for change 50, the new tests. Clippy with
+  `-D warnings`: clean.
+- `nvforever`'s library: 5,618 passed (5 ignored), as for change 50. `nvf-play`'s library,
+  with its test features: 4,897 passed (9 ignored), six more than for change 50: the new
+  tests.
+- The engine workspace's own tests, all 40 programs (run with `--no-fail-fast`): 1,297 pass
+  (5 ignored), and one fails, upstream's: `nvf-coop`'s feature 7759 has no name, fixed on
+  upstream `main` by #9335. Engine clippy with `-D warnings`: clean, but for the vendored
+  `gilrs`'s two warnings.
+- Upstream CI's Python self-tests (codemod_wasm 10, parity-lab 66, capture 506, smoke 322
+  with 5 skipped, stress 113 with 2 skipped, profile 12, codemods 17, release 107) and
+  `tools/smoke verify` (2,442 scenarios): fine. The game-data guard's steps, on the
+  tracked files and the new ones: fine.
+- Mutation checks, twelve in nine builds, each file put back byte for byte afterwards:
+  - Console reads no codes: the Console test fails at its first line ("unresolved name:
+    rref": the declaration ran into the next line).
+  - Console's several lines go the one-line way: the test fails at its line whose first
+    statement the word reader takes (`sgtm 0.5`, then a `set`: the reader took `set` as
+    SetGlobalTimeMultiplier's argument). A first version of the test, whose lines all
+    began with a declaration or an extender call, passed with this mutation: the old
+    path compiled those lines whole. The test now has such a line.
+  - A list take begins without the activation: the list-take test fails at "OnActivate
+    hears the container".
+  - TestExpr ignores calls on an empty reference: the TestExpr test fails at "r.GetType on
+    an empty reference" (1).
+  - GetCrosshairWater ignores the engine's water: the crosshair water test fails at the
+    cell water's GetCrosshairWater (0).
+  - Cell water is nothing to the crosshair events: it fails at the OnCrosshairOn count (0).
+  - No ShowOff:OnPreActivate before an open-water drink: it fails at "the handler's 0
+    stops the drink".
+  - An actor by its box is not the crosshair reference: the actor test fails at
+    "GetCrosshairRef is the actor the prompt is on" (none).
+  - A refused list take goes on: the Quick Loot test fails at "a refusal takes nothing".
+  - The drink ignores a pre-activate refusal: the engine's test fails at "the handler
+    ran, told the player" (0).
+  - Open water is told as before (the collision hit, no water): the engine's cell-water
+    test fails at GetCrosshairWater (0).
+  - The quantity menu reads keys in the frame it opens: its test fails with the menu
+    closed after the opening E (`None` for 3 of 3).
+- Headless with the owner's list (755 mod folders, the Linux install's load order), with
+  the keys and looks given by the test aids:
+  - Bottle the Water at a Goodsprings trough (the placed water 0x001070FC, purified):
+    with Z held, E stops the drink and opens the mod's quantity menu, 3 of up to 3. Enter
+    answers it: 3 empty Nuka-Cola bottles and 3 caps go, and 3 Purified Water come (caps
+    20 to 17).
+  - The same at the Colorado by Cottonwood Cove (cell water, NVCleanWater, the player
+    swimming): 3 Dirty Water.
+  - Hit - B42 Interact Skinning on a Vault 19 fire gecko, killed, and given its hide by
+    the console, as its death item is a 50% roll. E plays B42 Interact's looting animation
+    (0.43 s) while Quick Loot takes nothing, then the container menu opens. R takes the
+    hide, the add-on's condition passes, and the skinning plays (2.67 s), with the mod's
+    meat mesh and its blood (50 splats, 76 strips).
+  - Hit - B42 Interact - Weapons: a baseball bat added by the console in Doc Mitchell's
+    house (IsInCombat 0) plays its 6.7 s animation. In Vault 19, with a fight on, the
+    mod's own condition said no.
+  - Quick Loot on Doc Mitchell's fridge: E on its list is refused, B42 Interact plays its
+    container animation (0.43 s), and the container menu opens. B42 Interact does so for
+    every container and body it animates (Known limits above).
+  - A probe script of ours, which printed what B42 Interact's events carry, raised errors
+    in three of its own handlers; run without those, none came from the mods. Two errors
+    at load come from other mods (a Script Runner file's SetRadiationExtraData on no
+    reference, a JIP main-loop callback with no function), also in change 50's runs.

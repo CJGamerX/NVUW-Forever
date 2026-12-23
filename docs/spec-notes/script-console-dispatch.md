@@ -41,3 +41,34 @@ negative SetPos/SetAngle pairs, the complete remaining expression budget, word c
 after that budget, and an unquoted hyphen/slash argument with a single host refusal.
 At initial source preparation these controls were authored; subsequent source-bound
 execution results are recorded in the PR.
+
+## A line built at run time, with line breaks in it (NVU-F local change 51)
+
+[documented: String Formatting] In a format string, `%r` is a line break and `%q` a
+double quote.
+
+[observed: the mods' `cnd.ini` files, read as text] B42 Interact's add-ons each give a
+condition as one INI line, which B42 Interact reads with GetINIString and passes to
+Console: Hit - B42 Interact Skinning (40 files), Hit - B42 Interact - Weapons (90) and
+Saxxons Quest Pack - B42 Interact (5). Each line is three to five statements joined by
+`%r`, with `%q` around the AuxVar names. A local declared with a value on an early
+statement is read on the later ones, and two of the shapes have `eval` statements. The
+last statement sets the AuxVar that B42 Interact reads before it plays the add-on's
+animation.
+
+[hypothesis] The original's Console reads the two codes in a line built at run time and
+runs the lines as one script: the add-ons are written for it, and their animations
+depend on it. The Console page could not be read here (the wiki refuses automated
+reads).
+
+[design] The wrapper reads `%r` and `%q` in its line first, as kNVSE's `ScriptLine:`
+keys are read (`fnv_game::game::script_line_text`). Two or more non-empty lines run as
+one script through the statement compiler, under the cache budgets above. A single line
+goes on as before, by word dispatch or the compiler. A compile or run error is reported,
+and the caller goes on.
+
+Synthetic control: `fnv-game` `synthetic`
+`script_console_reads_line_breaks_and_quotes_in_a_line_built_at_run_time`. It covers a
+local declared on the first line and read on the last, `eval` with `&&`, a `%q` string,
+a first line that word dispatch alone would take, one line with `%q`, and a line that
+does not compile.

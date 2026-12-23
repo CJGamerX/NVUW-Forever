@@ -2132,14 +2132,15 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // [observed: gaps3, 1]
         "getglobaltimemultiplier" => XVal::Num(g.ui.time_multiplier.unwrap_or(1.0)),
         // Activation-range object water, through the same effective ACTI/WNAM
-        // accessor as GetActivatorWaterType. This does not detect open surfaces.
+        // accessor as GetActivatorWaterType; else the open water the engine says the
+        // crosshair is on, a placed water's or the cell's (`Senses::crosshair_water`).
         "getcrosshairwater" => {
             let base = g.senses.crosshair_ref
                 .and_then(|r| crate::functions::base_of(g, r))
                 .filter(|&b| g.data.sig(b) == Some(*b"ACTI"));
             match base.and_then(|b| crate::nvse::record_value(g, b, "WNAM", "")) {
                 Some(XVal::Ref(water)) => XVal::Ref(water),
-                _ => XVal::Ref(0),
+                _ => XVal::Ref(g.senses.crosshair_water.map_or(0, |w| w.0)),
             }
         }
         // NVU-F local change 24: whether NVForever does what the patch does

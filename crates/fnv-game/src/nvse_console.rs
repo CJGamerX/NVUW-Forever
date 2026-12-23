@@ -54,8 +54,19 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // or any function by name or alias [documented: Console; observed: anim2,
         // `Console "tgm"` turned god mode on and off; reload1, damage 0 with it on].
         "console" => {
-            let line = text(args, 0).unwrap_or_default();
+            // NVU-F local change 51: a line a script builds at run time (B42 Interact reads
+            // its condition lines with GetINIString) can hold the format codes `%r` (a line
+            // break) and `%q` (a double quote) [observed: the mod's cnd.ini files;
+            // documented: String Formatting]. They are read here, as in a format string
+            // with values (change 39, `fnv_script::vm`). Several lines run as one script,
+            // so a local declared on one line is there on the next [hypothesis: the mod's
+            // skinning waits on the variable its last line sets, and it works in the
+            // original; the Console page could not be read here]. One line goes on as
+            // before.
+            let line = crate::game::script_line_text(&text(args, 0).unwrap_or_default()).into_owned();
+            let several = line.lines().filter(|l| !l.trim().is_empty()).nth(1).is_some();
             match con::split_call(&line) {
+                _ if several => g.run_script_console_source(&line, crate::game::RunCtx { self_ref: subject, ..Default::default() }),
                 Some((on_name, func, words)) => {
                     let on = match &on_name {
                         Some(n) => crate::runner::resolve(g, n).ok(),

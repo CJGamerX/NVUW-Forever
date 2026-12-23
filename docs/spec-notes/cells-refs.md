@@ -265,7 +265,14 @@ the supplied run settled spot 3 below the deck, as recorded above.
 activation target. [documented: offline GECK wiki GetCrosshairRef,
 https://geckwiki.com/index.php?title=GetCrosshairRef, snapshot 2026-10-28]
 The documented query includes non-activatable references and ignores objects
-without collision. [design: `tools/smoke/scenarios/`] The unchanged
+without collision. [hypothesis, NVU-F local change 51] An actor the prompt is on by
+its render bounds, where the ray missed its collision (a corpse lying at the edge of
+reach, a limb outside the capsule), is the crosshair reference too: the original's
+prompt and GetCrosshairRef come from one pick ([hud.md](hud.md): "the activation target"
+is "the reference GetCrosshairRef returns"). B42 Interact reads GetCrosshairRef to know
+which body the player loots [observed: the mod's script]. Other references picked by
+their bounds alone, and an actor seen through bars, leave the collision hit (`nvf-play`
+`activate::body_by_box`; `activate::tests::crosshair_body_tests`). [design: `tools/smoke/scenarios/`] The unchanged
 `helipad-ladder-top-direct`, `helipad-ladder-bottom-crosshair` and
 `helipad-ladder-bottom-direct` scenarios retain their separate E/direct paths;
 their console XATO diagnostic is an override, not necessarily the drawn prompt.
