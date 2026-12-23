@@ -2886,9 +2886,9 @@ Two more faults showed in the headless runs:
   box is GetCrosshairRef too.
 - `crates/fnv-game/src/game.rs` (`list_take_begins`, new) and
   `engine/nvf-play/src/quick_loot.rs` (`take_may_go_on`, `Shown::begun`): Quick Loot's first
-  take from a body's or a container's list runs what the hand activation runs before its
-  default action: the OnActivate handlers, a refusal, ShowOff:OnPreActivate. A refusal
-  takes nothing. A pocket's takes are not an activation.
+  take from a dead body's list (an ash pile's too) runs what the hand activation runs
+  before its default action: the OnActivate handlers, a refusal, ShowOff:OnPreActivate. A
+  refusal takes nothing. A container's takes and a pocket's are not an activation.
 - `crates/fnv-game/src/nvse_console.rs` (`Console`): `%r` and `%q` in the line are read
   first, and two or more lines run as one script.
 - Tests:
@@ -2901,7 +2901,7 @@ Two more faults showed in the headless runs:
     events and GetCrosshairWater, and a pre-activate 0 that stops the drink);
     `activate::tests::crosshair_body_tests` (two tests: an actor by its box, and an item by
     its box, which keeps the collision hit);
-    `quick_loot::tests::the_first_take_from_a_list_is_the_activation_once`;
+    `quick_loot::tests::the_first_take_from_a_body_is_the_activation_once`;
     `script_quantity::tests::the_key_that_made_a_script_ask_does_not_answer_its_quantity_menu`.
 - Spec and design:
   - `docs/spec-notes/activators.md`: §9.1 and "Object water under the crosshair".
@@ -2964,7 +2964,11 @@ hide or meat is taken):
 - [hypothesis] The original's prompt and GetCrosshairRef come from one pick
   (`docs/spec-notes/hud.md`: "the activation target" is "the reference GetCrosshairRef
   returns").
-- [design] Quick Loot's first take is the activation that its list stands in for.
+- [design] Quick Loot's first take from a dead body is the activation that its list
+  stands in for.
+- [design: the owner, 2026-12-22, "limit this to dead bodies."] Not from a container. B42
+  Interact refuses every container's activation too, so E on a container's list opened the
+  container menu instead of taking, and only the skinning needs the activation.
 - [hypothesis] The original's Console reads the two codes in a line built at run time
   and runs the lines as one script. The add-ons are written for it; the Console page
   could not be read here.
@@ -2978,10 +2982,12 @@ hide or meat is taken):
 - Saxxons Quest Pack - B42 Interact was not run headless: it needs the quest pack's NPCs.
   Its condition lines have the same shape as the others.
 - A Quick Loot take that a script refuses shows nothing on screen; the log says why.
-- With B42 Interact on, E on a Quick Loot list takes nothing from any container or body
-  that B42 Interact animates (every container, and dead NPCs and creatures, by its
-  `Type` folders). B42 Interact refuses the activation, plays its animation, then opens
-  the container menu. Before, Quick Loot took the item and B42 Interact played nothing.
+- With B42 Interact on, E on a dead body's Quick Loot list takes nothing (dead NPCs and
+  creatures, by its `Type` folders). B42 Interact refuses the activation, plays its
+  looting animation, then opens the container menu. Before, Quick Loot took the item and
+  B42 Interact played nothing.
+- A container's list takes at once, as before, so B42 Interact plays nothing at a
+  container looted from Quick Loot's list (the owner's choice).
 
 **Checked.** See "Change 51, checked" below.
 
@@ -3547,7 +3553,7 @@ runs the tests.
   `crosshair_water` program's other two), `a_list_take_begins_as_the_activation_and_a_pre_activate_zero_refuses_it`,
   and `script_console_reads_line_breaks_and_quotes_in_a_line_built_at_run_time` with the
   other 13 `script_console` tests; `nvf-play` `open_water_scripts_tests` (2),
-  `crosshair_body_tests` (2), `the_first_take_from_a_list_is_the_activation_once` and
+  `crosshair_body_tests` (2), `the_first_take_from_a_body_is_the_activation_once` and
   `the_key_that_made_a_script_ask_does_not_answer_its_quantity_menu`, with the
   `crosshair`, `quick_loot`, `open_water`, `script_quantity` and `activate::tests` tests
   around them.
@@ -3565,7 +3571,7 @@ runs the tests.
   with 5 skipped, stress 113 with 2 skipped, profile 12, codemods 17, release 107) and
   `tools/smoke verify` (2,442 scenarios): fine. The game-data guard's steps, on the
   tracked files and the new ones: fine.
-- Mutation checks, twelve in nine builds, each file put back byte for byte afterwards:
+- Mutation checks, thirteen in ten builds, each file put back byte for byte afterwards:
   - Console reads no codes: the Console test fails at its first line ("unresolved name:
     rref": the declaration ran into the next line).
   - Console's several lines go the one-line way: the test fails at its line whose first
@@ -3585,6 +3591,8 @@ runs the tests.
   - An actor by its box is not the crosshair reference: the actor test fails at
     "GetCrosshairRef is the actor the prompt is on" (none).
   - A refused list take goes on: the Quick Loot test fails at "a refusal takes nothing".
+  - A container's list asks for the activation too (the check before the owner's choice
+    below): the Quick Loot test fails at "a container asks nothing".
   - The drink ignores a pre-activate refusal: the engine's test fails at "the handler
     ran, told the player" (0).
   - Open water is told as before (the collision hit, no water): the engine's cell-water
@@ -3607,10 +3615,17 @@ runs the tests.
   - Hit - B42 Interact - Weapons: a baseball bat added by the console in Doc Mitchell's
     house (IsInCombat 0) plays its 6.7 s animation. In Vault 19, with a fight on, the
     mod's own condition said no.
-  - Quick Loot on Doc Mitchell's fridge: E on its list is refused, B42 Interact plays its
-    container animation (0.43 s), and the container menu opens. B42 Interact does so for
-    every container and body it animates (Known limits above).
+  - Quick Loot on Doc Mitchell's fridge, after the owner's choice (a dead body's list only,
+    Known limits above): E takes the item at once (Maize), B42 Interact plays nothing, and
+    no menu opens. Before it, E on the list was refused, B42 Interact played its container
+    animation (0.43 s), and the container menu opened.
+  - The fire gecko again after the owner's choice: the same as above (the looting
+    animation 0.43 s, the menu, the skinning 2.67 s, 50 blood splats).
   - A probe script of ours, which printed what B42 Interact's events carry, raised errors
     in three of its own handlers; run without those, none came from the mods. Two errors
     at load come from other mods (a Script Runner file's SetRadiationExtraData on no
     reference, a JIP main-loop callback with no function), also in change 50's runs.
+- After the owner's choice (a dead body's list only), the same day: every count above
+  again (the Quick Loot test renamed), both clippy runs clean, the Python suites,
+  `tools/smoke verify` and the guard fine; the thirteenth mutation check, and the fridge
+  and gecko runs, above.

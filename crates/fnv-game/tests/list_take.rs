@@ -1,7 +1,8 @@
-//! Quick Loot's first take from a list (`Game::list_take_begins`) is the activation the
-//! container's menu stands for: the OnActivate handlers hear the player activate it,
-//! ShowOff:OnPreActivate runs with it as the calling reference, and a handler's 0
-//! refuses the take. Own records and handlers.
+//! Quick Loot's first take from a dead body's list (`Game::list_take_begins`) is the
+//! activation the body's menu stands for: the OnActivate handlers hear the player activate
+//! the target, ShowOff:OnPreActivate runs with it as the calling reference, and a
+//! handler's 0 refuses the take. The function asks nothing of the target's kind, so a
+//! container stands in for the body here (the simplest record). Own records and handlers.
 use crate::common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::{Game, GameConfig, GameData};

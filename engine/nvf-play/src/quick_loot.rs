@@ -23,12 +23,15 @@
 //!   target as the menu opens it, its pickpocket rolls included): a take from someone
 //!   else's container is theft (`crate::crime::ItemsTaken`), a pocket's take rolls its
 //!   chance and a failure is caught (`crate::pickpocket::Pickpocketed`).
-//! - **The first take is the activation** the menu stands for [design]: before it the
-//!   OnActivate handlers and ShowOff:OnPreActivate run as for E, and a script's refusal
-//!   takes nothing (`fnv_game::Game::list_take_begins`; B42 Interact refuses it to play its
-//!   looting animation and then opens the body's menu itself, and notes the body as the
-//!   source of the items taken [observed: the mod's script]). Pockets, which E opens
-//!   without them, are left out. Logged `quick loot: … a script refused the activation`.
+//! - **The first take from a dead body is the activation** the menu stands for [design]:
+//!   before it the OnActivate handlers and ShowOff:OnPreActivate run as for E, and a
+//!   script's refusal takes nothing (`fnv_game::Game::list_take_begins`; B42 Interact
+//!   refuses it to play its looting animation and then opens the body's menu itself, and
+//!   notes the body as the source of the items taken [observed: the mod's script]). A
+//!   container's list takes at once, as before [design: the owner, 2026-12-22, "limit this
+//!   to dead bodies": B42 Interact refuses every container too, and only its skinning
+//!   needs the activation]; so does a pocket's, which E opens without them. Logged
+//!   `quick loot: … a script refused the activation`.
 //! - **Drawn** in the HUD colour (`crate::interface::amber`, recoloured with it), the crime
 //!   colour for theft, at its own scale (the Quick Loot section's Scale row, 50-100%, not the HUD's), in the font the
 //!   Menu Font row picks (`crate::pause::MenuFont`: the game's font 7 or the sharp one).
@@ -193,7 +196,7 @@ pub struct Shown {
     pub model: MenuModel,
     /// Seconds since the rows were read from the simulation.
     since_read: f32,
-    /// The list's first take ran the activation it stands for
+    /// A dead body's list: its first take ran the activation it stands for
     /// (`fnv_game::Game::list_take_begins`); a list opened anew asks again.
     begun: bool,
 }
@@ -862,13 +865,14 @@ fn press(activate: bool, ready_item: bool, rest: bool, kind: Kind, empty: bool) 
     }
 }
 
-/// Whether a take from a list may go on. The first from a body's or container's list asks
-/// `begins`, the activation the list stands for (`fnv_game::Game::list_take_begins`: the
-/// OnActivate handlers and ShowOff:OnPreActivate run, a script's refusal takes nothing)
-/// [design]; once allowed it is not asked again while the list stays (`begun`). A pocket's
-/// never asks: E's pickpocketing opens its menu without them (`wanted`).
+/// Whether a take from a list may go on. The first from a dead body's list asks `begins`,
+/// the activation the list stands for (`fnv_game::Game::list_take_begins`: the OnActivate
+/// handlers and ShowOff:OnPreActivate run, a script's refusal takes nothing) [design];
+/// once allowed it is not asked again while the list stays (`begun`). A container's never
+/// asks [design: the owner's choice, module notes], nor a pocket's: E's pickpocketing
+/// opens its menu without them (`wanted`).
 fn take_may_go_on(begun: &mut bool, kind: Kind, begins: impl FnOnce() -> bool) -> bool {
-    if *begun || kind == Kind::Pocket {
+    if *begun || kind != Kind::Body {
         return true;
     }
     *begun = begins();
@@ -977,8 +981,8 @@ pub(crate) fn follow(
         }
         Some(Press::Take(cmd)) => cmd,
     };
-    // The first take from a body's or container's list is the activation its menu would
-    // have opened with (module notes, [`take_may_go_on`]).
+    // The first take from a dead body's list is the activation its menu would have opened
+    // with (module notes, [`take_may_go_on`]).
     let target = FormId(s.target);
     let begins = || script.as_mut().and_then(|st| st.rt.as_mut()).is_none_or(|rt| crate::script::with_world(rt, &mut sim, |rt| rt.game.list_take_begins(target)));
     if !take_may_go_on(&mut s.begun, s.kind, begins) {
@@ -1323,11 +1327,11 @@ mod tests {
         assert!(!combined.has_write(corner) && !combined.has_read(corner), "Quick Loot's take path touches the corner messages");
     }
 
-    /// The first take from a body's or container's list asks for the activation it stands
-    /// for, once while the list stays; a refusal takes nothing and the next take asks
-    /// again; a pocket's never asks.
+    /// The first take from a dead body's list asks for the activation it stands for, once
+    /// while the list stays; a refusal takes nothing and the next take asks again. A
+    /// container's and a pocket's never ask (the owner's choice for containers).
     #[test]
-    fn the_first_take_from_a_list_is_the_activation_once() {
+    fn the_first_take_from_a_body_is_the_activation_once() {
         let mut asked = 0;
         let mut begun = false;
         assert!(!take_may_go_on(&mut begun, Kind::Body, || { asked += 1; false }), "a refusal takes nothing");
@@ -1336,7 +1340,7 @@ mod tests {
         assert!(take_may_go_on(&mut begun, Kind::Body, || { asked += 1; false }), "asked once while the list stays");
         assert_eq!(asked, 2);
         let mut begun = false;
-        assert!(take_may_go_on(&mut begun, Kind::Container, || true));
+        assert!(take_may_go_on(&mut begun, Kind::Container, || panic!("a container asks nothing")));
         let mut pocket = false;
         assert!(take_may_go_on(&mut pocket, Kind::Pocket, || panic!("a pocket asks nothing")));
     }

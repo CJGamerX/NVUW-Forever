@@ -9917,9 +9917,10 @@ impl<'a> Game<'a> {
         self.queue_code_mod_event(crate::code_mod::Event::Activate { target, by: actor });
     }
 
-    /// Quick Loot's first take from its list on `target` (`nvf_play::quick_loot`): what the
-    /// player's hand activation runs before its default action ([`Game::activation_begins`]:
-    /// the OnActivate handlers, a refusal, ShowOff:OnPreActivate); whether the take goes on.
+    /// Quick Loot's first take from a dead body's list, `target` the body (or its ash pile;
+    /// `nvf_play::quick_loot`): what the player's hand activation runs before its default
+    /// action ([`Game::activation_begins`]: the OnActivate handlers, a refusal,
+    /// ShowOff:OnPreActivate); whether the take goes on.
     /// The list stands in for the menu that activation opens, so a script that refuses the
     /// activation is not passed by, and one that notes what was activated hears it [design;
     /// B42 Interact refuses it to play its looting animation and activates the body itself
