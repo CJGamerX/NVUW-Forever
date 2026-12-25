@@ -3311,10 +3311,15 @@ the dists are named `NVU-F-0.10.1`. See "On 0.10.1 at 20e437a6d, checked".
 ## Moved to 0.10.2 (2026-12-24)
 
 Upstream's release `v0.10.2` (`5a3073b29`, 2026-12-23) is `v0.10.1` (`938003438`) and 127
-fixes picked from `main`. The base, `main` at `20e437a6d`, already had 32 of them; the
-other 95 came in with the merge (merge commit `73829b77a`, 419 files), and with them the
-version, 0.10.2. Upstream `main` itself is further on (`2473da194`, 2026-12-24, 1,139
-commits after the base, still 0.10.1) and was not merged.
+commits on it: 123 fixes picked from `main`, and four of the release's own. The base,
+`main` at `20e437a6d`, already had 37 of the fixes (their `main` commits are in its history;
+five of those picks were fitted to 0.10.1, so their patches differ from the base's). The
+other 90 commits came in with the merge (merge commit `73829b77a`, 419 files): 86 fixes,
+and the release's four (the fixes fitted to 0.10.1, the checks fitted to them, #9299 taken
+back out, and the version and notes), with the version, 0.10.2. The merge commit's message
+counts 32 and 95: patches the same as the base's, and not. Upstream `main` itself is
+further on (`2473da194`, 2026-12-24, 1,139 commits after the base, still 0.10.1) and was
+not merged.
 
 Thirty-three files conflicted, in 56 places. Where both sides were upstream's (`main` at the
 base against the picks), they were joined as `main` itself joined them later [observed:
@@ -3375,14 +3380,14 @@ merge, two new tests failing]:
   (#8602, in the base) still asked for the one repository by name. `main`'s line, with
   both of upstream's organisations, is taken.
 
-A check of all 95 picks against `main`'s originals (each pick's "cherry picked from"
+A check of the 86 new picks against `main`'s originals (each pick's "cherry picked from"
 commit: a hunk whose added lines the merged tree lacks while its removed lines are there)
 finds no other. The parts left out are #8505's (above); the same-interior MoveTo change,
 which v0.10.2 itself took back out (#9299); and #9016's line for Lie Down in Beds (#7423),
 which neither the base nor v0.10.2 has.
 
-The build scripts' `BASE` stays `20e437a6d`: the kit's patch on it holds the 95 picks and
-the fork's changes (572 files; on `5a3073b29` it would be 549 files but 10,000 lines
+The build scripts' `BASE` stays `20e437a6d`: the kit's patch on it holds the 90 new commits
+and the fork's changes (573 files; on `5a3073b29` it would be 549 files but 10,000 lines
 longer). The dists are named `NVU-F-0.10.2`. See "On 0.10.2, checked".
 
 ## The list, checked as a whole

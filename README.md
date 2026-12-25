@@ -134,7 +134,7 @@ On 0.10.1 (upstream `main` `20e437a6d` merged in), 2026-12-20, on Linux, in rele
 No xNVSE, JIP LN, JohnnyGuitar or kNVSE source was used, and no game executable was read. Mod behaviour comes from `fnvtool` decompiles of the plugins, the mods' own script files and animations, and NVForever's own play logs. kNVSE's text keys (changes 43 and 44) follow its public text key reference.
 
 ## Still open
-- Not yet checked in play: changes 32 to 40, 43 to 49 and 51 to 53, the 0.10.1 build as a whole (1,975 upstream commits merged in), and the 0.10.2 merge (95 more upstream fixes).
+- Not yet checked in play: changes 32 to 40, 43 to 49 and 51 to 53, the 0.10.1 build as a whole (1,975 upstream commits merged in), and the 0.10.2 merge (86 more upstream fixes).
 - Sprint and Advanced Movement only act with NVF Features › Advanced Movement › Global Toggle on. An INI saved with it off (`advanced-movement=0`) turns Sprint, Weapon Inertia, Camera Motion and Movement Inertia off; since change 48 a Sprint press says so.
 - Two script units keep their compiled bytes instead of running from source: Charisma Plus (a syntax error) and ICE (an unresolved name); ICE's hit handler is refused as "not a function script". Companion Command calls `ClearModNVSEVars`, which NVForever doesn't know yet. B42 Melee Bash's `DynamicIdle` is known since upstream `35e88d78f`, and Agonize and HumanizeBrutalize run from source since change 38.
 - Bottle the Water at open water: `GetCrosshairWater` finds only an activator's water. Since 0.10.1 the engine's own crosshair finds open water (#8435), but scripts are not told of it.
