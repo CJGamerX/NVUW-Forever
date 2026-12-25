@@ -494,7 +494,7 @@ pub(crate) fn open_menus(
         info!("menu request ignored: a menu is already open");
         if let Some(b) = barter {
             // Not left open for the scripts either.
-            crate::script::engine_menu_closed(script.as_deref_mut(), Mode::Barter(FormId(b.merchant)));
+            crate::script::engine_menu_closed_in(script.as_deref_mut(), Some(&mut *sim), Mode::Barter(FormId(b.merchant)));
         }
         return;
     }
@@ -623,7 +623,7 @@ pub(crate) fn open_menus(
         Err(e) => {
             warn!("menu: cannot open: {e}");
             if let Some(b) = barter {
-                crate::script::engine_menu_closed(script, Mode::Barter(FormId(b.merchant)));
+                crate::script::engine_menu_closed_in(script, Some(&mut *sim), Mode::Barter(FormId(b.merchant)));
             }
         }
     }
@@ -1781,7 +1781,7 @@ fn apply_input(
                     next.set(PlayState::Playing);
                 } else if let Some(m) = active.0.take() {
                     // Over a conversation: it goes on (the drawing goes with the model).
-                    crate::script::engine_menu_closed(script.as_deref_mut(), m.mode);
+                    crate::script::engine_menu_closed_in(script.as_deref_mut(), Some(&mut *sim), m.mode);
                 }
                 return;
             }

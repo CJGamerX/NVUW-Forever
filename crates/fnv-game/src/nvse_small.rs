@@ -250,6 +250,23 @@ impl Game<'_> {
         Some(out)
     }
 
+    /// The map cells SetWorldspaceMapBounds set on a worldspace (north-west X and Y,
+    /// south-east X and Y), or `None` while the record's own MNAM stands: the Pip-Boy's
+    /// map reads the record once and applies this on top (#9195) [design].
+    pub fn world_map_bounds_override(&self, w: FormId) -> Option<[i32; 4]> {
+        if self.field_overrides.is_empty() {
+            return None;
+        }
+        let mut out = [0; 4];
+        for (k, field) in ["nw_cell_x", "nw_cell_y", "se_cell_x", "se_cell_y"].iter().enumerate() {
+            match self.field_overrides.get(&(w, format!("MNAM/{field}"))) {
+                Some(XVal::Num(x)) => out[k] = *x as i32,
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
     /// Seconds of play, menus included: the frames' lengths added up
     /// ([`SmallState::real_seconds`]).
     pub(crate) fn time_real(&self) -> f64 {
@@ -848,8 +865,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             list(g, out)
         }
         // `world nwX nwY seX seY`: the worldspace's map cells (WRLD MNAM), read by every
-        // reader of the record [documented: SetWorldspaceMapBounds; follow-up: the
-        // engine's Pip-Boy map reads its bounds once].
+        // reader of the record [documented: SetWorldspaceMapBounds]; the Pip-Boy's map
+        // takes them through `world_map_bounds_override` (#9195).
         "setworldspacemapbounds" => {
             if let Some(w) = form(args, 0).filter(|&w| g.data.sigs.get(&w).is_some_and(|s| s == b"WRLD")) {
                 for (k, field) in ["nw_cell_x", "nw_cell_y", "se_cell_x", "se_cell_y"].iter().enumerate() {
@@ -880,7 +897,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // - Metadata trait names (`"template"`, `"systemcolor"`, `"category"`, `"name"`,
         //   `"tab"`, `"count"`) return `""` on `ySIGetTrait` and `0` (rejected no-op) on
         //   `ySISetTrait` (`w4e_02_ysi_metadata_traits`).
-        "ysigettrait" | "ysisettrait" => {
+        "ysigettagtrait" | "ysigettrait" | "ysisettrait" => {
             const UNMATCHED_ICON: &str = "interface\\icons\\Misc_Unknown.dds";
             let set = name == "ysisettrait";
             let trait_name = text(args, 0).to_ascii_lowercase();
@@ -954,7 +971,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                     // loaded-JSON Misc_Unknown.dds / absent-JSON "" fallback.
                     "icon" | "filename" => {
                         let fallback = |g: &mut Game<'_>| {
-                            if crate::ysi_filename::has_loaded_book(g) {
+                            // [design] Quick Loot needs an empty result on a miss.
+                            if name != "ysigettagtrait" && crate::ysi_filename::has_loaded_book(g) {
                                 UNMATCHED_ICON.to_string()
                             } else {
                                 String::new()

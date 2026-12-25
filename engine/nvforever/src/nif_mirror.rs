@@ -51,6 +51,14 @@ impl Plugin for NifMirrorPlugin {
     }
 }
 
+/// A rig's root, posed in the world, as the reference at `pos` with `angles` (radians)
+/// holds it: what `fnv_game::nif_blocks::node_place` turns and moves back, with the
+/// rotation a reference is drawn with (`fnv_world::transform::ref_rotation`, #9109).
+fn root_in_reference(posed: Transform, pos: [f32; 3], angles: [f32; 3]) -> Transform {
+    let undo = Quat::from_euler(EulerRot::ZYX, angles[2], angles[1], angles[0]);
+    Transform { translation: undo * (posed.translation - Vec3::from(pos)), rotation: undo * posed.rotation, scale: posed.scale }
+}
+
 /// Record the host setting before the first Update initializes or restores the runtime.
 fn enable_separate_player_models(script: Option<ResMut<ScriptState>>) {
     if let Some(mut script) = script {
@@ -1791,13 +1799,10 @@ fn mirror_game_impl(
             // [observed: play log 2026-12-14, the cazador at (-69943, 3469, 8356), the player
             // put at (-1436, -11008, 16828)].
             let actor_root = (r != FormId::PLAYER_REF && rig.root == Some(root)).then(|| game_space(root, &nodes, &parents, &place_roots)).flatten();
-            let root_told = posed.map(|p| (p.translation, p.rotation, p.scale)).or_else(|| actor_root.map(|g| {
+            let root_told = posed.or_else(|| actor_root.map(|g| {
                 let (scale, rotation, translation) = g.to_scale_rotation_translation();
-                (translation, rotation, scale)
-            })).zip(placed).map(|((t, q, s), (rp, ra))| {
-                let rr = Quat::from_euler(EulerRot::ZYX, ra[2], ra[1], ra[0]);
-                Transform { translation: rr.inverse() * (t - Vec3::from(rp)), rotation: rr.inverse() * q, scale: s }
-            });
+                Transform { translation, rotation, scale }
+            })).zip(placed).map(|(p, (rp, ra))| root_in_reference(p, rp, ra));
             let walked = walk_ref(root, &nodes, &rig);
             // Fast path: when no edits/holds touched `r`, no particle systems live on `r`,
             // the same root/root_told/node-count/data-availability were already published to

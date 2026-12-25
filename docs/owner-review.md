@@ -373,6 +373,12 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
+- **Disarming a mine you put down yourself gives no XP, Mines Disarmed or challenge
+  progress (#9239).** [hypothesis; player report R-PX6P2Z7Q] Placing a Bottlecap Mine,
+  disarming it and picking it up again farmed XP and the Disarming Personality challenge.
+  Mines an NPC or a plugin placed still give all three. Ruling otherwise: drop the placer
+  check in `Game::run_default_activation`. Observer check 9239-own-mine-disarm-xp asks the
+  original ([experience §2](spec-notes/experience.md)).
 - **The level-up sound now starts with the LEVEL UP text, not at the filled XP bar
   (#8579).** [observed: player report R-LYFN7XAV] Your rule of 2026-10-24 ("when the xp bar
   is filled it should play the ui_leveluptext.wav") was made while LEVEL UP replaced the
@@ -1071,6 +1077,15 @@ the bullet and note the ruling in the spec it links to.
   itself would never switch a mod off. Ruling for it adds that prompt in the launcher (and
   the game's Settings page) from the same table, `nvf_settings_layout::mod_overlap`;
   ruling against keeps the warnings.
+
+- **Blend meshes into ground is refused on RX 7000 and 9000 cards (#8607).** [design, #8607] A
+  stopgap: under Windows with AMD's driver 26.10.44 to 26.12.1 the row does nothing on RDNA3 and
+  RDNA4 cards, because the graphics device was lost there. *Rule otherwise on:* (1) the newest
+  driver: the next one is admitted until a loss is seen on it; an open end would refuse it too,
+  and every later one, until someone tests. (2) Players on FSR: two such runs lasted hours with
+  the blend on (#9542), and they lose it as well unless they set the key. (3) The key: it is the
+  ray-traced rows' `rt-ignore-known-crash`, so on a Radeon 780M it admits both.
+  [graphics-enhanced](design/graphics-enhanced.md) §3.14 "The known-crash rule".
 
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 

@@ -236,6 +236,8 @@ fn spawn_rig(
         layers: vec![],
         meshes: vec![],
         hidden_shapes: vec![],
+        hidden_indices: vec![],
+        allow_partial_skin: false,
         by_ancestor: false,
         no_shadow: false,
     }];
@@ -345,6 +347,7 @@ fn codemod_cape_runs_in_production_mirror_and_bone_override_schedule() {
                 None,
             )],
             radii: vec![],
+            models: vec![],
         },
     ));
     app.init_resource::<HitParts>();

@@ -1181,6 +1181,17 @@ fn next_seat(seat: Seat, drawn: bool, on: bool, frame: &retry::Now, restart: boo
     }
 }
 
+/// The seat of a resident its AI has on furniture (`wants`) while SetUnconscious holds it
+/// (`unconscious`) and it is not on it yet: put on at once, since an unconscious actor does
+/// not walk up and lie down (Sarah Lyons, #9541: `fnv_ai::Ai`'s `lay_unconscious`).
+fn seat_out_cold(seat: Seat, wants: Option<u32>, unconscious: bool) -> Seat {
+    match (seat, wants) {
+        (Seat::None, Some(f)) if unconscious => Seat::Wanted(f, true),
+        (Seat::Wanted(s, false), Some(f)) if unconscious && s == f => Seat::Wanted(f, true),
+        _ => seat,
+    }
+}
+
 /// The seat of a resident put at its package's place after a script moved the clock
 /// ([`Core::after_hour_jump`]): the furniture it is to use now (`None` at a standing
 /// place) and its seat. On new furniture it is sat on at once (no walk up, no sitting-down
@@ -1614,7 +1625,7 @@ struct Core {
     /// Knockbacks begun and their distance in all (asked), for the summary.
     knocked: (usize, f32),
     /// Load doors used since the last frame: actor, door, the door it leads to.
-    door_uses: Vec<(FormId, u32, u32)>,
+    door_uses: Vec<LoadDoorUse>,
     /// People in Combat (standing, closing in, going to a flank or a step back, in and
     /// out of their cover, and on their way to new cover; not fleeing): where their target is. They are drawn facing it
     /// and step sideways or back as they go, so they can fire on the move (owner's
@@ -1901,6 +1912,15 @@ pub struct RemotePose {
 }
 
 impl RemotePose {
+    /// [design, docs/spec-notes/guest-npc-gait.md] The last interval of a
+    /// walk and catch-up can both move the body after MOVING goes false.
+    /// Ignore small corrections and placements outside the catch-up range.
+    /// While the host says it moves, one long frame of a run is still a run, up to a jump.
+    pub(crate) fn walks(&self, distance: f32, dt: f32) -> bool {
+        let reach = if self.moving { crate::nav::JUMP_STEP } else { CATCH_UP_MAX };
+        self.furniture.is_none() && dt > 0.0 && distance >= 15.0 * dt && distance <= reach
+    }
+
     /// What a guest takes the actor to be doing: there (its furniture wanted, so kept on
     /// it) when standing, or whenever the host has it on furniture (going to it, getting
     /// on, seated) even as its feet move: getting on moves the body, and taken as a walk
@@ -3924,7 +3944,7 @@ impl Core {
         }
         // The events told, the fighters' aims, and the notes (to the end).
         let _tell_span = info_span!("ai::tell_note").entered();
-        self.tell(game, world);
+        self.tell(game, world, false);
         // Fighters face their target, on the move as well as standing: they strafe and
         // back away instead of turning to where they go (owner 2026-10-16: NCR troopers
         // fighting Fiends turned between their way and their target, as if they could
@@ -4030,7 +4050,7 @@ impl Core {
             self.waited[0] += 1;
             self.waited[1] += walked;
             info!("ai [{}] an hour passed in the wait menu: {walked} of {} residents walked", clock_text(game), self.ai.agents.len());
-            self.tell(game, world);
+            self.tell(game, world, true);
         }
         if let Some(p) = phys {
             let ids: Vec<u32> = p.npcs.keys().copied().collect();
@@ -4046,7 +4066,7 @@ impl Core {
     }
 
     /// Count and log what the AI did since the last call.
-    fn tell(&mut self, game: &Game, world: &WorldData) {
+    fn tell(&mut self, game: &Game, world: &WorldData, quiet: bool) {
         let hour = clock_text(game);
         for e in &self.ai.events {
             // For anyone, not only those told in full; once per actor and piece.
@@ -4064,7 +4084,7 @@ impl Core {
                 AiEvent::Chat { .. } => self.social[1] += 1,
                 AiEvent::ChatApproach { .. } => self.social[2] += 1,
                 AiEvent::ChatGaveUp { .. } => self.social[3] += 1,
-                AiEvent::Door { door, to_door } => self.door_uses.push((e.actor, door.0, to_door.0)),
+                AiEvent::Door { door, to_door } => self.door_uses.push(LoadDoorUse { actor: e.actor, door: door.0, to_door: to_door.0, quiet }),
                 AiEvent::Sandbox { doing, .. } => {
                     self.sandbox[match doing {
                         Doing::Standing => 0,
@@ -4284,6 +4304,7 @@ impl Core {
             let extra = game.extra.get(&r.actor);
             let fallen = extra.is_some_and(|e| e.fallen());
             r.wants = agent.using.filter(|_| agent.activity == Activity::There && !self.scripted.contains_key(&r.actor.0) && !fallen).map(|f| f.0);
+            r.seat = seat_out_cold(r.seat, r.wants, extra.is_some_and(|e| e.unconscious));
             if agent.restarts != r.restarts {
                 r.restarts = agent.restarts;
                 r.restart = true;
@@ -4423,6 +4444,7 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
         AiEvent::Talk { package, target, line, away, say_to: false, greeting: true } => format!("greets {} from {away:.0} units without a conversation ({}), line {line}", n(target), n(package)),
         AiEvent::Talk { package, target, line, away, say_to: true, .. } => format!("says line {line} to {} from {away:.0} units ({})", n(target), n(package)),
         AiEvent::TalkOver { package } => format!("has talked ({})", n(package)),
+        AiEvent::TalkedFirst { package } => format!("was talked to on its way over: its greeting is its package's talk ({})", n(package)),
         AiEvent::WalkUp { away, length } => format!("walks up to the player for a script's StartConversation: {} units away, {length:.0} units to go", away.map_or("in another space".to_string(), |d| format!("{d:.0}"))),
         AiEvent::WalkedUp { away, reached, line } => format!(
             "{} the player ({away:.0} units) and starts the conversation{}",
@@ -4688,8 +4710,31 @@ type PlayState<'w> = (
     Option<ResMut<'w, nvf_play::falls::Falls>>,
 );
 
-/// Who is on furniture, the hours passed in the Wait menu, who plays a hit reaction, and
-/// who is locked on its target (`npc_combat`).
+/// A resident's load-door crossing and whether it should play door sounds.
+struct LoadDoorUse {
+    actor: FormId,
+    door: u32,
+    to_door: u32,
+    quiet: bool,
+}
+
+impl LoadDoorUse {
+    fn sounds(
+        &self,
+        writer: &mut MessageWriter<nvf_play::world_sounds::DoorPassed>,
+        mut audible_at: impl FnMut(usize, u32) -> Option<[f32; 3]>,
+    ) {
+        if self.quiet {
+            return;
+        }
+        for (side, door) in [self.door, self.to_door].into_iter().enumerate() {
+            if let Some(at) = audible_at(side, door) {
+                writer.write(nvf_play::world_sounds::DoorPassed { door, at });
+            }
+        }
+    }
+}
+
 /// What moves actors besides their walk, and the doors they pass: [`drive`]'s.
 type Moves<'w, 's> = (
     ResMut<'w, crate::door_fade::DoorFades>,
@@ -4702,6 +4747,8 @@ type Moves<'w, 's> = (
     Option<MessageReader<'w, 's, nvf_play::loading::TravelRequest>>,
 );
 
+/// Who is on furniture, the hours passed in the Wait menu, who plays a hit reaction, and
+/// who is locked on its target (`npc_combat`).
 type Held<'w, 's> = (
     Query<'w, 's, &'static RefVisual, With<OnFurniture>>,
     Option<MessageReader<'w, 's, nvf_play::wait::HourPassed>>,
@@ -4969,18 +5016,17 @@ pub fn drive(
     let core = &mut res.core;
     // Load doors used: the doors' sounds where the listener is, the body left at the door
     // fades out, the one drawn at the other side fades in (`door_fade.rs`).
-    for (actor, door, to_door) in std::mem::take(&mut core.door_uses) {
+    for passage in std::mem::take(&mut core.door_uses) {
+        let actor = passage.actor;
         let Some(r) = core.list.iter_mut().find(|r| r.actor == actor) else { continue };
         let now_space = core.ai.agents.get(&actor).map(|a| a.walker.space);
-        let at = |d: u32| fnv_world::placed::placement(world.lo, world.schema, d).map(|p| p.position);
-        for (space, d) in [(r.last_space, door), (now_space, to_door)] {
-            if let (Some(space), Some(p)) = (space, at(d)) {
-                // Where the listener is: the current place's doors, not the staged place's.
-                if drawn_in(&world, &streamer, None, space, p).is_some() {
-                    door_sounds.write(nvf_play::world_sounds::DoorPassed { door: d, at: p });
-                }
-            }
-        }
+        let spaces = [r.last_space, now_space];
+        passage.sounds(&mut door_sounds, |side, door| {
+            let space = spaces[side]?;
+            let at = fnv_world::placed::placement(world.lo, world.schema, door)?.position;
+            // Where the listener is: the current place's doors, not the staged place's.
+            drawn_in(&world, &streamer, None, space, at).is_some().then_some(at)
+        });
         let was_spawned = r.spawned;
         if hand_off_body(&mut commands, (&mut r.spawned, &mut r.root), now).is_some() {
             door_fades.outs += 1;
@@ -5093,7 +5139,8 @@ pub fn drive(
         let on_landscape = !on;
         // A co-op guest's actor the host draws: where the host draws it, a short jump
         // caught up at a run's pace ([`catch_up`]), a long one (a script's move) at once.
-        let feet = if remote.is_some_and(|m| m.contains_key(&r.actor.0)) {
+        let host_pose = remote.and_then(|m| m.get(&r.actor.0));
+        let feet = if host_pose.is_some() {
             let top = if core.ai.agents.contains_key(&r.actor) { core.ai.alert_speeds(r.actor).run.max(core.ai.calm_speeds(r.actor).run) } else { CATCH_UP_SPEED };
             if r.spawned && visible && !on {
                 catch_up(r.drawn_feet, w.feet, top, dt)
@@ -5117,7 +5164,10 @@ pub fn drive(
         };
         let step = [feet[0] - r.drawn_feet[0], feet[1] - r.drawn_feet[1]];
         // NVU-F local change 25: walked by a movement group a script plays, it moves too.
-        let moving = (agent.activity == Activity::Travelling || agent.scripted.is_some()) && step[0].hypot(step[1]) > 1e-4;
+        let moving = match host_pose {
+            Some(pose) => pose.walks(step[0].hypot(step[1]), dt),
+            None => (agent.activity == Activity::Travelling || agent.scripted.is_some()) && step[0].hypot(step[1]) > 1e-4,
+        };
         if visible && r.spawned && !on && !core.held_now && agent.activity == Activity::Travelling {
             let unmoved = (w.feet[0] - r.last_feet[0]).hypot(w.feet[1] - r.last_feet[1]) <= 1e-4;
             core.walk_frames[0] += 1;
@@ -5771,6 +5821,22 @@ pub(crate) mod tests {
         let (seat, order) = next_seat(seat, true, false, &now, false);
         assert_eq!((seat, order), (Seat::Wanted(7, false), None));
         assert_eq!(next_seat(seat, true, false, &now, false), (Seat::Ordered(7, false), Some(SeatOrder::Sit(7, false))));
+    }
+
+    /// An unconscious actor its AI has on a bed is put on it at once, neither walking up
+    /// nor lying down (#9541); a conscious one gets on as usual, and what is already under
+    /// way or refused is left alone.
+    #[test]
+    fn an_unconscious_resident_is_put_on_its_bed_at_once() {
+        use super::{seat_out_cold, Seat};
+        assert_eq!(seat_out_cold(Seat::None, Some(7), true), Seat::Wanted(7, true));
+        assert_eq!(seat_out_cold(Seat::Wanted(7, false), Some(7), true), Seat::Wanted(7, true));
+        assert_eq!(seat_out_cold(Seat::None, Some(7), false), Seat::None);
+        assert_eq!(seat_out_cold(Seat::Wanted(7, false), Some(7), false), Seat::Wanted(7, false));
+        assert_eq!(seat_out_cold(Seat::None, None, true), Seat::None);
+        for seat in [Seat::Ordered(7, true), Seat::GettingUp(7), Seat::Waiting(7, 1.0), Seat::Unavailable(7), Seat::Wanted(8, false)] {
+            assert_eq!(seat_out_cold(seat, Some(7), true), seat);
+        }
     }
 
     /// A reset of an actor not yet on its chair takes the order back (it is given again
@@ -6905,3 +6971,7 @@ pub(crate) mod tests {
         assert_eq!(residents.core.ai.agents[&sammy].walker.space, Space::World(w_waste), "child-worldspace Sammy arrives at persistent exterior marker");
     }
 }
+
+#[cfg(test)]
+#[path = "residents/wait_door_tests.rs"]
+mod wait_door_tests;

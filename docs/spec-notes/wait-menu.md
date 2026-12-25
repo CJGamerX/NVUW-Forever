@@ -245,15 +245,34 @@ In the interface file [documented: `menus\sleep_wait_menu.xml` and the files it 
        over the TimeScale global, two real minutes at 30. The walk is headless, on the
        navmesh, doors passed as if open (`fnv_ai::Ai::pass_time`); it ends as soon as
        nobody is on the way. An arrival runs the package's end script.
+    Before step 2, the actors' detection ages by the same seconds, with nothing measured
+    in between (`fnv_game::Game::pass_awareness_time`, #8958): an alarm older than its
+    time (20 s) has run out and the Alert it held ends; a fighter whose targets went
+    undetected goes Lost, and the Lost search gives up as one out of the loaded area
+    does, since the hour's walk carries out no search. Only what is still alert after
+    that searches during the walk (a wait shorter than the alarm's time). Why: the clock
+    that times alarms is the running game clock, which stands in the menu, so searchers
+    walked the whole hour to the spot they searched, the player's, still alert, and
+    fought on the first frame after the menu [observed: a player's log at Grayditch,
+    0.10.0, fire ants searching 4,000-7,900 units away detected the player at 63-259
+    units right after an hour's wait, #8958] [hypothesis: the original's detection
+    during a wait is not documented; observer check 8958-alert-through-a-wait]. A
+    script's StartCombat not measured since stays as it is.
     So after a wait the actors are where their schedules have them, or as far on the
     way as an hour took them, and scripts ran hour by hour in the order of play. Behind
     the menu they change place from one hour to the next (a sleep's screen is black).
     An actor that sat on furniture and is to be elsewhere is off it at once, without
     the getting-up animation.
+  - [design] During Wait the sandbox checks scheduled sleep and meals against the
+    advanced calendar. It releases furniture when a window expires, preserves an
+    active window, and uses the normal sandbox furniture selection and walking
+    rules when the new hour calls for a bed or a meal seat. An expired approach
+    releases its furniture reservation. Load-door crossings update the resident's
+    location and visual handoff without emitting door audio.
   - What does not happen during a wait: nobody starts a conversation or says a Say To
     line (a Dialogue package goes as far as its wait location and starts when the game
-    goes on); a sandboxing actor keeps what it was doing and a patrol stays at the
-    point it waits at (both count seconds of play, which stand still in a menu); a
+    goes on); casual sandbox choices and patrol pauses count seconds of play,
+    which stand still in a menu; a
     message box a script shows waits for the menu to close (the runtime's rule for any
     open menu).
   - When the menu closes, the game goes on at the new hour, the actors from where the

@@ -1841,7 +1841,8 @@ pub struct Combat {
     special_swing: Option<SpecialMove>,
     /// The cone (half-angle, degrees) VATS mode's hit chance reads for the gun in hand
     /// (docs/design/vats-mode.md §17.2): the spread with the sights up, no bloom, before
-    /// `fVATSSpreadMult`; kept from the last frame a gun was ready, `None` without one.
+    /// `fVATSSpreadMult`; set every frame a gun is in hand, out or still away (#9286),
+    /// `None` without one.
     pub vats_cone: Option<f32>,
     /// VATS mode's explosives in flight and gone off ([`VatsBlast`]).
     pub vats_blast: VatsBlast,
@@ -2241,7 +2242,7 @@ impl Combat {
         f.p.alive = false;
         let (explosion, at) = (f.p.explosion, f.p.pos);
         if let Some(x) = explosion {
-            self.boom.push(QueuedBlast { id: x, at, cause: Some(Cause { actor: by.0, weapon: by.1, vats: true }), normal: None, source: None, emitter: None });
+            self.boom.push(QueuedBlast { id: x, at, cause: Some(Cause { actor: by.0, weapon: by.1, vats: true }), normal: None, source: None, emitter: None, placed: None });
         }
         Some(explosion.is_some())
     }
@@ -2265,7 +2266,7 @@ impl Combat {
     /// A blast with no projectile (a Meltdown, a reverse pickpocket's): its explosion at
     /// `at`, the hits of `by` (an actor and that weapon), when someone. Shared as any blast.
     pub(crate) fn mine_explodes(&mut self, explosion: FormId, at: V3, by: Option<(FormId, FormId)>) {
-        self.boom.push(QueuedBlast { id: explosion, at, cause: by.map(|(actor, weapon)| Cause { actor, weapon, vats: false }), normal: None, source: None, emitter: None });
+        self.boom.push(QueuedBlast { id: explosion, at, cause: by.map(|(actor, weapon)| Cause { actor, weapon, vats: false }), normal: None, source: None, emitter: None, placed: None });
     }
 
     /// A placed mine goes off (`crate::mines`): as [`Self::mine_explodes`], and marked a
@@ -2287,6 +2288,9 @@ struct QueuedBlast {
     /// The destructible reference whose stage change emitted this explosion, excluded
     /// from its own blast damage [hypothesis, #4798].
     emitter: Option<FormId>,
+    /// The reference a script's PlaceAtMe made for it, which is the blast's own and goes
+    /// with it (`Game::placed_explosion_goes_off`, #9550).
+    placed: Option<FormId>,
 }
 
 /// A thrown weapon whose projectile ended (`crate::thrown`): the weapon it was, its PROJ,
@@ -3577,8 +3581,9 @@ fn death_drops(
         let undrawn = undrawn_death_drops(&fresh, |id| parts.by_ref.contains_key(&id) || drawn_died.contains(&id), player_actor, weapon_of);
         died.extend(undrawn);
     }
-    // A turret blows up whole and is removed with what it carried: it drops no weapon
-    // (`turret_death`, #8149) [hypothesis: observer check 8149-turret-death].
+    // A creature with a destruction stage (a turret) drops no weapon: shot dead, its stage
+    // removes it with what it carried; killed by a script, it stays standing with its gun
+    // (`turret_death`, #8149, #9129) [hypothesis: observer check 8149-turret-death].
     died.retain(|(actor, _)| !rt.game.blows_up_on_death(*actor));
     if died.is_empty() {
         return;
@@ -3824,6 +3829,25 @@ pub fn init_combat(mut commands: Commands, d: Res<PlayWorld>) {
     combat.no_spread = std::env::var_os("NVF_PLAY_TEST_NO_SPREAD").is_some_and(|v| v != "0");
     combat.tracer_hold = tracer_hold;
     commands.insert_resource(combat);
+}
+
+/// VATS mode's cone for the player's gun `id`, degrees (vats-mode.md §17.2): its own
+/// actor spread from the player's stance (skill, Strength, crippled limbs, the spread
+/// perks), the Calculate Gun Spread perks, no bloom, the ammo's Spread Mod. `fire` sets it
+/// whether the weapon is out or not, so the chance shown while marking is the one rolled.
+#[allow(clippy::too_many_arguments)]
+fn player_vats_cone(c: &mut Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, control: &PlayerControl, phys: &PhysState, limbs: &PlayerLimbs, id: FormId, w: &WeaponStats) -> f32 {
+    if c.no_spread {
+        return 0.0;
+    }
+    let shooter = attacker(script.as_deref_mut(), sim, &c.rules, FormId::PLAYER_REF, w, false);
+    let sp = spread_perks(&mut c.spread_perks_logged, script.as_deref_mut(), sim, id);
+    let stance = player_stance(control, phys, limbs, shooter.skill, shooter.strength, sp);
+    let chain = c.forms.chain_with(id, w, c.ammo);
+    let effects: Vec<&AmmoEffect> = chain.ammo_effects.iter().filter_map(|e| c.forms.ammo_effects.get(e)).collect();
+    let vats_spread = spread::vats_actor_spread(&c.rules, &c.tuning, w, &stance);
+    let (vats_spread, _) = player_weapon_perk(script, sim, fnv_game::perks::CALCULATE_GUN_SPREAD, id, vats_spread);
+    spread::cone_deg(vats_spread.max(0.0), 0.0, w, &effects)
 }
 
 /// The player's spread perks for the weapon `id`: Modify Weapon Strength Req (points off
@@ -4997,11 +5021,15 @@ pub(crate) fn fire(
         c.vats_cone = None;
         return;
     }
-    let Some(w) = c.weapon.and_then(|id| c.player_stats(id)) else {
+    let Some((id, w)) = c.weapon.and_then(|id| c.player_stats(id).map(|w| (id, w))) else {
         c.vats_cone = None;
         return;
     };
-    let (Some(id), Some(cycle)) = (c.weapon, c.cycle.as_mut()) else { return };
+    // VATS mode's cone is set before the weapon's readiness: entering the mode with the
+    // weapon still away (or with no cycle yet), its marks show the chance the shots roll
+    // once it is out, not one with no cone (#9286).
+    c.vats_cone = Some(player_vats_cone(c, script.as_deref_mut(), &mut sim, &control, &phys, &limbs, id, &w));
+    let Some(cycle) = c.cycle.as_mut() else { return };
     let god = god_mode();
     // Before the weapon's readiness: a holstered gun, the HUD and VATS mode see the same count.
     cycle.magazine = magazine_in_hand(cycle.magazine, player_count(&sim, c.ammo), cycle.no_ammo, cycle.regen.is_some(), god);
@@ -5205,10 +5233,6 @@ pub(crate) fn fire(
             );
         }
         c.player_spread = Some(if c.no_spread { 0.0 } else { actor_spread.max(0.0) });
-        // VATS mode's hit chance: its own actor spread, no bloom (vats-mode.md §17.2).
-        let vats_spread = spread::vats_actor_spread(&c.rules, &c.tuning, &w, &stance);
-        let (vats_spread, _) = player_weapon_perk(script.as_deref_mut(), &mut sim, fnv_game::perks::CALCULATE_GUN_SPREAD, id, vats_spread);
-        c.vats_cone = Some(if c.no_spread { 0.0 } else { spread::cone_deg(vats_spread.max(0.0), 0.0, &w, &effects) });
     }
     let weapon_fx = sfx.as_deref().and_then(|s| s.forms.weapons.get(&id));
     if eject_now && anim.ejects_on_key {
@@ -6703,9 +6727,14 @@ fn hit_actor_inner(
     // another `glow_message_vaultboy_*` face on criticals / sneak criticals is not yet
     // observed [hypothesis]. The words are ours (the original's are not in the master
     // data [design]); the player's Critical Hit Messages Name the Limb tweak adds the
-    // part struck [design: docs/design/tweaks.md].
+    // part struck [design: docs/design/tweaks.md]: a creature's part by its own name
+    // in its body-part data (BPTN), since several of a creature's parts can lower one
+    // human limb's condition (#9476: a radscorpion's Stinger lowers the head's); an
+    // NPC's, and a part without a name, by its limb condition.
+    // Inside the world: the reference's base is read from it.
+    let struck_part = with_world(rt, sim, |rt| rt.game.creature_part_name(target, info.location));
     if mine && info.critical && !r.immune {
-        let limb = r.limb.map(|(code, _)| limb_name(code)).filter(|_| rt.game.tweaks.crit_message_limb);
+        let limb = struck_part.as_deref().or_else(|| r.limb.map(|(code, _)| limb_name(code))).filter(|_| rt.game.tweaks.crit_message_limb);
         rt.game.emit(critical_hit_note(&name, limb));
     }
     if mine {
@@ -6754,7 +6783,11 @@ fn hit_actor_inner(
         feedback.disarms.push(target);
     }
     for &code in &crippled {
-        let limb = limb_name(code);
+        // The part struck by its own name when it is the one crippled (#9476).
+        let limb = match (r.limb, struck_part.as_deref()) {
+            (Some((struck, _)), Some(part)) if struck == code => part,
+            _ => limb_name(code),
+        };
         info!("combat: {name} {target}: {limb} crippled");
         if let Some(h) = hud.as_deref_mut().filter(|_| !r.died && mine) {
             h.show(format!("{name}: {limb} crippled"));
@@ -7512,7 +7545,7 @@ fn queue_destruction(c: &mut Combat, sim: &SimState, r: FormId, ch: &Destruction
         if ch.explosions.is_empty() { String::new() } else { format!(", {} explosion(s)", ch.explosions.len()) }
     );
     if let Some(at) = at {
-        c.boom.extend(ch.explosions.iter().map(|&id| QueuedBlast { id, at, cause, normal: None, source: None, emitter: Some(r) }));
+        c.boom.extend(ch.explosions.iter().map(|&id| QueuedBlast { id, at, cause, normal: None, source: None, emitter: Some(r), placed: None }));
         // Its stages' debris, thrown by the engine (nvforever `dismember.rs`).
         c.debris.extend(ch.debris.iter().map(|&(d, n)| ObjectDebris { reference: r, at, debris: d, count: n, outlives: false }));
     }
@@ -8039,6 +8072,7 @@ fn leave_space_shots(
         return;
     }
     let gone: Vec<FormId> = c.flying.iter().filter_map(|f| f.rref).chain(c.pending.iter().filter_map(|p| p.rref)).collect();
+    let unblown: Vec<FormId> = c.boom.iter().filter_map(|b| b.placed).collect();
     c.flying.clear();
     c.pending.clear();
     c.boom.clear();
@@ -8046,6 +8080,9 @@ fn leave_space_shots(
         with_world(rt, &mut sim, |rt| {
             for r in gone {
                 rt.game.projectile_gone(r);
+            }
+            for r in unblown {
+                rt.game.remove_placed_explosion(r);
             }
         });
     }
@@ -8208,6 +8245,9 @@ fn fly(
     // What scripts asked (DetonatePlacedExplosives, a placed explosion, DamageObject's
     // stage changes) and what burns down (self-damage).
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        for r in rt.game.take_removed_explosions() {
+            effects.5.write(crate::RefChanged::new(r.0));
+        }
         let (requests, burning) = with_world(rt, &mut sim, |rt| {
             let mut changes = std::mem::take(&mut rt.game.destruction_changes);
             changes.extend(rt.game.destruction_tick(dt as f64));
@@ -8228,12 +8268,13 @@ fn fly(
                     }
                     continue;
                 }
-                CombatRequest::Explode { explosion, at, source } => {
-                    c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source, emitter: None });
+                CombatRequest::Explode { explosion, at, source, placed } => {
+                    c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source, emitter: None, placed: Some(placed) });
                     continue;
                 }
-                // A dead turret blows up and is gone (#8149).
-                // Removed as a script's Disable is: its RefDisabled event redraws it.
+                // A creature shot dead sets off its destruction stage (#8149, #9129); a
+                // stage's Disable removes it as a script's Disable does: its RefDisabled
+                // event redraws it.
                 CombatRequest::BlowUp { actor, .. } => {
                     turret_death::blow_up(c, &parts, &mut sim, rt, actor);
                     continue;
@@ -8258,7 +8299,7 @@ fn fly(
                             continue;
                         }
                     }
-                    c.boom.push(QueuedBlast { id: explosion, at: point, cause: Some(Cause::of(&f.by)), normal, source: None, emitter: None });
+                    c.boom.push(QueuedBlast { id: explosion, at: point, cause: Some(Cause::of(&f.by)), normal, source: None, emitter: None, placed: None });
                     n += 1;
                 }
             }
@@ -8277,7 +8318,7 @@ fn fly(
                     continue;
                 }
                 effects.5.write(crate::RefChanged::new(id.0));
-                c.boom.push(QueuedBlast { id: explosion, at: pos, cause: Some(Cause { actor, weapon, vats: false }), normal: None, source: None, emitter: None });
+                c.boom.push(QueuedBlast { id: explosion, at: pos, cause: Some(Cause { actor, weapon, vats: false }), normal: None, source: None, emitter: None, placed: None });
                 n += 1;
             }
             info!("combat: {actor} detonates placed explosives: {n}");
@@ -8565,7 +8606,7 @@ fn fly(
                         if let Some(r) = shot_ref {
                             pre_explode.push((c.boom.len(), r, f.by.actor));
                         }
-                        c.boom.push(QueuedBlast { id: explosion, at: point, cause: Some(Cause::of(&f.by)), normal, source: None, emitter: None });
+                        c.boom.push(QueuedBlast { id: explosion, at: point, cause: Some(Cause::of(&f.by)), normal, source: None, emitter: None, placed: None });
                     }
                     ProjEvent::Explode { .. } => {}
                     ProjEvent::Settled { point, .. } => c.settled.push(SettledMine { proj: f.proj, point, dir: f.dir, actor: f.by.actor }),
@@ -8745,7 +8786,7 @@ fn fly(
     // Explosions, with those they set off, a bounded number per frame.
     let mut n = 0;
     while let Some(blast_req) = c.boom.pop() {
-        let QueuedBlast { id, at, cause, normal, source, emitter } = blast_req;
+        let QueuedBlast { id, at, cause, normal, source, emitter, placed } = blast_req;
         n += 1;
         if n > MAX_EXPLOSIONS_PER_FRAME {
             warn!("combat: more than {MAX_EXPLOSIONS_PER_FRAME} explosions in one frame; {} left for the next", c.boom.len() + 1);
@@ -8755,7 +8796,12 @@ fn fly(
         // A mine's blast is shared like any other; its mark is only cleared here.
         take_mine_mark(&mut c.mine_blasts, id, at);
         stats.explosions += 1;
-        let Some(mut x) = c.forms.explosions.get(&id).cloned() else { continue };
+        let Some(mut x) = c.forms.explosions.get(&id).cloned() else {
+            if let Some((r, rt)) = placed.zip(script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
+                with_world(rt, &mut sim, |rt| rt.game.remove_placed_explosion(r));
+            }
+            continue;
+        };
         let ground = phys.ground_below(at, EXPLOSION_GROUND_UP, EXPLOSION_GROUND_REACH);
         // Splash Damage's Adjust Explosion Radius, for the cause's blasts (the player's
         // and its teammates'; perk-entry-points.md §8).
@@ -8820,12 +8866,15 @@ fn fly(
         }
         // The blast's live reference for the scripts (ShowOff's GetExplosionRefRadius and
         // GetExplosionRefSource, and JIP's GetHitProjectile), gone after the frame
-        // (`fnv_game::nvse_showoff5`).
+        // (`fnv_game::nvse_showoff5`). A placed explosion's is the one PlaceAtMe made.
         let source_actor = cause.map(|c| c.actor).or(source);
         let expl_ref = script
             .as_deref_mut()
             .and_then(|s| s.rt.as_mut())
-            .and_then(|rt| crate::script::with_world(rt, &mut sim, |rt| rt.game.explosion_placed(id, source_actor, at, x.radius)));
+            .and_then(|rt| crate::script::with_world(rt, &mut sim, |rt| match placed {
+                Some(r) => rt.game.placed_explosion_goes_off(r, id, source_actor, at, x.radius),
+                None => rt.game.explosion_placed(id, source_actor, at, x.radius),
+            }));
         let hits = {
             let world = view(&mut phys, script.as_deref(), Some(&sim));
             blast(&world, &c.tuning, &x, at, normal)

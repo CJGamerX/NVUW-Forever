@@ -169,9 +169,14 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
     playtest 2026-11-05), and the sign is not resolved. The mouse wheel at the top of
     the list moved neither. Following the row means the pointer on a row turns it too [design].
   - Absolute `bind × rotation` on the shape's own transform, after the arm is posed; a rebuilt
-    rig's shapes take a bind of their own. Only rigid shapes of the size of the game's own
-    male and female arm turn: a replacement model can share the names with other pivots,
-    axes or skinning, so others are left still, said once ("pipboy: needle left still: …").
+    rig's shapes take a bind of their own. Rigid shapes of the size of the game's own male and
+    female arm turn, and so does a replacement model's rigid shape made about the same pivot
+    and axis, judged from its vertices whatever its size (#9502) [design]: the needle's
+    pointer from the origin along +X, flat across Z, or its hub round about Z; the tab knob's flat base
+    centred on the shaft; the wheel round about X. A shape that is skinned, off its pivot or on
+    another axis is left still, said once with the model's file and the archive or mod folder
+    it is from ("pipboy: needle left still: …"). That the original turns a replacement's
+    controls is [hypothesis] (observer check 9502-replacer-pipboy-controls).
     Only the arms rig: the third-person model's controls stay still and NPCs' arms are not
     touched [design]. Off the arm a control finishes travelling to the last reading, then
     holds [hypothesis]; the first reading is taken at once. Logged "pipboy: needle settled at …",
@@ -1142,6 +1147,13 @@ deprivation, which the arrows of H2O, FOD and SLP read (`stats_h20_arrow`, `stat
 `menus\main\stats_menu.xml`, 2026-12-07, #6524; before, a need was written to `user1` on its own
 page and its arrow stayed at 0]; `user2` 1000, the maximum;
 `user3`, `user4`, `user9`, `user10`, `_meter_height` stay the file's.
+The file binds the figures `stats_player_rads/string` and `stats_player_h20`, `_hunger`, `_sleep`
+`/string` with a `<copy>` of `StatsMenu/user1` and `user11`..`user13` [observed: the file,
+#9273]. Those traits hold the value as it is, fraction and all, for the arrow's place; the code takes
+the copy off each figure and writes the figure itself, a whole number, half away from zero, none
+below 0.5 (`model::meter_figure`, the hand-built page's RAD figure too) [design: the copy printed
+every tick's decimals, #9273; hypothesis: how the original rounds, and whether its value traits
+hold whole numbers, observer check 9273-meter-figure-rounding].
 
 | Tile and trait | Code writes | From [design] |
 |---|---|---|

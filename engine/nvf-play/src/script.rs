@@ -1117,6 +1117,10 @@ impl Runtime {
                 *pos = p.wrapping_add(jump).to_string();
             }
         }
+        let blasts = s.drop_explosions(sim.forms);
+        if blasts > 0 {
+            info!("load: {blasts} references of explosions long over left out");
+        }
         let world = World::restore(sim.forms, sim.refs, &s.sim)?;
         // Moves the save caught during their fade are made as the game restores: those
         // references are redrawn too, changed by the save or not.
@@ -2926,6 +2930,21 @@ pub(crate) fn run_restored_hooks_for_test(rt: &mut Runtime, path: PathBuf) {
     run_start_hooks(rt);
 }
 
+/// Whether a new game's opening quest (VCG00, or the INI's `sCharGenQuest`:
+/// [`Runtime::start_opening`]) starts as the game's scripts begin. Never in a co-op guest's
+/// game (`guest`: `Game::coop_guest`), nor while the host is welcoming it (`joining`:
+/// `crate::save::KeepSolo`): a guest plays the host's world with a character of its own,
+/// so its new game is never begun [design]. Split screen's player 2 starts on its main menu
+/// over a held new game and joins the host's lobby there; its scripts run under that menu
+/// while the host plays (`crate::coop_hold::CoopHold::world_runs`), and Tale of Two
+/// Wastelands' start quest (`sCharGenQuest`, copied in with the host's `NVForever.ini`)
+/// then moved player 2 to its own start and opened its message boxes over the character
+/// picker, which was never reached [observed: TaleOfTwoWastelands.esm through the TTW
+/// MO2 instance, player 2's log, 2026-12-21].
+fn opening_starts(guest: bool, joining: bool) -> bool {
+    !(guest || joining)
+}
+
 fn run_pending_script_runner_files(rt: &mut Runtime, allow_files: bool) {
     if !(rt.new_game_files || rt.load_files) {
         return;
@@ -3592,7 +3611,11 @@ pub(crate) fn run_scripts(
             // game using CenterOnCell from the main menu"].
             let n = with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || rt.game.dispatch_event("NewGame", Vec::new(), None));
             info!("scripts: NewGame ({n} handlers ran)");
-            rt.start_opening();
+            if opening_starts(rt.game.coop_guest, joining.is_some()) {
+                rt.start_opening();
+            } else {
+                info!("new game: the opening quest is not started: a co-op guest's world is the host's");
+            }
             if let Some(clock) = new_game_clock.as_deref() {
                 clock.apply(&mut rt.game);
             }
@@ -3648,7 +3671,8 @@ pub(crate) fn run_scripts(
         rt.game.loading = loading;
         rt.game.player.live_capsule = player_capsule.map(|c| [c.radius, c.height]);
         if !rt.game.paused() {
-            crate::script_trigger::update(rt, &play, &phys, assets.as_deref(), player_capsule, joining.is_some());
+            let objects = crate::script_trigger::objects_on_traps(&rt.triggers, &rt.game, &mut phys);
+            crate::script_trigger::update(rt, &play, &phys, assets.as_deref(), player_capsule, joining.is_some(), &objects);
             if let Some(contacts) = crate::phys::itr_contacts::collect(&rt.game, &mut phys, &rt.triggers.inside) {
                 with_ray_caster(&mut phys, &play.0, location.world, || rt.game.update_itr_contacts(contacts));
             } else {
@@ -4336,6 +4360,9 @@ mod opening_clock_fixture;
 
 #[cfg(all(feature = "test-fixtures", feature = "test-support"))]
 mod codemod_save_fixture;
+
+#[cfg(all(test, feature = "test-fixtures", feature = "test-support"))]
+mod guest_opening_tests;
 
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
