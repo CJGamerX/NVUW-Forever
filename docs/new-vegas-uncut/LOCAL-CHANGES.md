@@ -1,6 +1,8 @@
 # Local changes to NVForever for New Vegas Uncut Forever
 
-Base: upstream `main` at `20e437a6d` (2026-12-20, version 0.10.1). Changes 1 to 7 were
+Base: upstream `main` at `20e437a6d` (2026-12-20, version 0.10.1), with upstream's release
+`v0.10.2` (`5a3073b29`, 2026-12-23) merged in on 2026-12-24 (version 0.10.2; see "Moved to
+0.10.2"). Changes 1 to 7 were
 made on `fed199e` (2026-12-11) and changes 8 to 33 on `82dd533` (2026-12-13, the nightly,
 version 0.9.2); both were moved over (see "Moved to the nightly" and "Moved to 0.10.0"
 below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 44 on `35e88d78f`
@@ -3306,6 +3308,83 @@ functions changes 41 to 44 change (`DispatchEventAlt`, the cloned-list check, th
 `ScriptLine:` key runner and dispatch). The build scripts' `BASE` is now `20e437a6d`, and
 the dists are named `NVU-F-0.10.1`. See "On 0.10.1 at 20e437a6d, checked".
 
+## Moved to 0.10.2 (2026-12-24)
+
+Upstream's release `v0.10.2` (`5a3073b29`, 2026-12-23) is `v0.10.1` (`938003438`) and 127
+fixes picked from `main`. The base, `main` at `20e437a6d`, already had 32 of them; the
+other 95 came in with the merge (merge commit `73829b77a`, 419 files), and with them the
+version, 0.10.2. Upstream `main` itself is further on (`2473da194`, 2026-12-24, 1,139
+commits after the base, still 0.10.1) and was not merged.
+
+Thirty-three files conflicted, in 56 places. Where both sides were upstream's (`main` at the
+base against the picks), they were joined as `main` itself joined them later [observed:
+`main`'s copies of those files]: #9285's cell-less foe indoors (`awareness.rs`), #8607's
+known-crash note beside #8682's mod overlaps (the launcher), the new English text of
+"weapon out" turning (`control.rs`, and in the eight translations once each, beside the
+co-op diagnostics and #9225's start-up lines), the docs, #9583's guest reload (co-op tests
+and `test_service.rs`, with `main`'s `GuestProfile`). The places where this fork's own
+code met a pick:
+
+- **Change 50 and upstream's #8505** ("preserve Pip-Boy device lifecycle for Power Armor
+  hiding mods"). Both make the Pip-Boy's menu events run in the played world and keep a
+  worn armour with slot mask 0 off the body. Change 50's way stays, as the owner chose on
+  2026-12-22 ("keep the original workaround we had for pipboy holopanel"): in power
+  armour the Pip-Boy menus are the screen menu (`device_pipboy`: `NoSlots`, `OtherModel`),
+  a worn armour with mask 0 is not drawn while the Pip-Boy goes down either, and the close
+  event reads GetPipBoyMode 4 from `menu::close_menu`. Left out of #8505:
+  `engine_menu_opened_in_world`/`engine_menu_closed_in_world` (their GetPipBoyMode 2 at a
+  fresh open, and 4 inside the close call), `is_pipboy_slot` (a Pip-Boy with mask 0
+  counted by its record's slot for the menus' frame), and `equipped`'s `keep_zero_slot` (a
+  piece with mask 0 kept on the body while the Pip-Boy goes down). Kept from #8505:
+  ResetPipboyManager rebuilds the player's body once (`BodyRebuildState`); the glance's
+  Tab test (its open handler runs in the played world, as change 50 has it); and three
+  more callers now close in the played world through change 50's `engine_menu_closed_in`
+  (a barter asked for while a menu is open, a barter that could not open, a menu closed
+  over a conversation). Of #8505's two tests of the parts left out, `player_body`'s now
+  says a piece with mask 0 is not drawn while the Pip-Boy goes down, and
+  `mode_transition_tests`' `engine_menu_open_and_close_run_handlers_with_live_world_and_transition_modes`
+  is left out (change 50's `the_pipboy_menu_close_event_reads_closing_mode_four_in_both_frames`
+  checks the close in both frames).
+- **Change 26 and #9109** (node places of a turned reference are where the engine draws
+  them). #9109 turns a reference's nodes by the rotation it is drawn with in
+  `fnv_game::nif_blocks::node_place`, and tells the player's rig root with its inverse
+  (`root_in_reference`). Change 26's NPC and creature roots are now told through the same
+  `root_in_reference` [design: told with the old turn, a turned actor's nodes would come
+  out turned twice]. Its test (`an_actors_node_in_the_world_counts_its_place_once`, a mount
+  turned by 0.2, -0.1 and 1.0 radians) passes with it.
+- **Change 25 and #9594** (a co-op guest's residents move by the host's pose): the guest's
+  case takes the host's pose; otherwise an actor walked by a movement group a script plays
+  counts as moving, as before. Upstream's new `Agent` literals (#8585, #9555) get change
+  25's `scripted` field.
+- **Change 51 and #9450** (open water's reach counted across the ground): both kept.
+  Change 51 tells the scripts the water the crosshair finds; #9450 changes how far it
+  finds it. Quick Loot's first take (change 51) sits after upstream's new `press` (both
+  sides had it).
+- **Change 52 and #8936** (timed aid's settlement): #8936 moves `apply_magic_item_with`'s
+  body into `apply_magic_item_inner`, which ingestion calls too. Change 52's `kick_cast`
+  is at the top of that body, so a knockout cast on the player ends the hold as before.
+
+Two picks met code of the base that v0.10.2 does not have, so their release copies left a
+part out; `main`'s own commits have it, and it is taken from them [observed: CI on the
+merge, two new tests failing]:
+
+- #9548's budget for translated notes (200 characters, a new `nvf-play` test): the co-op
+  respawn wait's note, in the base and not in v0.10.2, was over it in six languages
+  (German 251 characters). `main`'s shorter translations of it (`e6f1dfe6b1`) are taken.
+- #9647's workflow check (a new `tools/release` test): the Profiler channel's workflow
+  (#8602, in the base) still asked for the one repository by name. `main`'s line, with
+  both of upstream's organisations, is taken.
+
+A check of all 95 picks against `main`'s originals (each pick's "cherry picked from"
+commit: a hunk whose added lines the merged tree lacks while its removed lines are there)
+finds no other. The parts left out are #8505's (above); the same-interior MoveTo change,
+which v0.10.2 itself took back out (#9299); and #9016's line for Lie Down in Beds (#7423),
+which neither the base nor v0.10.2 has.
+
+The build scripts' `BASE` stays `20e437a6d`: the kit's patch on it holds the 95 picks and
+the fork's changes (572 files; on `5a3073b29` it would be 549 files but 10,000 lines
+longer). The dists are named `NVU-F-0.10.2`. See "On 0.10.2, checked".
+
 ## The list, checked as a whole
 
 On the nightly with changes 1 to 16, over the profile's 349 loadable plugins
@@ -3945,3 +4024,47 @@ runs the tests.
     stayed empty (" "); after, it is the patch's `ranger_pa.dds`, the visor
     `visor\helm.dds`, and the overlay is shown (`visible` 1). In the screenshots, the
     helmet's frame darkens the top of the view after, not before.
+
+## On 0.10.2, checked (2026-12-24, Linux)
+
+With changes 1 to 53 in place on upstream's `v0.10.2` (see "Moved to 0.10.2"), in release,
+as upstream's CI runs the tests:
+
+- Root workspace: 7,473 passed in 177 test programs (32 ignored), 0 failed, counting one
+  result line a program; 162 more than for change 53, the picks' own tests. Clippy with
+  `-D warnings`: clean.
+- `nvforever`'s library: 5,676 passed (5 ignored), 57 more. `nvf-play`'s library, with its
+  test features: 4,954 passed (9 ignored), 55 more.
+- The engine workspace's own tests, all 40 programs: 1,306 pass (5 ignored), and one fails,
+  upstream's: `nvf-coop`'s feature 7759 has no name (v0.10.2 does not have #9335). Engine
+  clippy with `-D warnings`: clean, but for the vendored `gilrs`'s two warnings.
+- Upstream CI's Python self-tests (codemod_wasm 10, parity-lab 66, capture 506, smoke 322
+  with 5 skipped, stress 113 with 2 skipped, profile 12, codemods 17, release 109) and
+  `tools/smoke verify` (2,463 scenarios): fine. The game-data guard's steps: fine. On the
+  first run, two of the picks' new tests failed (#9548's note budget, #9647's workflow
+  check); see "Moved to 0.10.2".
+- Mutation checks of the joins, in two builds, each file put back byte for byte afterwards:
+  - Change 52's `kick_cast` left out of #8936's `apply_magic_item_inner`: three of the
+    seven `kick_in_the_head` tests fail (the knockout no longer ends the hold: "the
+    knockout set the Health itself", -401 for 100); the four that need no knockout pass.
+  - Change 26's NPC and creature roots told with the old turn, not #9109's
+    `root_in_reference`: `an_actors_node_in_the_world_counts_its_place_once` fails, the
+    mount's node about 170 units off (-70,033 for -69,889 on X).
+  - #8505's `keep_zero_slot` put back (a piece with mask 0 kept on the body while the
+    Pip-Boy goes down): `player_body`'s test fails, "a zeroed piece is not drawn while the
+    Pip-Boy goes down".
+  - With the files put back, the tests pass.
+- Headless with the owner's list (624 mod folders, 375 plugins on), with the merged tree's
+  release build:
+  - Pipboy Holo Panel and the T-45d (change 50 against #8505), in the Goodsprings General
+    Store, in third person: put on, the power armour's body is drawn, and the Pip-Boy
+    opens on the screen menu (`frame Screen`, the worn Pip-Boy `NoSlots`) and goes down;
+    taken off, the bare body is drawn, and the Pip-Boy opens on the arm (`frame Device`)
+    and goes down. No "up, but the menus are not on the arm".
+  - Helmet Overlay (change 53): `ncrpa.txt`'s first row is 0xFD000FEF,
+    ArmorPowerNCRRanger (`IsFormValid` 1). The Courier Ranger helmet's mask is
+    `ranger_red.dds`; with the NCR Ranger Power Armor on, it is `ranger_pa.dds`, the visor
+    `visor\helm.dds`, and the overlay is shown. The same as for change 53.
+- Change 50's three scenarios with the masters only (`player-hidden-biped-slots`,
+  `player-hidden-slots-third-person`, `pipboy-swapped-model-screen-menu`): all pass.
+- Not done: playing 0.10.2.
