@@ -130,7 +130,7 @@ pub(crate) fn json_tag(g: &Game<'_>, form: FormId) -> Option<String> {
     let compiled = g
         .ysi_filename
         .compiled
-        .get_or_init(|| CompiledTags::build(book, &g.data.load_order));
+        .get_or_init(|| CompiledTags::build(book, &g.data.load_order, |pi, low| g.data.form_in_plugin(pi, low)));
     compiled.resolve_tag(book, g, form).ok()
 }
 
@@ -566,7 +566,9 @@ fn finish_tag_resolution(
 }
 
 impl CompiledTags {
-    fn build(book: &Book, load_order: &[String]) -> Self {
+    /// `form_of` gives a plugin's record by load position and object ID
+    /// ([`crate::GameData::form_in_plugin`]).
+    fn build(book: &Book, load_order: &[String], form_of: impl Fn(usize, u32) -> FormId) -> Self {
         let mut mod_index: HashMap<String, usize> = HashMap::with_capacity(load_order.len());
         for (i, plugin) in load_order.iter().enumerate() {
             mod_index.entry(plugin.to_ascii_lowercase()).or_insert(i);
@@ -590,11 +592,15 @@ impl CompiledTags {
                     let Some(&idx) = mod_index.get(&mod_name.to_ascii_lowercase()) else {
                         continue;
                     };
-                    if mode == 0 && idx <= 255 {
+                    if mode == 0 {
                         let forms = form_val.as_array().map_or_else(|| std::slice::from_ref(form_val), Vec::as_slice);
                         if let Some(parsed) = forms.iter().map(parse_hex_form).collect::<Option<Vec<_>>>() {
                             for local in parsed.into_iter().filter(|&id| id <= 0x00ff_ffff) {
-                                let fid = FormId(((idx as u32) << 24) | local);
+                                // Through the plugin's FormID slot (NVU-F local change 53):
+                                // with the load position in the top byte, a rule for the
+                                // 254th to 256th plugin of a list over 255 waited under
+                                // another form's ID and never held for its own records.
+                                let fid = form_of(idx, local);
                                 let bucket = by_explicit_form.entry(fid).or_default();
                                 if bucket.last() != Some(&rule_idx) {
                                     bucket.push(rule_idx);
@@ -1248,7 +1254,9 @@ mod tests {
         book.tags.sort_by_key(|a| std::cmp::Reverse(a.priority));
         book.icons_by_tag.insert("(weap)".into(), book.compute_icon_spec("(weap)"));
 
-        let compiled = CompiledTags::build(&book, &["FalloutNV.esm".into(), "DeadMoney.esm".into()]);
+        let compiled = CompiledTags::build(&book, &["FalloutNV.esm".into(), "DeadMoney.esm".into()], |pi, low| {
+            FormId(((pi as u32) << 24) | low)
+        });
         assert_eq!(compiled.by_explicit_form.get(&FormId(0x0000_1000)).map(Vec::as_slice), Some(&[0][..]));
         assert_eq!(compiled.by_explicit_form.get(&FormId(0x0000_2000)).map(Vec::as_slice), Some(&[0][..]));
         assert_eq!(compiled.by_form_type.get(&40).map(Vec::as_slice), Some(&[2][..]));

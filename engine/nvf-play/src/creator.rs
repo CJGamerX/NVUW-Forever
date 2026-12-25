@@ -381,8 +381,11 @@ fn sync(
     // The player's tweak: facial hair for a woman too [design: docs/design/tweaks.md].
     m.female_beards = tweaks.as_ref().is_some_and(|t| t.female_facial_hair);
     let plugins = world.as_deref().map(|w| w.lo.plugins.iter().map(|p| p.name.clone()).collect()).unwrap_or_default();
+    // A preset names a form by its plugin and object ID through the plugin's FormID slot
+    // (NVU-F local change 53).
+    let slots = world.as_deref().map(|w| w.lo.slots().clone()).unwrap_or_default();
     let home_root = st.home_root_override.clone().or_else(fnv_install::EngineHome::default_root);
-    m.attach_presets(home_root, plugins);
+    m.attach_presets(home_root, plugins, slots);
     if let Some(p) = &data.0.ctl_problem {
         warn!("creator: {p}; no sliders");
     }
@@ -1598,7 +1601,7 @@ mod tests {
                 facegen: [None, None],
             });
             m.data = Arc::new(Creator { catalogue: cat, ..(*m.data).clone() });
-            m.attach_presets(Some(dir.path().to_path_buf()), plugins);
+            m.attach_presets(Some(dir.path().to_path_buf()), plugins, fnv_esm::slots::SlotPlan::identity(1));
             m.look.race = fnv_sim::FormId(0x0000_38E5);
             m.look.hair = Some(fnv_sim::FormId(0x0000_0112));
             m.look.hair_color = Some([220, 190, 90]);
@@ -1744,13 +1747,13 @@ mod tests {
         look_a.fggs[0] = 0.65;
         let mut look_b = look_a.clone();
         look_b.fggs[0] = -0.45;
-        presets::save_preset_in(home.path(), &dir, "Alpha", &look_a, &plugins).unwrap();
-        presets::save_preset_in(home.path(), &dir, "Beta", &look_b, &plugins).unwrap();
+        presets::save_preset_in(home.path(), &dir, "Alpha", &look_a, &plugins, &fnv_esm::slots::SlotPlan::identity(plugins.len())).unwrap();
+        presets::save_preset_in(home.path(), &dir, "Beta", &look_b, &plugins, &fnv_esm::slots::SlotPlan::identity(plugins.len())).unwrap();
 
         {
             let mut st = app.world_mut().resource_mut::<CreatorMenu>();
             let m = st.model.as_mut().unwrap();
-            m.attach_presets(Some(home.path().to_path_buf()), plugins);
+            m.attach_presets(Some(home.path().to_path_buf()), plugins, fnv_esm::slots::SlotPlan::identity(1));
             let custom_row = m.rows().iter().position(|r| *r == Row::CustomPreset).unwrap();
             m.select_row(custom_row);
             st.dirty = true;
@@ -1835,12 +1838,12 @@ mod tests {
         let (mut app, window) = touch_creator_scene();
 
         let look_a = game_look(&app.world().resource::<CreatorMenu>().model.as_ref().unwrap().look);
-        presets::save_preset_in(home.path(), &dir, "Alpha", &look_a, &plugins).unwrap();
+        presets::save_preset_in(home.path(), &dir, "Alpha", &look_a, &plugins, &fnv_esm::slots::SlotPlan::identity(plugins.len())).unwrap();
 
         {
             let mut st = app.world_mut().resource_mut::<CreatorMenu>();
             let m = st.model.as_mut().unwrap();
-            m.attach_presets(Some(home.path().to_path_buf()), plugins);
+            m.attach_presets(Some(home.path().to_path_buf()), plugins, fnv_esm::slots::SlotPlan::identity(1));
             let custom_row = m.rows().iter().position(|r| *r == Row::CustomPreset).unwrap();
             m.select_row(custom_row);
             st.dirty = true;

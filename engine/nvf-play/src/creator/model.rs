@@ -291,6 +291,9 @@ pub struct Model {
     presets_dir: Option<PathBuf>,
     /// Active load-order plugin file names, for load-order-portable form refs.
     plugins: Vec<String>,
+    /// How `plugins`' forms sit in FormID slots (past 255 plugins the later ones share
+    /// one: NVU-F local changes 1 and 53).
+    slots: fnv_esm::slots::SlotPlan,
     /// Discovered custom face presets on disk, sorted by display name.
     pub custom_presets: Vec<PresetEntry>,
     /// Selected index into `custom_presets`.
@@ -348,6 +351,7 @@ impl Model {
             home_root: None,
             presets_dir: None,
             plugins: Vec::new(),
+            slots: fnv_esm::slots::SlotPlan::default(),
             custom_presets: Vec::new(),
             custom_preset: 0,
             preset_name: String::new(),
@@ -357,12 +361,13 @@ impl Model {
         }
     }
 
-    /// Attach the `EngineHome` root and active load-order plugin names,
+    /// Attach the `EngineHome` root and active load-order plugin names and FormID slots,
     /// loading the current custom presets list from `<home_root>/face-presets/`.
-    pub fn attach_presets(&mut self, home_root: Option<PathBuf>, plugins: Vec<String>) {
+    pub fn attach_presets(&mut self, home_root: Option<PathBuf>, plugins: Vec<String>, slots: fnv_esm::slots::SlotPlan) {
         self.presets_dir = home_root.as_deref().map(presets::presets_dir);
         self.home_root = home_root;
         self.plugins = plugins;
+        self.slots = slots;
         self.refresh_custom_presets();
     }
 
@@ -420,7 +425,7 @@ impl Model {
             return Err(msg);
         };
         let look = super::game_look(&self.look);
-        match presets::save_preset_in(&home, &dir, &self.preset_name, &look, &self.plugins) {
+        match presets::save_preset_in(&home, &dir, &self.preset_name, &look, &self.plugins, &self.slots) {
             Ok(outcome) => {
                 let saved_name = outcome.entry.name.clone();
                 self.refresh_custom_presets();
@@ -473,7 +478,7 @@ impl Model {
                 return Err(msg);
             }
         };
-        match presets::resolve_preset_look(&file, &self.plugins, &self.data.catalogue, &self.look, self.kind, self.female_beards) {
+        match presets::resolve_preset_look(&file, &self.plugins, &self.slots, &self.data.catalogue, &self.look, self.kind, self.female_beards) {
             Ok(resolved) => {
                 self.undo.push(self.look.clone());
                 if self.undo.len() > UNDO_DEPTH {
@@ -1169,6 +1174,7 @@ pub fn tone(c: [u8; 3], k: u8, d: f32) -> [u8; 3] {
 mod tests {
     use super::*;
     use fnv_actor::creator::{AuthoredFace, Catalogue, Choice, Slider};
+    use fnv_esm::slots::SlotPlan;
 
     fn data() -> Arc<Creator> {
         let ch = |id: u32, n: &str| Choice { id: FormId(id), name: n.into() };
@@ -1484,7 +1490,7 @@ mod tests {
         custom.facegen.fggs[0] = 1.75;
 
         let mut m = Model::new(data(), custom);
-        m.attach_presets(Some(home.path().to_path_buf()), plugins.clone());
+        m.attach_presets(Some(home.path().to_path_buf()), plugins.clone(), SlotPlan::identity(plugins.len()));
         assert!(m.custom_presets.is_empty());
         // Vanilla rows stay in exact order 0..4; CustomPreset stays omitted while empty.
         assert_eq!(m.rows(), vec![Row::Sex, Row::Race, Row::Preset, Row::Slider(0), Row::SavePreset]);
@@ -1527,12 +1533,12 @@ mod tests {
         let plugins = vec!["FalloutNV.esm".into(), "ExtraRace.esp".into()];
         let mut other_look = look();
         other_look.race = FormId(0x0100_0099);
-        let saved = presets::save_preset_in(home.path(), &dir, "MissingRace", &super::super::game_look(&other_look), &plugins).unwrap();
+        let saved = presets::save_preset_in(home.path(), &dir, "MissingRace", &super::super::game_look(&other_look), &plugins, &SlotPlan::identity(plugins.len())).unwrap();
         assert!(saved.entry.path.exists());
 
         let before = look();
         let mut m = Model::new(data(), before.clone());
-        m.attach_presets(Some(home.path().to_path_buf()), vec!["FalloutNV.esm".into()]);
+        m.attach_presets(Some(home.path().to_path_buf()), vec!["FalloutNV.esm".into()], SlotPlan::identity(1));
         assert_eq!(m.custom_presets.len(), 1);
         assert!(m.load_selected_custom_preset().is_err());
         assert_eq!(m.look, before);
@@ -1544,7 +1550,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let plugins = vec!["FalloutNV.esm".into()];
         let mut m = Model::new(data(), look());
-        m.attach_presets(Some(home.path().to_path_buf()), plugins);
+        m.attach_presets(Some(home.path().to_path_buf()), plugins, SlotPlan::identity(1));
         m.preset_name = "Original".into();
         m.save_custom_preset().unwrap();
         let cached_path = m.custom_presets[0].path.clone();
@@ -1569,11 +1575,11 @@ mod tests {
         let plugins = vec!["FalloutNV.esm".into()];
         let mut custom = look();
         custom.female = true;
-        let escaped = presets::save_preset_in(outside.path(), &outside_dir, "Escaped", &super::super::game_look(&custom), &plugins).unwrap();
+        let escaped = presets::save_preset_in(outside.path(), &outside_dir, "Escaped", &super::super::game_look(&custom), &plugins, &SlotPlan::identity(plugins.len())).unwrap();
 
         let before = look();
         let mut m = Model::new(data(), before.clone());
-        m.attach_presets(Some(home.path().to_path_buf()), plugins);
+        m.attach_presets(Some(home.path().to_path_buf()), plugins, SlotPlan::identity(1));
         // Simulate a stale/tampered cached entry pointing outside home_root.
         m.custom_presets.push(escaped.entry);
         m.custom_preset = 0;

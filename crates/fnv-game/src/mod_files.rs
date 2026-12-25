@@ -1855,7 +1855,7 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
             // is no value, a `;` ends the line (a comment, or a row commented out), and a
             // line without values is no row [hypothesis: Food Scraps' config files comment
             // their columns and rows so].
-            let order: Vec<String> = g.data.load_order.iter().map(|p| p.to_ascii_lowercase()).collect();
+            let data = g.data;
             let parse = |c: &str| -> Option<XVal> {
                 let c = c.trim_matches(|ch: char| ch == '\r' || ch == ' ');
                 if let Some(s) = c.strip_prefix('$') {
@@ -1864,11 +1864,16 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
                 // A form of a file not loaded is the empty form, in its column [hypothesis:
                 // Food Scraps lists other mods' forms and skips a row whose form is not
                 // valid (`if IsFormValid rRef == 0`)].
+                // The form is the plugin's own record with that object ID, through the
+                // plugin's FormID slot, as a JSON `@` form's (`json_form`). NVU-F local
+                // change 53: past 255 plugins the later ones share a slot (change 1), and
+                // their load position shifted into the top byte named another plugin's
+                // form, or none.
                 if let Some(f) = c.strip_prefix('@') {
                     let form = f.rsplit_once(':').and_then(|(file, hex)| {
-                        let i = order.iter().position(|p| *p == file.trim().to_ascii_lowercase())?;
+                        let i = data.plugin_position(file)?;
                         let id = u32::from_str_radix(hex.trim(), 16).ok()?;
-                        Some(((i as u32) << 24) | (id & 0x00FF_FFFF))
+                        Some(data.form_in_plugin(i, id & 0x00FF_FFFF).0)
                     });
                     return Some(XVal::Ref(form.unwrap_or(0)));
                 }

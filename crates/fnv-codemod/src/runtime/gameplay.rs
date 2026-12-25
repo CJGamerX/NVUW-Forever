@@ -219,14 +219,13 @@ impl forms::Host for Data {
                         "local form ID exceeds 24 bits",
                     ));
                 }
+                // Through the plugin's FormID slot: past 255 plugins the later ones share
+                // a slot (NVU-F local changes 1 and 53), so they are loaded too.
                 let index = g
                     .data
-                    .load_order
-                    .iter()
-                    .position(|p| p.eq_ignore_ascii_case(&plugin))
-                    .filter(|i| *i < 255)
+                    .plugin_position(&plugin)
                     .ok_or_else(|| error(ErrorCode::NotLoaded, "plugin is not loaded"))?;
-                let id = FormId(((index as u32) << 24) | local_id);
+                let id = g.data.form_in_plugin(index, local_id);
                 g.data
                     .sig(id)
                     .or_else(|| g.world.forms.get(id).map(|f| f.sig))

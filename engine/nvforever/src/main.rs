@@ -2194,19 +2194,21 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     };
     pre_window.index = t0.elapsed().as_secs_f64();
     if let Some(s) = fos_start {
-        if world.index.worldspaces.contains_key(&s.at) {
-            world.set_world(s.at);
-            args.world = format!("0x{:08X}", s.at);
-        } else if world.index.cells.get(&s.at).is_some_and(|c| c.world.is_none()) {
-            args.cell = format!("0x{:08X}", s.at);
+        // Through the place's plugin's FormID slot (NVU-F local change 53).
+        let at = s.place(world.lo.slots());
+        if world.index.worldspaces.contains_key(&at) {
+            world.set_world(at);
+            args.world = format!("0x{at:08X}");
+        } else if world.index.cells.get(&at).is_some_and(|c| c.world.is_none()) {
+            args.cell = format!("0x{at:08X}");
         } else {
-            return fail(format!("NVF_PLAY_TEST_START_FOS: {:08X} is neither a worldspace nor an interior cell", s.at));
+            return fail(format!("NVF_PLAY_TEST_START_FOS: {at:08X} is neither a worldspace nor an interior cell"));
         }
         args.pos = Some(format!("{},{},{}", s.feet[0], s.feet[1], s.feet[2] + nvf_play::player::EYE_HEIGHT));
         args.eye_height = 0.0;
         args.heading = s.heading_deg;
         // The log is not up yet: straight to the output.
-        eprintln!("test aid NVF_PLAY_TEST_START_FOS: start at {:08X}, feet {:?}, heading {:.1}", s.at, s.feet, s.heading_deg);
+        eprintln!("test aid NVF_PLAY_TEST_START_FOS: start at {at:08X}, feet {:?}, heading {:.1}", s.feet, s.heading_deg);
     }
 
     // The main menu stands over a new game, held until New Game is chosen.

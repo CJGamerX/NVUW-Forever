@@ -111,7 +111,7 @@ again. Each could become a code mod (route 3) where the API can express it.
 | Ingestible Queue (loose `NVSE` file) | 2 | Its Pip-Boy hook is filtered by an array it frees right after, and the filter still matches (the array is kept). The item it holds is given back and used once the Pip-Boy closes: its event's handler runs on the player, where it keeps the item (before, the item was lost). Checked headless with B42 Inject's items. Played on 2026-12-20: B42 Inject works, and the log shows Ingestible Queue finishing its queue five times | 42 |
 | Pipboy Holo Panel ESPless (loose `NVSE` files, its panel meshes) | 2 | Power armour put on and taken off in the Pip-Boy leaves the body drawn. Its hide of the upper body and hands acts in first person only. Its Pip-Boy stays on through the unequip it makes with the mask cleared, so its wait for the Pip-Boy ends while the armour is on. In power armour the menus are the screen menu, as before change 50 (the owner's choice), and not on its panel. Its close handler sees the Pip-Boy closing (mode 4) and shows the arms again. It now runs in the played world, so the mask it clears there reaches the worn Pip-Boy, and that Pip-Boy is not drawn on the armour's arm while down. Checked headless with the list, all eight power armour sets it serves. Played on Linux, 2026-12-22: the T-45d on and off, and the screen menu in it, work. Its console lines name clones by Editor IDs set at run time, which the console does not find | 50 |
 | Titans of the New West (its power armour, first person) | 2 | Its Pip-Boy close handler acts only while the Pip-Boy is closing (GetPipBoyMode above 3), which the close now reads (mode 4). What it then does, putting its power armour arms back in first person, has not been seen: power armour's hands are not drawn in first person at all, an older fault that is not fixed | 50 |
-| Helmet Overlay 1.10 (`Helmet Overlay.esm`) | 1 | Its config is read from its mod folder under Mod Organizer 2, and the overlay it picks for each headwear lasts over the load. Its installer (a C# script) had not run; the files it places were copied in with the owner's leave. Not yet played | 33 |
+| Helmet Overlay 1.10 (`Helmet Overlay.esm`) | 1 | Its config is read from its mod folder under Mod Organizer 2, and the overlay it picks for each headwear lasts over the load. Its installer (a C# script) had not run; the files it places were copied in with the owner's leave. A headwear of a plugin past the 255th is found by its config's `@Plugin:ID` row too: the NCR Ranger Power Armor patch's helmet (the 368th plugin) gets its overlay headless. Not yet played | 33, 53 |
 | Vendor stock that mods place: Another Kick in the Head, Ammo Crafting Schematics, Cowboy Coffee, Classic Fallout Weapons Remastered, Dragonskin Tactical Outfit, Cyberware, AQS Sackful of Hats | 2 | Each puts a container its vendor owns in the vendor's cell (72 containers at 31 vanilla vendors, with Um Mounts III's); the vendors sell from them | 26 |
 | NVU-F Core | 3 | Not yet checked; `build.sh` runs `fnvtool codemod check` on it | `nvuf-core` |
 
@@ -374,6 +374,18 @@ Asked on 2026-12-16: make Helmet Overlay work.
     NVForever looked for those only on disk, not in Mod Organizer 2's mod folders.
   - The overlay it picks for each headwear is kept in temporary variables, set once at
     the main menu, and NVForever dropped those at the load.
+
+Asked on 2026-12-24: make Helmet Overlay give the NCR Ranger Power Armor's helmet its
+overlay, with the mod's patch file as it is.
+
+- [observed: headless with the list, 2026-12-24] The patch's `ncrpa.txt` names the helmet
+  as `@NCR Ranger Power Armor by JohnDev25.esp:000800`. ReadArrayFromFile read 0x6F000800,
+  no form: the plugin is the 368th, of the shared slot, and the function put its load
+  position in the top byte. With the helmet on, the overlay stayed empty; a Courier
+  Ranger helmet of the same file (a plugin before the 254th) got its overlay.
+- Fixed in change 53, not yet played: the row gives ArmorPowerNCRRanger, and with the
+  helmet on, the overlay's mask is the patch's `ranger_pa.dds` and its visor
+  `visor\helm.dds`, and the overlay is shown (headless, the same list, 2026-12-24).
 
 Asked on 2026-12-17 and 18: make Desert Ranger Interface, Live Dismemberment and the
 list's other animation, kNVSE and loose-file (ESP-less) mods work on 0.10.0.

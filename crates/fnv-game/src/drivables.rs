@@ -538,12 +538,10 @@ fn list(value: &str) -> impl Iterator<Item = &str> {
     value.split(',').map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn plugin_index(data: &GameData, plugin: &str) -> Result<u32, String> {
-    data.load_order
-        .iter()
-        .position(|name| name.eq_ignore_ascii_case(plugin))
-        .filter(|&index| index < 0xff)
-        .map(|index| index as u32)
+/// The load position of an active plugin. A plugin past the 255th counts too: it shares
+/// a FormID slot (NVU-F local changes 1 and 53).
+fn plugin_index(data: &GameData, plugin: &str) -> Result<usize, String> {
+    data.plugin_position(plugin)
         .ok_or_else(|| format!("inactive plugin {plugin}"))
 }
 
@@ -559,7 +557,9 @@ fn resolve_form(data: &GameData, value: &str) -> Result<FormId, String> {
         .ok()
         .filter(|&id| id > 0 && id <= 0x00ff_ffff)
         .ok_or_else(invalid)?;
-    Ok(FormId((plugin_index(data, plugin.trim())? << 24) | local))
+    // The plugin's own record through its FormID slot: from the 254th plugin on, the
+    // load position shifted into the top byte named another plugin's form, or none.
+    Ok(data.form_in_plugin(plugin_index(data, plugin.trim())?, local))
 }
 
 #[repr(u8)]

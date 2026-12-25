@@ -7,6 +7,7 @@
 
 use fnv_actor::creator::{self, Catalogue};
 use fnv_actor::records::FaceGen;
+use fnv_esm::slots::SlotPlan;
 use fnv_game::chargen as rules;
 use fnv_game::game::RaceMenu;
 use fnv_sim::FormId;
@@ -154,29 +155,35 @@ impl<'de> Deserialize<'de> for PortableFormRef {
 }
 
 impl PortableFormRef {
-    /// Encode a runtime global [`FormId`] using the active load order `plugins`.
-    pub fn encode(id: FormId, plugins: &[String]) -> Result<Self, PresetError> {
+    /// Encode a runtime global [`FormId`] using the active load order `plugins` and its
+    /// FormID slots `slots`. Past 255 plugins the later ones share a slot, so a form's top
+    /// byte is not its plugin's position there (NVU-F local changes 1 and 53).
+    pub fn encode(id: FormId, plugins: &[String], slots: &SlotPlan) -> Result<Self, PresetError> {
         if plugins.is_empty() {
             return Err(PresetError::MissingPlugins);
         }
         if id.is_dynamic() {
             return Err(PresetError::UnknownPluginForm(id));
         }
-        let idx = usize::from(id.plugin_index());
+        let Some((idx, local_id)) = slots.owner(id.0) else {
+            return Err(PresetError::UnknownPluginForm(id));
+        };
         let Some(plugin) = plugins.get(idx) else {
             return Err(PresetError::UnknownPluginForm(id));
         };
-        Ok(PortableFormRef { plugin: plugin.clone(), local_id: id.0 & 0x00FF_FFFF })
+        Ok(PortableFormRef { plugin: plugin.clone(), local_id })
     }
 
-    /// Resolve back to a runtime global [`FormId`] in `plugins` (case-insensitive plugin match).
-    pub fn decode(&self, plugins: &[String]) -> Option<FormId> {
+    /// Resolve back to a runtime global [`FormId`] in `plugins` (case-insensitive plugin
+    /// match), through the plugin's FormID slot in `slots` (NVU-F local changes 1 and 53).
+    /// `None` for a plugin not loaded, and for an object a plugin of the shared slot lacks.
+    pub fn decode(&self, plugins: &[String], slots: &SlotPlan) -> Option<FormId> {
         if !self.is_valid() {
             return None;
         }
         let idx = plugins.iter().position(|p| p.eq_ignore_ascii_case(&self.plugin))?;
-        let idx = u8::try_from(idx).ok().filter(|&i| i < 0xFF)?;
-        Some(FormId((u32::from(idx) << 24) | (self.local_id & 0x00FF_FFFF)))
+        let global = slots.global(idx, self.local_id);
+        slots.owner(global).map(|_| FormId(global))
     }
 
     fn is_valid(&self) -> bool {
@@ -323,8 +330,9 @@ pub fn validate_preset_file(file: &FacePresetFile) -> Result<(), PresetError> {
     Ok(())
 }
 
-/// Encode a [`rules::Look`] into portable form references using `plugins`.
-pub fn encode_look(look: &rules::Look, plugins: &[String]) -> Result<PortableLook, PresetError> {
+/// Encode a [`rules::Look`] into portable form references using `plugins` and their
+/// FormID slots `slots`.
+pub fn encode_look(look: &rules::Look, plugins: &[String], slots: &SlotPlan) -> Result<PortableLook, PresetError> {
     let pad_finite = |src: &[f32], len: usize| -> Result<Vec<f32>, PresetError> {
         if src.len() > len {
             return Err(PresetError::InvalidFaceGenLength);
@@ -334,10 +342,10 @@ pub fn encode_look(look: &rules::Look, plugins: &[String]) -> Result<PortableLoo
         }
         Ok((0..len).map(|i| src.get(i).copied().unwrap_or(0.0)).collect())
     };
-    let race = PortableFormRef::encode(look.race, plugins)?;
-    let hair = look.hair.map(|h| PortableFormRef::encode(h, plugins)).transpose()?;
-    let eyes = look.eyes.map(|e| PortableFormRef::encode(e, plugins)).transpose()?;
-    let head_parts = look.head_parts.iter().map(|&p| PortableFormRef::encode(p, plugins)).collect::<Result<Vec<_>, _>>()?;
+    let race = PortableFormRef::encode(look.race, plugins, slots)?;
+    let hair = look.hair.map(|h| PortableFormRef::encode(h, plugins, slots)).transpose()?;
+    let eyes = look.eyes.map(|e| PortableFormRef::encode(e, plugins, slots)).transpose()?;
+    let head_parts = look.head_parts.iter().map(|&p| PortableFormRef::encode(p, plugins, slots)).collect::<Result<Vec<_>, _>>()?;
     Ok(PortableLook {
         race,
         female: look.female,
@@ -578,10 +586,11 @@ fn ensure_safe_child(home_root: &Path, dir: &Path, path: &Path, must_exist: bool
 }
 
 /// Save (or overwrite by display name) a custom face preset atomically in `dir`
-/// (verified inside `home_root`).
-pub fn save_preset_in(home_root: &Path, dir: &Path, name: &str, look: &rules::Look, plugins: &[String]) -> Result<SaveOutcome, PresetError> {
+/// (verified inside `home_root`), naming its forms through `plugins` and their FormID
+/// slots `slots`.
+pub fn save_preset_in(home_root: &Path, dir: &Path, name: &str, look: &rules::Look, plugins: &[String], slots: &SlotPlan) -> Result<SaveOutcome, PresetError> {
     let clean_name = validate_display_name(name)?;
-    let portable = encode_look(look, plugins)?;
+    let portable = encode_look(look, plugins, slots)?;
     let file = FacePresetFile { schema: PRESET_SCHEMA, name: clean_name.clone(), look: portable };
     validate_preset_file(&file)?;
 
@@ -640,13 +649,14 @@ pub fn delete_preset_in(home_root: &Path, dir: &Path, path: &Path, expected_name
 pub fn resolve_preset_look(
     file: &FacePresetFile,
     plugins: &[String],
+    slots: &SlotPlan,
     catalogue: &Catalogue,
     current: &fnv_actor::Look,
     kind: RaceMenu,
     female_beards: bool,
 ) -> Result<ResolvedPreset, PresetError> {
     validate_preset_file(file)?;
-    let race_id = file.look.race.decode(plugins).and_then(|id| catalogue.race(id).map(|_| id));
+    let race_id = file.look.race.decode(plugins, slots).and_then(|id| catalogue.race(id).map(|_| id));
     let Some(saved_race_id) = race_id else {
         return Err(PresetError::MissingRace { plugin: file.look.race.plugin.clone() });
     };
@@ -663,7 +673,7 @@ pub fn resolve_preset_look(
         let sex = usize::from(out.female);
         if let Some(race) = catalogue.race(out.race) {
             if let Some(eye_ref) = &file.look.eyes {
-                match eye_ref.decode(plugins).filter(|id| race.eyes[sex].iter().any(|c| c.id == *id)) {
+                match eye_ref.decode(plugins, slots).filter(|id| race.eyes[sex].iter().any(|c| c.id == *id)) {
                     Some(id) => out.eyes = Some(id),
                     None => {
                         out.eyes = race.eyes[sex].first().map(|c| c.id);
@@ -675,7 +685,7 @@ pub fn resolve_preset_look(
         let mut missing_part = false;
         let mut resolved_brow = None;
         for part_ref in &file.look.head_parts {
-            let Some(id) = part_ref.decode(plugins) else {
+            let Some(id) = part_ref.decode(plugins, slots) else {
                 missing_part = true;
                 continue;
             };
@@ -700,7 +710,7 @@ pub fn resolve_preset_look(
 
     let hair = match &file.look.hair {
         None => None,
-        Some(hair_ref) => match hair_ref.decode(plugins).filter(|id| race.hairs[sex].iter().any(|c| c.id == *id)) {
+        Some(hair_ref) => match hair_ref.decode(plugins, slots).filter(|id| race.hairs[sex].iter().any(|c| c.id == *id)) {
             Some(id) => Some(id),
             None => {
                 warnings.push(tr("missing hair replaced with default").to_string());
@@ -711,7 +721,7 @@ pub fn resolve_preset_look(
 
     let eyes = match &file.look.eyes {
         None => None,
-        Some(eye_ref) => match eye_ref.decode(plugins).filter(|id| race.eyes[sex].iter().any(|c| c.id == *id)) {
+        Some(eye_ref) => match eye_ref.decode(plugins, slots).filter(|id| race.eyes[sex].iter().any(|c| c.id == *id)) {
             Some(id) => Some(id),
             None => {
                 warnings.push(tr("missing eyes replaced with default").to_string());
@@ -724,7 +734,7 @@ pub fn resolve_preset_look(
     let mut missing_part = false;
     let mut beard_omitted = false;
     for part_ref in &file.look.head_parts {
-        let Some(id) = part_ref.decode(plugins) else {
+        let Some(id) = part_ref.decode(plugins, slots) else {
             missing_part = true;
             continue;
         };
@@ -807,7 +817,7 @@ mod tests {
         let cat = test_catalogue();
         let look = sample_look();
 
-        let saved = save_preset_in(home.path(), &dir, "Desert Ranger", &look, &plugins).unwrap();
+        let saved = save_preset_in(home.path(), &dir, "Desert Ranger", &look, &plugins, &SlotPlan::identity(plugins.len())).unwrap();
         assert!(!saved.overwrote);
         assert_eq!(saved.entry.name, "Desert Ranger");
         assert!(saved.entry.path.exists());
@@ -827,7 +837,7 @@ mod tests {
             facegen: fnv_actor::creator::full(&FaceGen::default()),
         };
         let loaded_file = load_preset_file(&listed[0].path).unwrap();
-        let resolved = resolve_preset_look(&loaded_file, &plugins, &cat, &current, RaceMenu::Creator, false).unwrap();
+        let resolved = resolve_preset_look(&loaded_file, &plugins, &SlotPlan::identity(plugins.len()), &cat, &current, RaceMenu::Creator, false).unwrap();
         assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
         assert_eq!(resolved.look.race, look.race);
         assert_eq!(resolved.look.female, look.female);
@@ -842,7 +852,7 @@ mod tests {
         // Overwrite by display name (case-insensitive) updates the same file.
         let mut modified = look.clone();
         modified.hair_color = Some([10, 20, 30]);
-        let overwritten = save_preset_in(home.path(), &dir, "desert ranger", &modified, &plugins).unwrap();
+        let overwritten = save_preset_in(home.path(), &dir, "desert ranger", &modified, &plugins, &SlotPlan::identity(plugins.len())).unwrap();
         assert!(overwritten.overwrote);
         assert_eq!(overwritten.entry.path, saved.entry.path);
         assert_eq!(list_presets_in(home.path(), &dir).len(), 1);
@@ -859,7 +869,7 @@ mod tests {
         let dir = presets_dir(home.path());
         let saved_plugins = vec!["FalloutNV.esm".into(), "DeadMoney.esm".into(), "HairPack.esp".into()];
         let look = sample_look(); // HairPack.esp at index 0x02
-        let saved = save_preset_in(home.path(), &dir, "Moved Mod", &look, &saved_plugins).unwrap();
+        let saved = save_preset_in(home.path(), &dir, "Moved Mod", &look, &saved_plugins, &SlotPlan::identity(saved_plugins.len())).unwrap();
 
         // Now HairPack.esp moved from index 0x02 to index 0x05!
         let new_plugins = vec![
@@ -884,11 +894,72 @@ mod tests {
             head_parts: vec![],
             facegen: fnv_actor::creator::full(&FaceGen::default()),
         };
-        let resolved = resolve_preset_look(&saved.entry.file, &new_plugins, &cat, &current, RaceMenu::Creator, false).unwrap();
+        let resolved = resolve_preset_look(&saved.entry.file, &new_plugins, &SlotPlan::identity(new_plugins.len()), &cat, &current, RaceMenu::Creator, false).unwrap();
         assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
         assert_eq!(resolved.look.hair, Some(FormId(0x0500_0200)));
         assert_eq!(resolved.look.eyes, Some(FormId(0x0500_0301)));
         assert_eq!(resolved.look.head_parts, vec![FormId(0x0000_0500), FormId(0x0500_0401)]);
+    }
+
+    /// 300 plugins: from the 254th on they share FormID slot 0xFD (NVU-F local change 1).
+    /// HairPack.esp is the 300th; its objects 0x200, 0x301 and 0x401 (the test catalogue's
+    /// mod hair, eyes and beard) are 0xFD000800 to 0xFD000802 in play.
+    fn tail_plugins() -> (Vec<String>, SlotPlan) {
+        let mut plugins: Vec<String> = (0..299).map(|i| format!("Pad{i:03}.esp")).collect();
+        plugins[0] = "FalloutNV.esm".into();
+        plugins.push("HairPack.esp".into());
+        let slots = SlotPlan::new(300, |pi| if pi == 299 { vec![0x200, 0x301, 0x401] } else { Vec::new() }).unwrap();
+        assert_eq!(slots.global(299, 0x200), 0xFD00_0800);
+        (plugins, slots)
+    }
+
+    #[test]
+    fn a_preset_saves_a_part_of_a_plugin_past_the_255th_by_its_own_object_id() {
+        let (plugins, slots) = tail_plugins();
+        let mut look = sample_look();
+        look.hair = Some(FormId(slots.global(299, 0x200)));
+        look.eyes = Some(FormId(slots.global(299, 0x301)));
+        look.head_parts = vec![FormId(0x0000_0500), FormId(slots.global(299, 0x401))];
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = presets_dir(home.path());
+        let saved = save_preset_in(home.path(), &dir, "Tail Look", &look, &plugins, &slots).unwrap();
+        let own = |local_id: u32| PortableFormRef { plugin: "HairPack.esp".into(), local_id };
+        assert_eq!(saved.entry.file.look.hair, Some(own(0x200)));
+        assert_eq!(saved.entry.file.look.eyes, Some(own(0x301)));
+        assert_eq!(saved.entry.file.look.head_parts, vec![PortableFormRef { plugin: "FalloutNV.esm".into(), local_id: 0x500 }, own(0x401)]);
+    }
+
+    #[test]
+    fn a_preset_loads_a_part_of_a_plugin_past_the_255th_by_its_own_object_id() {
+        // Saved in a list of three, where HairPack.esp is the 3rd (the test catalogue's).
+        let home = tempfile::tempdir().unwrap();
+        let dir = presets_dir(home.path());
+        let short = test_plugins();
+        let saved = save_preset_in(home.path(), &dir, "Short List", &sample_look(), &short, &SlotPlan::identity(short.len())).unwrap();
+
+        // Loaded where HairPack.esp is the 300th.
+        let (plugins, slots) = tail_plugins();
+        let mut cat = test_catalogue();
+        cat.races[0].hairs[0][1].id = FormId(slots.global(299, 0x200));
+        cat.races[0].eyes[0][1].id = FormId(slots.global(299, 0x301));
+        cat.facial_hair[1].id = FormId(slots.global(299, 0x401));
+        let current = fnv_actor::Look {
+            race: FormId(0x0000_0019),
+            female: false,
+            hair: None,
+            hair_color: None,
+            eyes: None,
+            head_parts: vec![],
+            facegen: fnv_actor::creator::full(&FaceGen::default()),
+        };
+        let resolved = resolve_preset_look(&saved.entry.file, &plugins, &slots, &cat, &current, RaceMenu::Creator, false).unwrap();
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+        assert_eq!(resolved.look.hair, Some(FormId(0xFD00_0800)));
+        assert_eq!(resolved.look.eyes, Some(FormId(0xFD00_0801)));
+        assert_eq!(resolved.look.head_parts, vec![FormId(0x0000_0500), FormId(0xFD00_0802)]);
+        let lacking = PortableFormRef { plugin: "HairPack.esp".into(), local_id: 0x999 };
+        assert_eq!(lacking.decode(&plugins, &slots), None, "an object the plugin lacks names nothing");
     }
 
     #[test]
@@ -897,7 +968,7 @@ mod tests {
         let dir = presets_dir(home.path());
         let plugins = test_plugins();
         let look = sample_look();
-        let saved = save_preset_in(home.path(), &dir, "Modded Look", &look, &plugins).unwrap();
+        let saved = save_preset_in(home.path(), &dir, "Modded Look", &look, &plugins, &SlotPlan::identity(plugins.len())).unwrap();
 
         // Unload HairPack.esp: hair, eyes, and mod beard from HairPack.esp are missing,
         // while FalloutNV.esm race and EyebrowM remain.
@@ -913,7 +984,7 @@ mod tests {
             facegen: fnv_actor::creator::full(&FaceGen::default()),
         };
 
-        let resolved = resolve_preset_look(&saved.entry.file, &vanilla_only, &cat, &current, RaceMenu::Creator, false).unwrap();
+        let resolved = resolve_preset_look(&saved.entry.file, &vanilla_only, &SlotPlan::identity(vanilla_only.len()), &cat, &current, RaceMenu::Creator, false).unwrap();
         assert_eq!(resolved.look.hair, Some(FormId(0x0000_0100)), "falls back to race default hair");
         assert_eq!(resolved.look.eyes, Some(FormId(0x0000_0300)), "falls back to race first eyes");
         assert_eq!(resolved.look.head_parts, vec![FormId(0x0000_0500)], "missing mod beard omitted, valid brow kept");
@@ -922,13 +993,13 @@ mod tests {
         // Missing or unplayable race refuses cleanly.
         let mut custom_race_file = saved.entry.file.clone();
         custom_race_file.look.race = PortableFormRef { plugin: "DeletedRaceMod.esp".into(), local_id: 0x0000_1234 };
-        let err = resolve_preset_look(&custom_race_file, &vanilla_only, &cat, &current, RaceMenu::Creator, false).unwrap_err();
+        let err = resolve_preset_look(&custom_race_file, &vanilla_only, &SlotPlan::identity(vanilla_only.len()), &cat, &current, RaceMenu::Creator, false).unwrap_err();
         assert!(matches!(err, PresetError::MissingRace { .. }));
 
         // Race present in plugin list but not playable in catalogue also refuses cleanly.
         let mut unplayable_race_file = saved.entry.file.clone();
         unplayable_race_file.look.race = PortableFormRef { plugin: "FalloutNV.esm".into(), local_id: 0x0009_9999 };
-        let err = resolve_preset_look(&unplayable_race_file, &vanilla_only, &cat, &current, RaceMenu::Creator, false).unwrap_err();
+        let err = resolve_preset_look(&unplayable_race_file, &vanilla_only, &SlotPlan::identity(vanilla_only.len()), &cat, &current, RaceMenu::Creator, false).unwrap_err();
         assert!(matches!(err, PresetError::MissingRace { .. }));
     }
 
@@ -937,7 +1008,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let dir = presets_dir(home.path());
         let plugins = test_plugins();
-        let saved = save_preset_in(home.path(), &dir, "Valid", &sample_look(), &plugins).unwrap();
+        let saved = save_preset_in(home.path(), &dir, "Valid", &sample_look(), &plugins, &SlotPlan::identity(plugins.len())).unwrap();
 
         // Corrupt JSON.
         let corrupt = dir.join("corrupt.json");
@@ -993,12 +1064,12 @@ mod tests {
         let dir = presets_dir(home.path());
         let plugins = test_plugins();
         let look = sample_look();
-        let con = save_preset_in(home.path(), &dir, "CON", &look, &plugins).unwrap();
+        let con = save_preset_in(home.path(), &dir, "CON", &look, &plugins, &SlotPlan::identity(plugins.len())).unwrap();
         assert_eq!(con.entry.path.file_name().and_then(|n| n.to_str()), Some("preset-con.json"));
 
         // Distinct display names that sanitize to the same slug do not clobber each other.
-        let a = save_preset_in(home.path(), &dir, "Face #1", &look, &plugins).unwrap();
-        let b = save_preset_in(home.path(), &dir, "Face @1", &look, &plugins).unwrap();
+        let a = save_preset_in(home.path(), &dir, "Face #1", &look, &plugins, &SlotPlan::identity(plugins.len())).unwrap();
+        let b = save_preset_in(home.path(), &dir, "Face @1", &look, &plugins, &SlotPlan::identity(plugins.len())).unwrap();
         assert_ne!(a.entry.path, b.entry.path);
         assert_eq!(list_presets_in(home.path(), &dir).len(), 3);
     }
@@ -1012,11 +1083,11 @@ mod tests {
 
         // Directory outside home_root is rejected on save, list, and delete.
         let outside_dir = presets_dir(outside.path());
-        assert!(matches!(save_preset_in(home.path(), &outside_dir, "Escape", &look, &plugins), Err(PresetError::OutsideHome)));
+        assert!(matches!(save_preset_in(home.path(), &outside_dir, "Escape", &look, &plugins, &SlotPlan::identity(plugins.len())), Err(PresetError::OutsideHome)));
         let traversal_dir = home.path().join("..").join("outside");
-        assert!(matches!(save_preset_in(home.path(), &traversal_dir, "Escape", &look, &plugins), Err(PresetError::OutsideHome)));
+        assert!(matches!(save_preset_in(home.path(), &traversal_dir, "Escape", &look, &plugins, &SlotPlan::identity(plugins.len())), Err(PresetError::OutsideHome)));
 
-        let saved_outside = save_preset_in(outside.path(), &outside_dir, "Outside", &look, &plugins).unwrap();
+        let saved_outside = save_preset_in(outside.path(), &outside_dir, "Outside", &look, &plugins, &SlotPlan::identity(plugins.len())).unwrap();
         assert!(list_presets_in(home.path(), &outside_dir).is_empty());
         assert!(matches!(
             load_preset_in(home.path(), &outside_dir, &saved_outside.entry.path),
@@ -1055,7 +1126,7 @@ mod tests {
         let dir_link_res = std::os::unix::fs::symlink(&outside_dir, &symlink_dir);
         if dir_link_res.is_ok() {
             assert!(matches!(
-                save_preset_in(symlink_home.path(), &symlink_dir, "Escape", &look, &plugins),
+                save_preset_in(symlink_home.path(), &symlink_dir, "Escape", &look, &plugins, &SlotPlan::identity(plugins.len())),
                 Err(PresetError::SymlinkRejected)
             ));
             assert!(list_presets_in(symlink_home.path(), &symlink_dir).is_empty());
@@ -1112,7 +1183,7 @@ mod tests {
 
         assert!(list_presets_in(&home_root, &dir).is_empty());
 
-        let saved = save_preset_in(&home_root, &dir, "Silverblue", &look, &plugins).unwrap();
+        let saved = save_preset_in(&home_root, &dir, "Silverblue", &look, &plugins, &SlotPlan::identity(plugins.len())).unwrap();
         assert!(!saved.overwrote);
         assert!(saved.entry.path.exists());
 
@@ -1128,7 +1199,7 @@ mod tests {
 
         let mut modified = look.clone();
         modified.hair_color = Some([40, 50, 60]);
-        let overwritten = save_preset_in(&home_root, &dir, "silverblue", &modified, &plugins).unwrap();
+        let overwritten = save_preset_in(&home_root, &dir, "silverblue", &modified, &plugins, &SlotPlan::identity(plugins.len())).unwrap();
         assert!(overwritten.overwrote);
         assert_eq!(overwritten.entry.path, saved.entry.path);
 
@@ -1138,13 +1209,13 @@ mod tests {
         let nested_dir = presets_dir(&nested_home);
         link_directory_for_test(&outside_dir, &nested_dir).expect("create symlinked/junctioned face-presets");
         assert!(matches!(
-            save_preset_in(&nested_home, &nested_dir, "Escape", &look, &plugins),
+            save_preset_in(&nested_home, &nested_dir, "Escape", &look, &plugins, &SlotPlan::identity(plugins.len())),
             Err(PresetError::SymlinkRejected)
         ));
         assert!(list_presets_in(&nested_home, &nested_dir).is_empty());
 
         // A symlinked preset `.json` file inside `dir` must still be rejected when OS permits file symlinks.
-        let outside_saved = save_preset_in(&outside_dir, &presets_dir(&outside_dir), "Outside", &look, &plugins).unwrap();
+        let outside_saved = save_preset_in(&outside_dir, &presets_dir(&outside_dir), "Outside", &look, &plugins, &SlotPlan::identity(plugins.len())).unwrap();
         let linked_file = dir.join("linked.json");
         #[cfg(windows)]
         let file_link_res = std::os::windows::fs::symlink_file(&outside_saved.entry.path, &linked_file);
@@ -1187,7 +1258,7 @@ mod tests {
         let plugins = test_plugins();
         let look = sample_look();
 
-        let target = save_preset_in(home.path(), &dir, "Target", &look, &plugins).unwrap();
+        let target = save_preset_in(home.path(), &dir, "Target", &look, &plugins, &SlotPlan::identity(plugins.len())).unwrap();
 
         // Replace target file contents with a different preset name at the cached path.
         let mut altered = target.entry.file.clone();

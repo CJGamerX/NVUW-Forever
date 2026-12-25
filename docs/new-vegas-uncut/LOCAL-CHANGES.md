@@ -6,8 +6,8 @@ version 0.9.2); both were moved over (see "Moved to the nightly" and "Moved to 0
 below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 44 on `35e88d78f`
 (see "Moved to 0.10.1 at 20e437a6d"). Changes 45 and 46 were made on `20e437a6d`
 (2026-12-20), changes 47 to 49 on `17d82951d` (2026-12-21), change 50 on `fd5593084`
-(2026-12-22), change 51 on `4cf797a6e` (2026-12-22), and change 52 on `5540658a8`
-(2026-12-22).
+(2026-12-22), change 51 on `4cf797a6e` (2026-12-22), change 52 on `5540658a8`
+(2026-12-22), and change 53 on `5efd47bc4` (2026-12-24).
 
 Each change gets a number and four things: what was changed (with the file and function),
 why, the evidence (tagged `[documented]`, `[observed]` or `[hypothesis]`, as the charter
@@ -3076,6 +3076,122 @@ before it looks.
 
 **Checked.** See "Change 52, checked" below.
 
+### 53. A plugin past the 255th is found by its name and object ID
+
+**What.** In a list of over 255 plugins, those from the 254th on share FormID slot 0xFD
+(change 1). Eight places turned a plugin's file name and an object ID into a form, or a
+form back into them, with the plugin's load position as the top byte. That is right only
+before the shared slot. For a plugin of the shared slot they named another plugin's form,
+a form made in play, or none, and some refused such a plugin outright. Now each goes
+through the plugin's slot (`GameData::form_in_plugin`, or the load order's
+`SlotPlan::global` and `SlotPlan::owner`), as JSON forms, BuildRef and GetFormFromMod
+already did. The object ID stays the one in the plugin's file, so no mod file has to
+change.
+
+- `crates/fnv-game/src/mod_files.rs`, JIP's ReadArrayFromFile: an `@File.esp:XXXXXX`
+  form.
+- `crates/fnv-codemod/src/runtime/gameplay.rs`, the code-mod API's `forms.resolve`: a
+  plugin from the 256th on was "not loaded".
+- `crates/fnv-game/src/drivables.rs`, New Vegas Drivables packs: `sRequiredPlugins`
+  refused a plugin from the 256th on, and `sForm` took the load position.
+- `crates/fnv-game/src/ysi_filename.rs`, Sorting Icons' `form` rules
+  (`CompiledTags::build`): a rule for the 254th to 256th plugin was filed under the load
+  position's FormID and held for none of the plugin's records. From the 257th on it was
+  checked the slow way, and held.
+- `crates/fnv-game/src/ysi_predicates.rs`, Sorting Icons' `formlist: 2` and `ammoMod`
+  rules: from the 257th plugin on they were unknown, so no icon was certain; for the
+  254th to 256th, the load position.
+- `crates/fnv-world/src/bos.rs`, Base Object Swapper's `0xHEX~Plugin.esp`: the load
+  position. For a plugin with masters, the fallback then read the ID through its masters.
+- `engine/nvf-play/src/creator/presets.rs`, the character creator's face presets
+  (`PortableFormRef::encode` and `decode`): a preset saved a part (race, hair, eyes, head
+  part) of a plugin from the 254th on as the 254th plugin's, with the shared slot's ID,
+  and could not load a part of a plugin from the 256th on. `encode_look`,
+  `save_preset_in` and `resolve_preset_look` now take the slots too, and the creator's
+  `Model::attach_presets` gets the run's (`engine/nvf-play/src/creator.rs`,
+  `creator/model.rs`).
+- `engine/nvforever/src/fos_start.rs` and `main.rs`, the `NVF_PLAY_TEST_START_FOS` test
+  aid: an original game save's place, in a plugin that is the 254th or later in this run,
+  named the load position's FormID. `FosStart::at` is now the plugin's position and the
+  object ID, and `FosStart::place` makes the FormID once the load order is open.
+- Tests, each on 300 plugins of our own, each naming the form it expects:
+  - `fnv-game`: `array_file`'s
+    `read_array_from_file_names_the_own_form_of_a_plugin_past_the_255th`,
+    `drivables_registry`'s `a_pack_for_a_plugin_past_the_255th_names_its_own_record`,
+    `ysi_filename_source`'s `rules_for_a_plugin_past_the_255th_hold_for_its_own_records`,
+    and the library's
+    `ysi_predicates::tests::an_ammo_rule_for_a_plugin_past_the_255th_names_its_own_ammo`.
+  - `fnv-world`: `bos::tests::a_swap_for_a_plugin_past_the_255th_names_its_own_record`.
+  - `fnv-codemod`:
+    `gameplay_tests::resolve_names_the_own_record_of_a_plugin_past_the_255th`.
+  - `nvf-play`: `creator::presets::tests::`
+    `a_preset_saves_a_part_of_a_plugin_past_the_255th_by_its_own_object_id` and
+    `a_preset_loads_a_part_of_a_plugin_past_the_255th_by_its_own_object_id`.
+  - `nvforever`: `fos_start::tests::a_place_of_a_plugin_past_the_255th_is_its_own_record`.
+  - `array_file` and `drivables_registry` now take a lock around the file readers'
+    roots, which are process-wide, as `ysi_filename_source` does: each has two tests now.
+  - The presets' and `fos_start`'s older tests pass the identity slots of their short
+    lists, which keep their old results.
+
+**Why.** The owner asked on 2026-12-24: "fix this engine bug. enforce editorIDs to plugins
+past 255". And: "anyone should be able to use ncrpa.txt as is and get helmet overlays for
+both mods, and basically a 400-500 plugin modlist should actually have proper address
+values that NVForever AND Helmet Overlay and other mods that can call on mods can call on
+a plugin that sits on say 499th slot MORE properly." And: "this should just be an engine
+change to NVForever with fork, that way anyone can do this."
+
+Helmet Overlay gave the NCR Ranger Power Armor's helmet no overlay. The mod's patch file,
+`Helmet Overlay\ncrpa.txt`, names the helmet as `@NCR Ranger Power Armor by
+JohnDev25.esp:000800`. In the owner's list that plugin is the 368th (load position 367).
+ReadArrayFromFile made 0x6F000800 of it: 367 does not fit in a byte, and what is left is
+0x6F. So Helmet Overlay's `IsFormValid` test failed, and the row was skipped. The Courier
+Ranger helmets of the same file (CourierRangerArmorV2.esp, the 164th) resolved as before
+and had their overlays.
+
+**Evidence.**
+
+- [observed] The owner's list, 2026-12-24: 375 plugins on, all found in its 624 enabled
+  mod folders. NCR Ranger Power Armor by JohnDev25.esp is the 368th. Its helmet, 000800
+  in its file, is ArmorPowerNCRRanger, 0xFD000FEF in play (read with our own tool; its
+  plugin has FalloutNV.esm as its only master).
+- [observed] Headless with the list, before and after; see "Change 53, checked".
+- [observed] A scan of the enabled mods' text, INI and JSON files for a plugin from the
+  254th on named with an object ID (`@File:ID`, `ID~File`, Sorting Icons' `mod` and
+  `ammoMod`, Drivables' `sForm`). Three files did:
+  - `ncrpa.txt`, above.
+  - Consistent Pip-Boy Icons' `02. General Mod Support.ini`, for B42 Bash's perks. Its
+    framework is a DLL plugin, which NVForever does not run, so nothing reads it.
+  - Titans of the New West's Sorting Icons rule, with an 8-digit ID. A load-order byte is
+    outside a `form` rule's IDs, so it never matches (`[design]`, upstream's
+    `explicit_ids_with_a_load_order_byte_do_not_block_a_certain_item_type`), before and
+    after this change.
+- [documented: ReadArrayFromFile] `@File:XXXXXX` is a form of that file. [design] It is
+  the file's own record with that object ID, through the file's slot (change 1), as a
+  JSON form string's.
+- [design] The other seven places name a form by a plugin and an object ID in the same
+  way, so they go the same way. A search of the sources for a load position shifted into
+  the top byte found them; the rest of what it found is below.
+
+**Known limits.**
+
+- Not yet played.
+- The record fields that script getters read (`GameData::record_field`) keep a FormID as
+  the plugin's file wrote it, with the file's own master index in the top byte. Examples:
+  a weapon's ammo for GetWeaponAmmo, or an armour's biped model list. For a plugin whose
+  master count is not its load position, which is most mods, such a getter names another
+  form. This is older than change 53 and not limited to plugins past the 255th, and
+  change 53 leaves it as it was. Sorting Icons' `ammoMod` rule reads a weapon's ammo that
+  way, so its test sets the ammo as a setter would.
+- No code mod, Drivables pack, Sorting Icons rule, Base Object Swapper file or face
+  preset in the list names a plugin past the 255th, so those, and the FOS start aid,
+  were checked by their tests only.
+- Left as they were: `fnvtool`'s observer (`crates/fnvtool/src/observer.rs`) and the
+  pilot (`engine/nvforever/src/pilot.rs`) move FormIDs that the original game wrote by
+  their top byte. The original game loads at most 255 plugins, and the run they are
+  compared with is meant to have the same list [design].
+
+**Checked.** See "Change 53, checked" below.
+
 ## Moved to the nightly (2026-12-13)
 
 The base moved from `fed199e` (2026-12-11) to upstream `main` at `82dd533` (2026-12-13,
@@ -3769,3 +3885,63 @@ runs the tests.
   - The mod's own path, a hit to 9 of 94 Health and a small one 7 s later: as before
     this change. "BLACKING OUT" 1.8 s after the first, the knockout 1 s after the second,
     the player moved to a dream (0x2300637E).
+
+## Change 53, checked (2026-12-24, Linux)
+
+With changes 1 to 53 in place on upstream `main` `20e437a6d`, in release, as upstream's CI
+runs the tests.
+
+- The new tests pass: `fnv-game` `array_file` (2 passed), `drivables_registry` (2),
+  `ysi_filename_source` (22) and the library's `ysi_` tests (18); `fnv-world`'s `bos`
+  tests (6); `fnv-codemod`'s `gameplay_tests` (8); `nvf-play`'s `creator` tests
+  (49 passed); `nvforever`'s `fos_start` tests (2).
+- Root workspace: 7,311 passed in 177 test programs (30 ignored), 0 failed, counting one
+  result line a program; six more than for change 52, the new tests. Clippy with
+  `-D warnings`: clean.
+- `nvforever`'s library: 5,619 passed (5 ignored), one more than for change 52, the new
+  test. `nvf-play`'s library, with its test features: 4,899 passed (9 ignored), two more,
+  the new tests.
+- The engine workspace's own tests, all 40 programs (run with `--no-fail-fast`): 1,297 pass
+  (5 ignored), and one fails, upstream's: `nvf-coop`'s feature 7759 has no name, fixed on
+  upstream `main` by #9335. Engine clippy with `-D warnings`: clean, but for the vendored
+  `gilrs`'s two warnings.
+- Upstream CI's Python self-tests (codemod_wasm 10, parity-lab 66, capture 506, smoke 322
+  with 5 skipped, stress 113 with 2 skipped, profile 12, codemods 17, release 107) and
+  `tools/smoke verify` (2,442 scenarios): fine. The game-data guard's steps, on the
+  tracked files and the new ones: fine.
+- Mutation checks, twelve in four builds, each file put back byte for byte afterwards:
+  - ReadArrayFromFile by the load position: `array_file`'s test fails at the row for
+    Tail.esp, which names Pad043.esp's helmet (0x2B000800: 299 less 256).
+  - `forms.resolve` refusing a plugin from the 256th on: the code-mod test fails, "not
+    loaded".
+  - `forms.resolve` by the load position: it fails at 0x2B000800.
+  - Drivables refusing a plugin from the 256th on: the registry test fails, no pack
+    found.
+  - Drivables by the load position: it fails, the Tail.esp pack naming Pad043.esp's
+    0x2B000800.
+  - Sorting Icons' `form` rules filed by the load position (the old guard and shift
+    together): the ySI test fails at NearItem's tag, "(misc)" for "(near)".
+  - Sorting Icons' `formlist: 2` rule unknown from the 257th plugin on: the ySI test fails
+    at NearItem's tag (none), which the unknown rule, of a higher priority, blocks.
+  - Sorting Icons' `ammoMod` rule unknown from the 257th plugin on: the unit test fails,
+    unknown for yes.
+  - Base Object Swapper by the load position: its test fails at Pad043.esp's STAT
+    (0x2B000800).
+  - A face preset saved by the top byte: the save test fails at the hair, named as
+    Pad253.esp's 0x000800.
+  - A face preset loaded by the load position: the load test fails, the parts falling
+    back to the race's with warnings.
+  - The FOS start aid's place by the load position: its test fails at 0x2B000800.
+- Headless with the owner's list (624 mod folders, 375 plugins on, the Linux install's
+  load order), in Doc Mitchell's house, with probes of ours at the console. Before this
+  change (the release 52 engine) and after:
+  - `ReadArrayFromFile "Data\Helmet Overlay\ncrpa.txt"`, the patch's first row: before
+    0x6F000800, no form (`IsFormValid` 0, no Editor ID); after 0xFD000FEF,
+    ArmorPowerNCRRanger (`IsFormValid` 1). The patch's file as it ships (the owner's
+    first copy) gives ArmorPowerNCRRanger too.
+  - The Courier Ranger helmet (QSCourierRangerHelmet) on: the overlay's mask is
+    `ranger_red.dds`, before and after.
+  - The NCR Ranger Power Armor on (after the Power Armor Training perk): before, the mask
+    stayed empty (" "); after, it is the patch's `ranger_pa.dds`, the visor
+    `visor\helm.dds`, and the overlay is shown (`visible` 1). In the screenshots, the
+    helmet's frame darkens the top of the view after, not before.

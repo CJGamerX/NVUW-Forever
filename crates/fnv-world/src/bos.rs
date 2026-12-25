@@ -149,8 +149,11 @@ impl<'a> FormResolver<'a> {
             };
             // Primary mapping: `0xHEX~Plugin.esm` names a record in `Plugin.esm`'s own
             // load-order slot using the lower 24 bits (tolerating 8-digit FormIDs whose
-            // top byte held an author's load-order index) [design].
-            let primary = ((pi as u32) << 24) | (local_raw & 0x00FF_FFFF);
+            // top byte held an author's load-order index) [design]. The slot is the
+            // plugin's FormID slot (NVU-F local change 53): in a list of over 255 plugins
+            // those from the 254th on share one (change 1), and the load position shifted
+            // into the top byte named another plugin's record, or none.
+            let primary = self.lo.slots().global(pi, local_raw);
             if self.lo.exists(primary) {
                 return Ok(primary);
             }
@@ -634,6 +637,34 @@ mod tests {
             Plugin::parse(&p0_bytes, "BaseMain.esm".into()).unwrap(),
             Plugin::parse(&p1_bytes, "ModSwap.esp".into()).unwrap(),
         ]
+    }
+
+    /// NVU-F local change 53: `0xHEX~Plugin.esp` names that plugin's own record past 255
+    /// plugins too. From the 254th on they share FormID slot FD (change 1); the load
+    /// position shifted into the top byte named another plugin's record (position 299
+    /// gave 0x2B, `Pad043.esp`'s record here) or, for a plugin with masters, none.
+    #[test]
+    fn a_swap_for_a_plugin_past_the_255th_names_its_own_record() {
+        let mut plugins = build_two_plugin_fixture();
+        for i in 2..299 {
+            let bytes = if i == 0x2B {
+                [tes4(&[]), grup(*b"STAT", 0, &stat(0x0000_0800, "PadStat", "clutter\\pad.nif"))].concat()
+            } else {
+                tes4(&[])
+            };
+            plugins.push(Plugin::parse(&bytes, format!("Pad{i:03}.esp")).unwrap());
+        }
+        let tail = [tes4(&["BaseMain.esm"]), grup(*b"STAT", 0, &stat(0x0100_0800, "TailStat", "clutter\\tail.nif"))].concat();
+        plugins.push(Plugin::parse(&tail, "Tail.esp".into()).unwrap());
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let edids = build_edid_map(&lo);
+        let tail_stat = edids["tailstat"];
+        assert_eq!(tail_stat >> 24, 0xFD, "it shares slot FD: {tail_stat:08X}");
+        let ini = "[Forms]\n0x001001~BaseMain.esm|0x000800~Tail.esp|NONE|NONE\n0x001002~BaseMain.esm|0x01000800~TAIL.ESP|NONE|NONE\n";
+        let table = BosTable::load_from_sources(&lo, [("tail.ini", ini)]);
+        assert_eq!((table.report().form_rules, table.report().skipped_unknown_form), (2, 0));
+        assert_eq!(table.resolve(0x0000_2002, 0x0000_1001), tail_stat, "not {:08X}", edids["padstat"]);
+        assert_eq!(table.resolve(0x0000_2003, 0x0000_1002), tail_stat);
     }
 
     #[test]

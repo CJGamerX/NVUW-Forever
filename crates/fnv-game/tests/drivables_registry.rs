@@ -21,6 +21,9 @@ const ORDINARY: FormId = FormId(0x812);
 const NPC: FormId = FormId(0x813);
 const KEY: FormId = FormId(0x804);
 
+/// The file readers' roots are process-wide: one test at a time sets them.
+static ROOTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct TempData(PathBuf);
 
 impl TempData {
@@ -245,6 +248,7 @@ fn check_use_failures(g: &mut Game) {
 
 #[test]
 fn game_loads_opt_in_packs_and_reports_all_vehicle_use_failures() {
+    let _roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
     let temp = TempData::new();
     set_roots(Roots {
         read: vec![temp.path().to_owned()],
@@ -406,4 +410,47 @@ fn game_loads_opt_in_packs_and_reports_all_vehicle_use_failures() {
         assert!(g.conditions_pass(&[condition], Some(CAR), None, "Drivables query"));
     }
     check_use_failures(&mut g);
+}
+
+/// NVU-F local change 53: a pack for a plugin past the 255th loads, and its `sForm` names
+/// that plugin's own record. From the 254th on they share FormID slot FD (local change
+/// 1); such a pack was refused as for an inactive plugin, and the load position shifted
+/// into the top byte named another plugin's record (position 299 gave 0x2B) or none.
+#[test]
+fn a_pack_for_a_plugin_past_the_255th_names_its_own_record() {
+    let _roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = TempData::new();
+    set_roots(Roots {
+        read: vec![temp.path().to_owned()],
+        ..Default::default()
+    });
+    let cont = |id: u32, name: &str| top(b"CONT", &record(b"CONT", 0, id, &[sub(b"EDID", z(name))]));
+    let plugins: Vec<Plugin> = (0..300)
+        .map(|i| match i {
+            43 => Plugin::parse(&[tes4(), cont(0x800, "PadCart")].concat(), "Pad043.esp".into()),
+            253 => Plugin::parse(&[tes4(), cont(0x800, "NearCart")].concat(), "Near.esp".into()),
+            299 => Plugin::parse(&[tes4(), cont(0x800, "TailCart")].concat(), "Tail.esp".into()),
+            _ => Plugin::parse(&tes4(), format!("Pad{i:03}.esp")),
+        })
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = Schema::load_dir(root.join("fnv")).unwrap();
+    let functions = root.join("script/functions.json");
+    let json = serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, FunctionTable::load(&functions).unwrap(), &json, &refs);
+    let (tail, near) = (data.by_edid("TailCart").unwrap(), data.by_edid("NearCart").unwrap());
+    assert_eq!((tail.0 >> 24, near.0 >> 24), (0xFD, 0xFD), "they share slot FD: {tail} {near}");
+    pack(temp.path(), "00_tail", "tail.fleet", "Tail.esp", "[Vehicle tail]\nsForm=Tail.esp|000800");
+    pack(temp.path(), "01_near", "near.fleet", "NEAR.ESP, Tail.esp", "[Vehicle near]\nsForm=Near.esp|0x000800");
+    let g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    let drivables = &g.other.drivables;
+    assert_eq!(drivables.pack_names.keys().map(String::as_str).collect::<Vec<_>>(), ["near.fleet", "tail.fleet"]);
+    let owned: Vec<(FormId, &str)> = drivables.definitions.iter().map(|(&form, d)| (form, d.id.as_str())).collect();
+    let mut expected = vec![(near, "near"), (tail, "tail")];
+    expected.sort();
+    assert_eq!(owned, expected, "not Pad043.esp's {}", data.by_edid("PadCart").unwrap());
 }

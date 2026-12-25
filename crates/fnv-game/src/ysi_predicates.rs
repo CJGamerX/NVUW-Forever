@@ -115,16 +115,16 @@ pub(crate) fn formlist_mode2(
     else {
         return Match::No;
     };
-    if index > 255 {
-        return Match::Unknown;
-    }
     let orig_item = g.unclone(item);
     let item_repair_list = g.effective_repair_list_form(item);
     let matches_one = |v: &Json| {
         let Some(local) = parse_local_form(v) else {
             return Match::Unknown;
         };
-        let target = FormId(((index as u32) << 24) | local);
+        // Through the plugin's FormID slot (NVU-F local change 53): in a list of over
+        // 255 plugins those from the 254th on share one, and they were Unknown or the
+        // load position shifted into the top byte named another plugin's form.
+        let target = g.data.form_in_plugin(index, local);
         match g.data.sig(target) {
             Some(sig) if &sig == b"FLST" => {
                 if item_repair_list == Some(target)
@@ -261,15 +261,15 @@ fn weapon_ammo_match(g: &Game<'_>, item: FormId, fields: &Map<String, Json>, val
     else {
         return Match::No;
     };
-    if index > 255 {
-        return Match::Unknown;
-    }
     let ammo = g.weapon_ammo(item);
     let check = |v: &Json| {
         let Some(local) = parse_local_form(v) else {
             return Match::Unknown;
         };
-        let target = FormId(((index as u32) << 24) | local);
+        // Through the plugin's FormID slot (NVU-F local change 53): in a list of over
+        // 255 plugins those from the 254th on share one, and they were Unknown or the
+        // load position shifted into the top byte named another plugin's form.
+        let target = g.data.form_in_plugin(index, local);
         if ammo.contains(&target) {
             Match::Yes
         } else {
@@ -387,5 +387,42 @@ mod tests {
 
         only_mod.insert("ammoForm".into(), Json::from("00004241"));
         assert!(!has_dangling_companions(&only_mod));
+    }
+
+    /// NVU-F local change 53: an `ammoMod` rule naming a plugin past the 255th holds for
+    /// that plugin's own ammo. From the 254th on the plugins share FormID slot FD (local
+    /// change 1); past the 256th the rule was unknown, and for the 254th to 256th the load
+    /// position shifted into the top byte named another form. The gun's ammo is set here
+    /// as a setter would set it: its NAM0 as the plugin file wrote it is read as written,
+    /// not through the load order, a matter apart.
+    #[test]
+    fn an_ammo_rule_for_a_plugin_past_the_255th_names_its_own_ammo() {
+        use crate::common::*;
+        use crate::game::GameConfig;
+        use crate::GameData;
+        use fnv_esm::{LoadOrder, Plugin, Schema};
+        use fnv_script::FunctionTable;
+        use fnv_sim::{FormStore, RefTable, SimConfig, World};
+        let gun = record(b"WEAP", 0, 0x840, &[sub(b"EDID", z("TailGun")), sub(b"DATA", vec![0; 15]), sub(b"DNAM", vec![0; 207])]);
+        let ammo = record(b"AMMO", 0, 0x841, &[sub(b"EDID", z("TailAmmo"))]);
+        let tail = [tes4(), top(b"AMMO", &ammo), top(b"WEAP", &gun)].concat();
+        let plugins: Vec<Plugin> = (0..300)
+            .map(|i| if i == 299 { Plugin::parse(&tail, "Tail.esp".into()) } else { Plugin::parse(&tes4(), format!("Pad{i:03}.esp")) })
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let catalogue: Json = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let (forms, refs) = (FormStore::build(&lo, &schema), RefTable::build(&lo, &schema));
+        let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalogue, &refs);
+        let (gun, tail_ammo) = (data.by_edid("TailGun").unwrap(), data.by_edid("TailAmmo").unwrap());
+        assert_eq!(tail_ammo.0 >> 24, 0xFD, "it shares slot FD: {tail_ammo}");
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        g.field_overrides.insert((gun, "NAM0/".into()), XVal::Ref(tail_ammo.0));
+        let mut fields = Map::new();
+        fields.insert("ammoMod".into(), Json::from("TAIL.ESP"));
+        assert_eq!(weapon_ammo_match(&g, gun, &fields, &Json::from("00000841"), false), Match::Yes);
+        assert_eq!(weapon_ammo_match(&g, gun, &fields, &Json::from("00000840"), false), Match::No);
     }
 }

@@ -927,3 +927,41 @@ pub(super) fn hello_vm_round_trip(bytes: &[u8], manifest: &Manifest) {
         3_u64.to_le_bytes()
     );
 }
+
+/// NVU-F local change 53: `forms.resolve` finds a plugin past the 255th and its own
+/// record. From the 254th on the plugins share FormID slot FD (local change 1); such a
+/// plugin was "not loaded", and for the 254th and 255th the load position shifted into
+/// the top byte named another plugin's form, as it would here (position 299 is 0x2B as a
+/// byte, where a form waits).
+#[test]
+fn resolve_names_the_own_record_of_a_plugin_past_the_255th() {
+    let mut fixture_game = WorldFixture::new();
+    let fixture_data = &mut fixture_game.data;
+    fixture_data.load_order.extend((1..299).map(|i| format!("Pad{i:03}.esp")));
+    fixture_data.load_order.push("Tail.esp".into());
+    fixture_data.slots =
+        fnv_esm::slots::SlotPlan::new(300, |pi| if pi == 299 { vec![0x800] } else { Vec::new() }).unwrap();
+    let tail = fixture_data.form_in_plugin(299, 0x800);
+    assert_eq!(tail.0 >> 24, 0xFD, "it shares slot FD: {tail}");
+    for form in [tail, FormId(0x2B00_0800)] {
+        fixture_data.sigs.insert(form, *b"MISC");
+    }
+    let mut game = fixture_game.game();
+    let mut host = host();
+    host.load(&allowed(), &fixture("", "", "", "", "")).unwrap();
+    let mut tier = host.mods[0].gameplay.take().unwrap();
+    let bridge = tier.store.data().bridge.clone();
+    let data = tier.store.data_mut();
+    macro_rules! run {
+        ($future:expr) => {
+            bridge.drive(&mut host, Some(&mut game), $future).unwrap()
+        };
+    }
+    assert_eq!(run!(forms::Host::resolve(data, "TAIL.ESP".into(), 0x800)).unwrap(), tail.0);
+    assert_eq!(
+        run!(forms::Host::resolve(data, "Tail.esp".into(), 0x801)).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    // The plugins before the shared slot keep theirs.
+    assert_eq!(run!(forms::Host::resolve(data, "Synthetic.esm".into(), ITEM)).unwrap(), ITEM);
+}

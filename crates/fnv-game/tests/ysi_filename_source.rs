@@ -2087,3 +2087,77 @@ fn absent_weapon_vnam_defaults_to_loud_zero_without_poisoning_lower_rules() {
     );
 }
 
+
+/// 300 plugins for NVU-F local change 53: `Near.esp` is the 254th, the first of those
+/// that share FormID slot FD (local change 1), and `Tail.esp` the last.
+fn packed_fixture() -> Fixture {
+    let misc = |id: u32, edid: &str| {
+        record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 1f32.to_le_bytes()].concat())])
+    };
+    let weap = |id: u32, edid: &str| record(b"WEAP", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", vec![0u8; 15]), sub(b"DNAM", vec![0u8; 207])]);
+    let first = [tes4(), top(b"NPC_", &record(b"NPC_", 0, 7, &[sub(b"EDID", z("Player"))]))].concat();
+    let near = [tes4(), top(b"MISC", &misc(0x820, "NearItem"))].concat();
+    let tail = [
+        tes4(),
+        top(b"MISC", &misc(0x820, "TailItem")),
+        top(b"FLST", &record(b"FLST", 0, 0x842, &[sub(b"EDID", z("TailList")), sub(b"LNAM", 0x843u32.to_le_bytes().to_vec())])),
+        top(b"WEAP", &[weap(0x840, "TailGun"), weap(0x843, "TailListedGun")].concat()),
+    ]
+    .concat();
+    let plugins: Vec<Plugin> = (0..300)
+        .map(|i| match i {
+            0 => Plugin::parse(&first, "OwnedYsi.esm".into()),
+            253 => Plugin::parse(&near, "Near.esp".into()),
+            299 => Plugin::parse(&tail, "Tail.esp".into()),
+            _ => Plugin::parse(&tes4(), format!("Pad{i:03}.esp")),
+        })
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let order = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let catalogue = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let forms = FormStore::build(&order, &schema);
+    let refs = RefTable::build(&order, &schema);
+    let data = GameData::build(&order, &schema, FunctionTable::load(&path).unwrap(), &catalogue, &refs);
+    Fixture { data, forms, refs }
+}
+
+/// NVU-F local change 53: rules naming a plugin past the 255th hold for its own records.
+/// From the 254th on the plugins share FormID slot FD (local change 1): a `form` rule for
+/// the 254th to 256th waited under the FormID its load position made and held for none
+/// of the plugin's records, and a `formlist: 2` rule past the 256th was unknown, so no
+/// icon was certain. (`ammoMod`'s: `ysi_predicates`' unit test.)
+#[test]
+fn rules_for_a_plugin_past_the_255th_hold_for_its_own_records() {
+    let files = Files::new();
+    files.write(
+        "ySI.json",
+        &config(
+            serde_json::json!([
+                {"priority": 10, "formType": 31, "tag": "(misc)"},
+                {"priority": 10, "formType": 40, "tag": "(gun)"},
+                {"priority": 20, "mod": "Near.esp", "form": "00000820", "tag": "(near)"},
+                {"priority": 20, "mod": "Tail.esp", "form": "00000842", "formlist": 2, "tag": "(listed)"}
+            ]),
+            serde_json::json!([
+                {"priority": 1, "tag": "(misc)", "filename": "Owned/misc.dds"},
+                {"priority": 1, "tag": "(gun)", "filename": "Owned/gun.dds"},
+                {"priority": 1, "tag": "(near)", "filename": "Owned/near.dds"},
+                {"priority": 1, "tag": "(listed)", "filename": "Owned/listed.dds"}
+            ]),
+        ),
+    );
+    let f = packed_fixture();
+    for edid in ["NearItem", "TailItem", "TailList", "TailGun", "TailListedGun"] {
+        let form = f.data.by_edid(edid).unwrap_or_else(|| panic!("{edid} is loaded"));
+        assert_eq!(form.0 >> 24, 0xFD, "{edid} shares slot FD: {form}");
+    }
+    let mut g = game(&f);
+    let tag = |g: &mut Game<'_>, edid: &str| success(g, &format!("SetFunctionValue (ySIGetTrait \"tag\" {edid})"));
+    assert_eq!(tag(&mut g, "NearItem"), XVal::Str("(near)".into()));
+    assert_eq!(tag(&mut g, "TailItem"), XVal::Str("(misc)".into()), "Near.esp's rule is not for Tail.esp's 0x820");
+    assert_eq!(tag(&mut g, "TailListedGun"), XVal::Str("(listed)".into()));
+    assert_eq!(tag(&mut g, "TailGun"), XVal::Str("(gun)".into()), "not in the list");
+    assert_eq!(success(&mut g, "SetFunctionValue (ySIGetTrait \"filename\" NearItem)"), XVal::Str("Owned/near.dds".into()));
+}
