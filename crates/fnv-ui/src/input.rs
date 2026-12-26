@@ -764,7 +764,8 @@ impl Pointer {
     /// `<hotrect>` tiles exist solely as clickable hit regions, while non-`<hotrect>`
     /// (`<image>`/`<text>`) tiles without `<target>` stay rejected pending an original-game
     /// probe, and disabled tiles with `<target>0</target>` or hidden tiles remain ignored].
-    fn takes_pc_key(ui: &Ui, t: TileId) -> bool {
+    /// A page that gives a key away to such a tile asks this too (NVU-F local change 54).
+    pub fn takes_pc_key(ui: &Ui, t: TileId) -> bool {
         if !ui.is_live(t) || !shown(ui, t) {
             return false;
         }

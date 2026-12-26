@@ -9,7 +9,8 @@ below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 44 on `35
 (see "Moved to 0.10.1 at 20e437a6d"). Changes 45 and 46 were made on `20e437a6d`
 (2026-12-20), changes 47 to 49 on `17d82951d` (2026-12-21), change 50 on `fd5593084`
 (2026-12-22), change 51 on `4cf797a6e` (2026-12-22), change 52 on `5540658a8`
-(2026-12-22), and change 53 on `5efd47bc4` (2026-12-24).
+(2026-12-22), change 53 on `5efd47bc4` (2026-12-24), and change 54 on `5fd929c73`
+(2026-12-26).
 
 Each change gets a number and four things: what was changed (with the file and function),
 why, the evidence (tagged `[documented]`, `[observed]` or `[hypothesis]`, as the charter
@@ -2719,7 +2720,8 @@ and nothing said what an X press found.
   (weapon-mods.md §4).
 
 **Known limits.** No code fault was found: this makes the next report tell which reason
-held. Whether the owner's X presses were all on weapons without slots is not known.
+held. Whether the owner's X presses were all on weapons without slots is not known. (Since
+then a fault was found with Vanilla UI Plus on, which this check did not have: change 54.)
 
 **Checked.** `nvf-play` `pipboy::item_mod::tests::no_offer_says_why`; the smoke scenario
 `tiles-pipboy-mod-x-key`.
@@ -3193,6 +3195,56 @@ and had their overlays.
   compared with is meant to have the same list [design].
 
 **Checked.** See "Change 53, checked" below.
+
+### 54. X opens the mod menu while the button a menu file gives X to is hidden
+
+**What.** On the ITEMS page, X opens the weapon mod menu. A menu file can give X to a tile
+of its own (`_PCButton_X` on the menu), and since 0.10.0 NVForever leaves the key to that
+tile. It did so while the tile was hidden too, when a press of X clicks nothing, so X did
+nothing at all. Now the tile gets X only while a press would click it. At any other time X
+opens the mod menu.
+
+- `engine/nvf-play/src/pipboy/item_mod.rs` (`has_mod_pc_button_x`): the tile is found as
+  the key press finds it, and asked what the key press asks. A second lookup, by path,
+  which found the tile whatever its state, is gone.
+- `crates/fnv-ui/src/input.rs` (`Pointer::takes_pc_key`): that question, now public. The
+  tile is live, it and its parents are shown, and it is a target, or a hotrect with no
+  `target` of its own.
+- `engine/nvf-play/src/tiles/inventory_menu.rs` (`key_acts`): its comment only.
+- Tests: `pipboy::item_mod::tests::`
+  `has_mod_pc_button_x_yields_only_while_the_tile_can_be_clicked` and
+  `tiles::inventory_menu::tests::`
+  `key_x_given_to_the_hidden_cancel_button_still_opens_item_mod`.
+
+**Why.** The owner, 2026-12-25: "can't open gun mods menu again, regression happened". And:
+"do nothing else to this 10.2 iteration other than fixing the regression to the X)Mods
+menu".
+
+**Evidence.**
+
+- [observed: the mod's `Menus/Prefabs/VUI+/Keybinds/PipBoyInventory.xml`] Vanilla UI Plus
+  (New Vegas) gives X to `IM_CancelButton`, E to `IM_ModButton` and R to
+  `IM_RepairButton`. `Menus/Main/inventory_menu.xml` shows the Cancel button only inside a
+  keyring, where X goes back.
+- [observed: upstream's history] X goes to a file's own tile since 2026-12-07
+  (`933d5a042d` and `d66cacd919`). Both are in 0.10.0. So with Vanilla UI Plus, X has not
+  opened the mod menu since 0.10.0; 0.10.2 did not bring this.
+- [observed: headless, the 0.10.2 dist of changes 1 to 53] With Vanilla UI Plus the page
+  says "Mod X)" under a weapon that takes a mod, and X opens nothing and logs nothing.
+- [observed: the owner's 0.10.2 play logs] The mod menu opened three times, each time by a
+  click on the button.
+- [hypothesis] The report of 2026-12-20 behind change 49 ("can't mod any weapons") was
+  this too. Change 49 found no fault, and its check ran without Vanilla UI Plus.
+- [design] A key whose press would click nothing is free. The rule is the key press's
+  own, so the two cannot disagree.
+
+**Known limits.**
+
+- Not yet played.
+- Vanilla UI Plus gives E to the Mod button. NVForever keeps E for the page's own use of
+  the item, so E does not open the mod menu, as before.
+
+**Checked.** See "Change 54, checked" below.
 
 ## Moved to the nightly (2026-12-13)
 
@@ -4073,3 +4125,32 @@ as upstream's CI runs the tests:
 - Change 50's three scenarios with the masters only (`player-hidden-biped-slots`,
   `player-hidden-slots-third-person`, `pipboy-swapped-model-screen-menu`): all pass.
 - Not done: playing 0.10.2.
+
+## Change 54, checked (2026-12-26, Linux)
+
+With changes 1 to 54 in place on 0.10.2, in release, as upstream's CI runs the tests:
+
+- Root workspace: 7,473 passed in 177 test programs (32 ignored), 0 failed, as before.
+  Clippy with `-D warnings`: clean.
+- `nvf-play`'s library, with its test features: 4,956 passed (9 ignored), two more, the
+  new tests. `nvforever`'s library: 5,676 passed (5 ignored).
+- The engine workspace's own tests, all 40 programs: 1,306 pass (5 ignored), and one
+  fails, upstream's: `nvf-coop`'s feature 7759 has no name (v0.10.2 does not have #9335).
+  Engine clippy with `-D warnings`: clean, but for the vendored `gilrs`'s two warnings.
+- Upstream CI's Python self-tests (codemod_wasm 10, parity-lab 66, capture 506, smoke 322
+  with 5 skipped, stress 113 with 2 skipped, profile 12, codemods 17, release 109) and
+  `tools/smoke verify` (2,463 scenarios): fine. The game-data guard's steps: fine.
+- Mutation checks, four in one build, the file put back byte for byte afterwards:
+  - The old rule, X left to the file's tile whenever it exists: both new tests fail.
+  - X never left to it: both new tests fail, and upstream's two for a file's own X tile.
+  - Shown asked, but not `target`: the `item_mod` test fails at "no target".
+  - The tile's own `visible` asked, but not its parents': it fails at "hidden with its
+    parent".
+- Headless, on the masters with Vanilla UI Plus as a mod folder, with the steps of
+  `tiles-pipboy-mod-x-key` (the real X key, on the page drawn from its file):
+  - The 0.10.2 dist of changes 1 to 53: X on the 10mm Pistol opens nothing.
+  - With this change: X opens the 10mm Pistol's mod menu once, with its extended
+    magazines; E leaves it; X on the Binoculars logs that its record names no mod.
+  - In the screenshots, the mod menu is up after, and the item list before.
+- `tiles-pipboy-mod-x-key` itself, without Vanilla UI Plus: passes, as before.
+- Not done: playing it.

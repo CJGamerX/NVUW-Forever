@@ -350,9 +350,14 @@ pub fn effect_text(effect: Option<&str>, a: f32) -> Option<String> {
 }
 
 /// True when `InventoryMenu` defines a non-vanilla `_PCButton_X` binding pointing to a
-/// custom tile, so `KeyX` must flow to `tiles::inventory_menu::feed` instead of opening
-/// the built-in `ItemModMenu` [design]. Returns `false` on unmodded vanilla
-/// (`_PCButton_X` absent or `"IM_ModButton"`).
+/// custom tile that a press of X clicks now, so `KeyX` must flow to
+/// `tiles::inventory_menu::feed` instead of opening the built-in `ItemModMenu` [design].
+/// Returns `false` on unmodded vanilla (`_PCButton_X` absent or `"IM_ModButton"`), and while
+/// the tile it names is hidden or no target, when the press would click nothing: X opens the
+/// mod menu then (NVU-F local change 54) [observed: Vanilla UI Plus (New Vegas),
+/// `Menus/Prefabs/VUI+/Keybinds/PipBoyInventory.xml`, names `IM_CancelButton`, which
+/// `Menus/Main/inventory_menu.xml` shows only inside a keyring; the owner, 2026-12-25: the mod
+/// menu can't be opened].
 pub(crate) fn has_mod_pc_button_x(ui: &fnv_ui::Ui) -> bool {
     let Some(menu) = ui.find_tile("InventoryMenu") else {
         return false;
@@ -364,8 +369,8 @@ pub(crate) fn has_mod_pc_button_x(ui: &fnv_ui::Ui) -> bool {
     if target.is_empty() || target.eq_ignore_ascii_case("IM_ModButton") {
         return false;
     }
-    ui.resolve(menu, &fnv_ui::expr::Src::Named(target.to_string())).is_some_and(|t| t != menu)
-        || ui.find_tile(&format!("InventoryMenu/{target}")).is_some()
+    // Found and asked as the key itself does (`fnv_ui::input::Pointer`'s `_PCButton_<key>`).
+    ui.resolve(menu, &fnv_ui::expr::Src::Named(target.to_string())).is_some_and(|t| t != menu && fnv_ui::input::Pointer::takes_pc_key(ui, t))
 }
 
 /// The keys of the mod menu and X on the ITEMS page; X on an item that is not a weapon
@@ -875,5 +880,30 @@ mod tests {
         other_menu.load_menu(&other_src, "other.xml").unwrap();
         other_menu.update();
         assert!(!has_mod_pc_button_x(&other_menu), "tile in another menu must not match InventoryMenu/_PCButton_X");
+    }
+
+    /// NVU-F local change 54: X stays the mod menu's while the tile the file gives X to is
+    /// hidden, or no target, and goes to it while a press would click it.
+    #[test]
+    fn has_mod_pc_button_x_yields_only_while_the_tile_can_be_clicked() {
+        use fnv_ui::{MemSource, Ui};
+        let mut ui = Ui::new();
+        let src = MemSource::default().with(
+            "inv.xml",
+            r#"<menu name="InventoryMenu"><_PCButton_X> IM_CancelButton </_PCButton_X><_KeyringOpen>0</_KeyringOpen><hotrect name="IM_ModButton"/><rect name="Buttons"><visible>1</visible><hotrect name="IM_CancelButton"><target>1</target><visible><copy src="io" trait="_KeyringOpen"/></visible></hotrect></rect></menu>"#,
+        );
+        ui.load_menu(&src, "inv.xml").unwrap();
+        ui.update();
+        let mut with = |path: &str, v: f64| {
+            assert!(ui.set_float(path, v), "{path}");
+            ui.update();
+            has_mod_pc_button_x(&ui)
+        };
+        assert!(!with("InventoryMenu/_KeyringOpen", 0.0), "hidden: X opens the mod menu");
+        assert!(with("InventoryMenu/_KeyringOpen", 1.0), "shown: X clicks it");
+        assert!(!with("InventoryMenu/Buttons/visible", 0.0), "hidden with its parent");
+        assert!(with("InventoryMenu/Buttons/visible", 1.0));
+        assert!(!with("InventoryMenu/Buttons/IM_CancelButton/target", 0.0), "no target");
+        assert!(with("InventoryMenu/Buttons/IM_CancelButton/target", 1.0));
     }
 }

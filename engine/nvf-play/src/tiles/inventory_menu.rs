@@ -1046,8 +1046,9 @@ pub const HAND_BUILT_KEYS: [&str; 19] = ["W", "S", "A", "D", "E", "R", "X", "xup
 /// Whether a click a key made on the page's tiles acts: as `menus::key_click_acts`, and never for
 /// a controller's button the hand-built page answers to, which only a real press can make, stood
 /// in or not (its X drops by `items::keys`, on a controller working the controls alone). When
-/// `mod_x` is true (`InventoryMenu/_PCButton_X` rebound to a custom tile), a physical `X` press
-/// flows through to the tile tree instead of being dropped as hand-built [design, #6495].
+/// `mod_x` is true (`InventoryMenu/_PCButton_X` rebound to a custom tile that can be clicked), a
+/// physical `X` press flows through to the tile tree instead of being dropped as hand-built
+/// [design, #6495].
 fn key_acts(key: &str, physical: &[&str], mod_x: bool) -> bool {
     if mod_x && key.eq_ignore_ascii_case("X") {
         return true;
@@ -3291,6 +3292,77 @@ mod tests {
         let (taken_v, _, clicked_v) = run_key_x(false);
         assert!(taken_v, "vanilla IM_ModButton keeps KeyX hand-built in item_mod::keys");
         assert_ne!(clicked_v, Some(1.0), "vanilla physical KeyX must not click IM_ModButton through feed");
+    }
+
+    /// NVU-F local change 54: a file that gives X to its Cancel button, as Vanilla UI Plus's keys
+    /// do. Outside a keyring the button is hidden and X is the mod menu's; inside one X goes back
+    /// once and opens nothing.
+    #[test]
+    fn key_x_given_to_the_hidden_cancel_button_still_opens_item_mod() {
+        use crate::menu::model::Folder;
+
+        let press_x = |folder: Option<Folder>| -> (bool, Vec<Command>) {
+            let mut app = App::new();
+            let mut state = ScriptState::over_no_plugins();
+            let game = &mut state.rt.as_mut().unwrap().game;
+            game.ui_files = Some(Box::new(MemSource::default()));
+            game.ui_tree = tree_changed(|xml| {
+                xml.replace(
+                    r#"<menu name="InventoryMenu">"#,
+                    r#"<menu name="InventoryMenu"><_PCButton_X> IM_CancelButton </_PCButton_X><_PCButton_E> IM_ModButton </_PCButton_E>"#,
+                )
+            });
+            let mut s = shown(2, 0);
+            s.keyring = folder.is_some();
+            s.repair.shown = folder.is_none();
+            let mut t = InventoryTiles::default();
+            let menu = run(&mut game.ui_tree, Some(s), &mut t).unwrap();
+            t.ready = Some(menu);
+            t.shown = Some(menu);
+            assert_eq!(at(&game.ui_tree, &button_path("IM_CancelButton"), "visible"), if folder.is_some() { 1.0 } else { 0.0 });
+
+            let mut model = MenuModel::empty_inventory();
+            model.folder = folder;
+            let mut pip = PipBoy::default();
+            pip.page = Page::Items;
+            pip.phase = crate::pipboy::Phase::Up;
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(KeyCode::KeyX);
+
+            app.insert_resource(state)
+                .insert_resource(TileMenus { inventory: true, ..Default::default() })
+                .insert_resource(pip)
+                .insert_resource(PipBoyScreen { image: Handle::default(), camera: Entity::PLACEHOLDER, on_model: true, pointer: None, scale: 1.0 })
+                .insert_resource(PipBoyAid::default())
+                .insert_resource(ActiveMenu(Some(model)))
+                .insert_resource(t)
+                .init_resource::<crate::pipboy::item_mod::PipItemMod>()
+                .init_resource::<crate::pipboy::repair::PipRepair>()
+                .insert_resource(crate::sim::SimState::over_placed([]))
+                .init_resource::<crate::menu::PromptKeys>()
+                .init_resource::<HotkeyHold>()
+                .init_resource::<Hotkeys>()
+                .init_resource::<crate::pipboy::KeysTaken>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .insert_resource(keys)
+                .add_message::<crate::ui_sounds::UiSound>()
+                .add_message::<PipBoyInput>()
+                .add_message::<TabHovered>()
+                .add_message::<MenuInput>()
+                .add_message::<RepairInput>()
+                .add_message::<ModInput>()
+                .add_systems(Update, (crate::pipboy::item_mod::keys, feed).chain());
+
+            app.update();
+            // `item_mod::keys` takes the key exactly when X asks for the mod menu.
+            let asked = app.world().resource::<crate::pipboy::KeysTaken>().taken();
+            let messages = app.world().resource::<Messages<MenuInput>>();
+            (asked, messages.get_cursor().read(messages).map(|m| m.0).collect())
+        };
+
+        assert_eq!(press_x(None), (true, Vec::new()), "no keyring: X asks for the mod menu");
+        assert_eq!(press_x(Some(Folder::Keys)), (false, vec![Command::Back]), "in a keyring: X goes back");
+        assert_eq!(press_x(Some(Folder::Cards)), (false, vec![Command::Back]), "among the cards: X goes back");
     }
 
     #[test]

@@ -497,3 +497,8 @@ shot dealt (change 52). The mod looks at the player's Health from a quest script
 half second in combat. A hit from above its thresholds to 0 killed the player before it
 looked, and its knockout then ran on the dead player. A hit that would kill now waits at 1
 Health for that look, while the mod is ready.
+
+Asked on 2026-12-25: the weapon mod menu opens with X again (change 54). Vanilla UI Plus
+gives X to the ITEMS page's Cancel button, which is hidden outside a keyring, and since
+0.10.0 NVForever left X to that button hidden or not. Now X goes to it only while it can be
+clicked. Checked headless with Vanilla UI Plus, not yet played.
